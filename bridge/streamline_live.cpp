@@ -190,8 +190,14 @@ struct ProbeState {
 };
 enum Kind { invalid,copy,cam,core,final,probe_full_copy,probe_other_copy };
 struct Op {Kind kind;uint64_t dst=0,src=0,packet=0;const char *reason=nullptr;unsigned a=0,b=0,c=0;};
+struct ProbeFinalWrite {
+    uint64_t resolve=0,game_record=0,cookie=0,packet=0,gen=0;
+    unsigned ordinal=0,missing=0;bool routed=false;
+};
 struct Record {uint64_t id=0;bool known=false,submitted=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;
     uint64_t probe_lifetime=0;bool probe_open_seen=false,probe_close_seen=false;size_t probe_closed_ops=0;
+    unsigned probe_origin=0;size_t probe_closed_writes=0;
+    std::vector<ProbeFinalWrite> final_writes;bool probe_final_overflow=false;
 };
 struct Provenance {uint64_t packet=0,record=0,submit=0,gen=0;ID3D12CommandQueue *queue=nullptr;Fence fence;};
 std::unordered_map<ID3D12GraphicsCommandList*,Record> records;
@@ -238,7 +244,7 @@ void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resourc
     auto fn=original<decltype(&copy_resource)>(cl,17);
     {std::lock_guard<std::recursive_mutex> g(lock);uint64_t dst=cookie(d),src=cookie(s);
      if(dst)add(cl,{src&&src!=dst?copy:invalid,dst,src,0,"CopyResource"});
-     else if(auto probe=observed_cookie(d))add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}
+     else if(auto probe=observed_cookie(d)){probe_track_source(src);add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}}
     fn(cl,d,s);
 }
 void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *d,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *s,const D3D12_BOX *b){
@@ -250,12 +256,12 @@ void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEX
        d->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&s->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
        d->SubresourceIndex==0&&s->SubresourceIndex==0&&(!b||(b->left==0&&b->top==0&&b->front==0&&b->right==ow&&b->bottom==oh&&b->back==1));
      if(dst)add(cl,{full&&src&&dst!=src?copy:invalid,dst,src,0,"CopyTextureRegion",x,y,z});
-     else if(probe)add(cl,{full&&src?probe_full_copy:probe_other_copy,probe,src,0,"CopyTextureRegion",x,y,z});}
+     else if(probe){probe_track_source(src);add(cl,{full&&src?probe_full_copy:probe_other_copy,probe,src,0,"CopyTextureRegion",x,y,z});}}
     fn(cl,d,x,y,z,s,b);
 }
 HRESULT STDMETHODCALLTYPE reset_list(ID3D12GraphicsCommandList *cl,ID3D12CommandAllocator *a,ID3D12PipelineState *p){
     auto fn=original<decltype(&reset_list)>(cl,10);auto hr=fn(cl,a,p);
-    if(SUCCEEDED(hr)){std::lock_guard<std::recursive_mutex> g(lock);retire(cl);probe_record_open(cl);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
+    if(SUCCEEDED(hr)){std::lock_guard<std::recursive_mutex> g(lock);retire(cl);probe_record_open(cl,2);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
 }
 void STDMETHODCALLTYPE clear_state(ID3D12GraphicsCommandList *cl,ID3D12PipelineState *p){
     auto fn=original<decltype(&clear_state)>(cl,11);
@@ -368,29 +374,30 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     uint64_t observe_execute=observe?++probe_execute_serial:0;
     uint64_t observed_submit=submission_serial+1;
     uint64_t observed_gen=generation;
-    bool fence_observe=false;
+    bool fence_observe=false;unsigned unknown_lists=0,empty_lists=0;
     auto forward=[&](uint64_t strict_sub){
         // Interval encloses the actual native call, not the preceding log work.
         auto qid=observe_execute?probe_queue_identity(q):0;
         guard.unlock();auto begin=qpc();fn(q,n,ls);auto end=qpc();guard.lock();
         if(observe_execute){
-            log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld",
-                observe_execute,strict_sub,observed_gen,q,qid,(unsigned long)GetCurrentThreadId(),n,begin,end);
+            log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld unknownLists=%u emptyLists=%u",
+                observe_execute,strict_sub,observed_gen,q,qid,(unsigned long)GetCurrentThreadId(),n,begin,end,unknown_lists,empty_lists);
             log("FG TRANSFER_EXECUTE execute=%llu queue=%p strictSubmit=%llu generation=%llu qpc=%lld",observe_execute,q,strict_sub,observed_gen,end);
         }
     };
     for(UINT i=0;ls&&i<n;++i){
         auto it=records.find(reinterpret_cast<ID3D12GraphicsCommandList*>(ls[i]));
-        if(it==records.end())continue;
+        if(it==records.end()){++unknown_lists;continue;}
         auto &r=it->second;
         if(r.ops.empty()){
+            if(r.work.empty()&&r.final_writes.empty())++empty_lists;
             // A compute descriptor candidate may not create any strict op.
-            if(observe&&!r.work.empty())probe_log_record(q,r,i,observed_submit,r.submitted||!r.known,false,observe_execute);
+            if(observe&&(!r.work.empty()||!r.final_writes.empty()))probe_log_record(q,ls[i],r,i,observed_submit,r.submitted||!r.known,false,observe_execute);
             continue;
         }
         bool repeat=r.submitted||!r.known||std::find(used.begin(),used.end(),&r)!=used.end();
         if(observe){
-            probe_log_record(q,r,i,observed_submit,repeat,true,observe_execute);
+            probe_log_record(q,ls[i],r,i,observed_submit,repeat,true,observe_execute);
             for(auto &o:r.ops)
                 if(o.kind==final||o.kind==probe_full_copy||o.kind==probe_other_copy)fence_observe=true;
         }
@@ -670,6 +677,32 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
     add(n.Get(),{final,id,0,p->id,"NativeHDRFinal"});
     if(p->probe_only){probe_note_final(id,probe_view_identity(t.Get()),p->resolve,p->id);}
     log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
+}
+AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
+    std::lock_guard<std::recursive_mutex> g(lock);
+    if(!initialized||fatal||!hdr||!uav_probe||!gameplay_gate())return;
+    auto n=native<ID3D12GraphicsCommandList>(cl);
+    auto t=native<ID3D12Resource>(target);
+    auto id=t?cookie(t.Get()):0;
+    if(!id&&t)id=observed_cookie(t.Get());
+    if(!n||n.Get()==cl||n->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT){
+        log("FG D6_FINAL_GAP resolve=%llu gameRecording=%llu cookie=%llu reason=native_list routed=%d missing=%u generation=%llu qpc=%lld",resolve,game_record,id,routed,missing,generation,qpc());return;
+    }
+    auto &r=record(n.Get());uint64_t packet=0;unsigned matches=0;
+    // Only the Stage 4 op in this exact recording is a packet candidate.
+    if(id)for(auto &o:r.ops)if(o.kind==final&&o.dst==id){
+        auto *p=find_packet(o.packet);
+        if(p&&p->gen==generation&&p->resolve==resolve&&p->final.record==r.id&&p->final.game_record==game_record){packet=p->id;++matches;}
+    }
+    if(matches!=1)packet=0;
+    if(r.final_writes.size()>=64){
+        if(!r.probe_final_overflow)log("FG D6_LIMIT kind=final_markers max=64 recording=%llu generation=%llu qpc=%lld",r.id,generation,qpc());
+        r.probe_final_overflow=true;return;
+    }
+    probe_track_source(id);
+    r.final_writes.push_back({resolve,game_record,id,packet,generation,(unsigned)r.ops.size(),missing,routed!=0});
+    log("FG D6_FINAL_RECORD resolve=%llu gameRecording=%llu nativeRecording=%llu cookie=%llu packet=%llu packetMatches=%u afterOp=%zu routed=%d missing=%u generation=%llu known=%d qpc=%lld",
+        resolve,game_record,r.id,id,packet,matches,r.ops.size(),routed,missing,generation,r.known,qpc());
 }
 AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t call){
     std::lock_guard<std::recursive_mutex> g(lock);

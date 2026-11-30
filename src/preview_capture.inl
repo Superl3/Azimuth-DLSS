@@ -371,7 +371,7 @@ static void preview_auto_observe_locked(ID3D12GraphicsCommandList *cl,ListState 
    matching live RTV metadata and a known RT state in this recording. */
 static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int start_zero) {
     if(!azpv_enabled||!azrp_ready()||!azpv_postfx||!s)return;
-    ID3D12Resource *target=NULL,*input=NULL;
+    ID3D12Resource *target=NULL,*input=NULL,*fg_observed_target=NULL;
     AzHdrContract hdr={0};
     uintptr_t identity=0;DWORD hash=0;unsigned long long resolve=0;
     unsigned missing=0,found=0;int known=0,recording_match=0,state_value=-1;
@@ -394,8 +394,14 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                p->color_write_mask!=D3D12_COLOR_WRITE_ENABLE_ALL)missing|=4u;
             if(!t||!t->res||!live||live->resource!=t->res||!t->simple||
                t->format!=DXGI_FORMAT_R10G10B10A2_UNORM)missing|=8u;
-            if(t&&t->res&&live&&live->resource==t->res&&t->format==DXGI_FORMAT_R10G10B10A2_UNORM)
+            if(t&&t->res&&live&&live->resource==t->res&&t->format==DXGI_FORMAT_R10G10B10A2_UNORM){
                 identity=(uintptr_t)t->res;
+                // Independent observation only. Retain the validated live resource
+                // until the post-draw marker, even when replay/input gates fail.
+                if(hash==0x577d52ef&&azsl_observe_final&&azsl_live_available()){
+                    fg_observed_target=t->res;ID3D12Resource_AddRef(fg_observed_target);
+                }
+            }
             known=st&&st->known;
             if(st)state_value=(int)st->state;
             recording_match=st&&st->list==cl&&s->trace_recording_id&&st->recording==s->trace_recording_id;
@@ -544,6 +550,11 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     ReleaseSRWLockExclusive(&azpv_lock);
     if(hash==0xa93721c4||hash==0x577d52ef)
         visible_note_final(identity,(uintptr_t)input,cl,s->trace_recording_id,resolve,hash,routed,missing);
+    // A marker also exists when no FG packet/HUDless texture was allocated.
+    // Null target is an explicit observation gap, not an inferred identity.
+    if(hash==0x577d52ef&&azsl_observe_final&&azsl_live_available())
+        azsl_observe_final(cl,fg_observed_target,resolve,s->trace_recording_id,routed,missing);
+    if(fg_observed_target)ID3D12Resource_Release(fg_observed_target);
     if(target)ID3D12Resource_Release(target);
     if(hdr.scene_ref)ID3D12Resource_Release(hdr.scene_ref);
     if(hdr.image_ref)ID3D12Resource_Release(hdr.image_ref);

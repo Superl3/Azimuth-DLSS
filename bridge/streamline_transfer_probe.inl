@@ -21,12 +21,12 @@ uint64_t probe_private_id(ID3D12Object *o,const GUID &key,uint64_t &serial){
     id=++serial;return SUCCEEDED(o->SetPrivateData(key,sizeof(id),&id))?id:0;
 }
 uint64_t probe_queue_identity(ID3D12CommandQueue *q){return probe_private_id(q,probe_queue_guid,probe_queue_serial);}
-void probe_record_open(ID3D12GraphicsCommandList *cl){
+void probe_record_open(ID3D12GraphicsCommandList *cl,unsigned origin){
     auto &r=record(cl);
     r.probe_lifetime=probe_private_id(cl,probe_list_guid,probe_list_serial);
     // Do not repair or bless existing strict metadata on an object address reuse.
-    r.probe_open_seen=r.probe_lifetime&&r.ops.empty()&&!r.submitted;
-    r.probe_close_seen=false;r.probe_closed_ops=0;
+    r.probe_open_seen=r.probe_lifetime&&r.ops.empty()&&r.final_writes.empty()&&!r.submitted;
+    r.probe_close_seen=false;r.probe_closed_ops=0;r.probe_closed_writes=0;r.probe_origin=origin;
 }
 HRESULT STDMETHODCALLTYPE probe_close(ID3D12GraphicsCommandList *cl){
     auto fn=original<decltype(&probe_close)>(cl,9);auto hr=fn(cl);
@@ -34,7 +34,7 @@ HRESULT STDMETHODCALLTYPE probe_close(ID3D12GraphicsCommandList *cl){
         std::lock_guard<std::recursive_mutex> g(lock);auto &r=record(cl);
         auto id=probe_private_id(cl,probe_list_guid,probe_list_serial);
         if(!r.probe_lifetime||r.probe_lifetime!=id)r.probe_open_seen=false;
-        r.probe_lifetime=id;r.probe_close_seen=id!=0;r.probe_closed_ops=r.ops.size();
+        r.probe_lifetime=id;r.probe_close_seen=id!=0;r.probe_closed_ops=r.ops.size();r.probe_closed_writes=r.final_writes.size();
     }return hr;
 }
 HRESULT STDMETHODCALLTYPE probe_create_list(ID3D12Device *d,UINT node,D3D12_COMMAND_LIST_TYPE type,ID3D12CommandAllocator *alloc,ID3D12PipelineState *p,REFIID iid,void **out){
@@ -42,7 +42,7 @@ HRESULT STDMETHODCALLTYPE probe_create_list(ID3D12Device *d,UINT node,D3D12_COMM
     if(SUCCEEDED(hr)&&type==D3D12_COMMAND_LIST_TYPE_DIRECT&&out&&*out){
         ComPtr<ID3D12GraphicsCommandList> cl;
         if(SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&cl)))&&cl){
-            std::lock_guard<std::recursive_mutex> g(lock);probe_record_open(cl.Get());
+            std::lock_guard<std::recursive_mutex> g(lock);probe_record_open(cl.Get(),1);
         }
     }return hr;
 }
@@ -86,9 +86,13 @@ void probe_set_view(SIZE_T cpu,ProbeView v){
     if(probe_views.size()>=32768&&!probe_views.count(cpu)){probe_view_overflow=true;return;}
     probe_views[cpu]=v;
 }
+void probe_track_source(uint64_t cookie){
+    if(!cookie||std::find(probe_final_cookies.begin(),probe_final_cookies.end(),cookie)!=probe_final_cookies.end())return;
+    if(probe_final_cookies.size()<64)probe_final_cookies.push_back(cookie);
+    else {static bool reported=false;if(!reported)log("FG D6_LIMIT kind=source_registry max=64 generation=%llu qpc=%lld",generation,qpc());reported=true;}
+}
 void probe_note_final(uint64_t cookie,uint64_t view,uint64_t resolve,uint64_t packet){
-    if(cookie&&std::find(probe_final_cookies.begin(),probe_final_cookies.end(),cookie)==probe_final_cookies.end()&&probe_final_cookies.size()<64)
-        probe_final_cookies.push_back(cookie);
+    probe_track_source(cookie);
     log("FG TRANSFER_FINAL resolve=%llu packet=%llu generation=%llu cookie=%llu viewIdentity=%llu qpc=%lld",resolve,packet,generation,cookie,view,qpc());
 }
 bool probe_is_final(uint64_t c){return c&&std::find(probe_final_cookies.begin(),probe_final_cookies.end(),c)!=probe_final_cookies.end();}
@@ -243,15 +247,23 @@ void STDMETHODCALLTYPE probe_dispatch(ID3D12GraphicsCommandList *cl,UINT a,UINT 
     auto fn=original<decltype(&probe_dispatch)>(cl,14);
     {std::lock_guard<std::recursive_mutex> g(lock);if(uav_probe)probe_work(record(cl),"Dispatch",0,true,a,b,c);}fn(cl,a,b,c);
 }
-void probe_log_record(ID3D12CommandQueue *q,const Record &r,UINT list_index,uint64_t planned_submit,bool repeat,bool strict_record,uint64_t exec){
+void probe_log_record(ID3D12CommandQueue *q,ID3D12CommandList *cl,const Record &r,UINT list_index,uint64_t planned_submit,bool repeat,bool strict_record,uint64_t exec){
     if(probe_submit_logs>=probe_record_limit){
         if(!probe_record_capped)log("FG D5_LIMIT kind=record max=%u generation=%llu qpc=%lld",probe_record_limit,generation,qpc());
         probe_record_capped=true;return;
     }
-    bool relevant=!r.work.empty();
+    bool relevant=!r.work.empty()||!r.final_writes.empty();
     for(auto &o:r.ops)if(is_bb(o.dst)||probe_is_final(o.dst)||probe_is_final(o.src)){relevant=true;break;}
     if(!relevant)return;
     ++probe_submit_logs;uint64_t attempt=++probe_attempt;
+    // Read only: a stale object's address cannot be blessed at submission.
+    uint64_t live=0;UINT sz=sizeof(live);
+    if(!cl||FAILED(cl->GetPrivateData(probe_list_guid,&sz,&live))||sz!=sizeof(live))live=0;
+    log("FG D6_LIST attempt=%llu execute=%llu recording=%llu generation=%llu liveLifetimeId=%llu recordedLifetimeId=%llu lifetimeMatch=%d origin=%u openSeen=%d closeSeen=%d ops=%zu closedOps=%zu finalWrites=%zu closedFinalWrites=%zu overflow=%d qpc=%lld",
+        attempt,exec,r.id,generation,live,r.probe_lifetime,live&&live==r.probe_lifetime,r.probe_origin,r.probe_open_seen,r.probe_close_seen,r.ops.size(),r.probe_closed_ops,r.final_writes.size(),r.probe_closed_writes,r.probe_final_overflow,qpc());
+    for(auto &m:r.final_writes)
+        log("FG D6_FINAL_EXECUTE attempt=%llu execute=%llu recording=%llu generation=%llu recordGeneration=%llu resolve=%llu gameRecording=%llu cookie=%llu packet=%llu afterOp=%u routed=%d missing=%u repeatOrUnknown=%d qpc=%lld",
+            attempt,exec,r.id,generation,m.gen,m.resolve,m.game_record,m.cookie,m.packet,m.ordinal,m.routed,m.missing,repeat,qpc());
     log("FG TRANSFER_RECORD attempt=%llu execute=%llu recording=%llu plannedSubmit=%llu queue=%p listIndex=%u generation=%llu known=%d repeatedOrUnknown=%d strictRecord=%d ops=%zu work=%zu descriptorOverflow=%d lifetimeId=%llu openSeen=%d closeSeen=%d closedOps=%zu qpc=%lld",
         attempt,exec,r.id,strict_record?planned_submit:0,q,list_index,generation,r.known,repeat,strict_record,r.ops.size(),r.work.size(),probe_view_overflow,r.probe_lifetime,r.probe_open_seen,r.probe_close_seen,r.probe_closed_ops,qpc());
     unsigned ordinal=0;
@@ -272,8 +284,32 @@ void probe_log_record(ID3D12CommandQueue *q,const Record &r,UINT list_index,uint
         }
     }
 }
+HRESULT STDMETHODCALLTYPE probe_cpu_signal(ID3D12Fence *f,UINT64 value){
+    auto fn=original<decltype(&probe_cpu_signal)>(f,10);
+    auto begin=qpc();auto hr=fn(f,value);auto end=qpc();
+    std::lock_guard<std::recursive_mutex> g(lock);
+    if(uav_probe&&gameplay_gate()){
+        if(probe_sync_logs<probe_sync_limit){
+            ++probe_sync_logs;auto id=probe_private_id(f,probe_fence_guid,probe_fence_serial);
+            log("FG D6_CPU_SIGNAL fenceId=%llu value=%llu hr=%08lx generation=%llu tid=%lu qpcBegin=%lld qpcEnd=%lld",
+                id,value,(unsigned long)hr,generation,(unsigned long)GetCurrentThreadId(),begin,end);
+        }else if(!probe_sync_capped){probe_sync_capped=true;log("FG D5_LIMIT kind=sync max=%u generation=%llu qpc=%lld",probe_sync_limit,generation,qpc());}
+    }return hr;
+}
+void probe_cpu_fence_hook(ID3D12Fence *f){
+    if(!f||!uav_probe||probe_internal_signal)return;
+    auto slot=vslot(f,10);
+    static std::vector<void**> reported;
+    if(std::find(reported.begin(),reported.end(),slot)!=reported.end())return;
+    bool ok=hook(f,10,probe_cpu_signal);
+    if(reported.size()<32){
+        reported.push_back(slot);
+        log("FG D6_FENCE_COVERAGE tableSlot=%p cpuSignalHook=%d lateHook=1 generation=%llu qpc=%lld",slot,ok,generation,qpc());
+    }
+}
 HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_signal)>(q,14);
+    {std::lock_guard<std::recursive_mutex> g(lock);probe_cpu_fence_hook(f);}
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
     std::lock_guard<std::recursive_mutex> g(lock);
     if(uav_probe&&gameplay_gate()){
@@ -285,6 +321,7 @@ HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT
 }
 HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_wait)>(q,15);
+    {std::lock_guard<std::recursive_mutex> g(lock);probe_cpu_fence_hook(f);}
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
     std::lock_guard<std::recursive_mutex> g(lock);
     if(uav_probe&&gameplay_gate()){
