@@ -313,12 +313,21 @@ HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64
 void probe_list_hooks(ID3D12GraphicsCommandList *cl){
     // Failures affect diagnostic coverage only. Strict hooks remain intact.
     bool ok=hook(cl,9,probe_close);
+    if(probe_light_observe){
+        static unsigned reports=0;if(reports++<8)log("FG TRANSFER_COVERAGE list=%p close=%d light=1 descriptorWork=0",cl,ok);
+        return;
+    }
     ok=hook(cl,14,probe_dispatch)&&ok;ok=hook(cl,25,probe_pso)&&ok;ok=hook(cl,28,probe_heaps)&&ok;
     ok=hook(cl,29,probe_croot)&&ok;ok=hook(cl,30,probe_groot)&&ok;ok=hook(cl,31,probe_ctable)&&ok;ok=hook(cl,32,probe_gtable)&&ok;
     static unsigned reports=0;if(!ok&&reports++<8)log("FG TRANSFER_COVERAGE list=%p optionalHooks=0",cl);
 }
 void probe_device_hooks(ID3D12Device *d){
-    bool createList=hook(d,12,probe_create_list),heap=hook(d,14,probe_heap),root=hook(d,16,probe_root),cbv=hook(d,17,probe_cbv),srv=hook(d,18,probe_srv),uav=hook(d,19,probe_uav);
+    bool createList=hook(d,12,probe_create_list);
+    if(probe_light_observe){
+        log("FG TRANSFER_COVERAGE device=%p heap=0 root=0 cbv=0 srv=0 uav=0 lateHook=1 createList=%d light=1 descriptorWork=0",d,createList);
+        return;
+    }
+    bool heap=hook(d,14,probe_heap),root=hook(d,16,probe_root),cbv=hook(d,17,probe_cbv),srv=hook(d,18,probe_srv),uav=hook(d,19,probe_uav);
     log("FG TRANSFER_COVERAGE device=%p heap=%d root=%d cbv=%d srv=%d uav=%d lateHook=1 createList=%d",d,heap,root,cbv,srv,uav,createList);
 }
 void probe_queue_hooks(ID3D12CommandQueue *q){

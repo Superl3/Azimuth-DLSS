@@ -144,6 +144,10 @@ jobs:
           call bridge\build_fg_replay.bat
           if errorlevel 1 exit /b %errorlevel%
           call bridge\build_streamline_live.bat
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT tests\test_fg_queue_ready_warp.cpp /Fo"build\test_fg_queue_ready_warp.obj" /Fe"build\test_fg_queue_ready_warp.exe" /link d3d12.lib dxgi.lib
+          if errorlevel 1 exit /b 1
+          build\test_fg_queue_ready_warp.exe
           exit /b %errorlevel%
           "@ | Set-Content -Encoding ascii build-bridge-ci.cmd
           cmd /d /c build-bridge-ci.cmd

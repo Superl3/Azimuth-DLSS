@@ -23,6 +23,8 @@
 #include <cstdarg>
 #include <algorithm>
 #include <cstdlib>
+#include <share.h>
+#include "streamline_queue_ready.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -43,6 +45,8 @@ template<class T> T *feature(PFun_slGetFeatureFunction *f,sl::Feature id,const c
 }
 std::recursive_mutex lock;
 std::recursive_mutex submit_lock;
+// Only patch publication/original lookup. Never acquired across a native call.
+std::mutex patch_lock;
 FILE *logfile=nullptr;
 long long qpc(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 void log(const char *fmt,...){
@@ -69,7 +73,8 @@ bool initialized=false, enabled=false, armed=false, hdr=false, shape=false, fata
 bool uav_probe=false;
 // D6.1 independent diagnostic opt-ins; never influence strict eligibility.
 bool probe_final_write_enabled=false,probe_live_list_read_enabled=false;
-bool producer_ready(){return shape||uav_probe;}
+bool probe_managed_only=false,probe_light_observe=false,probe_timeline_enabled=false;
+bool producer_ready(){return (shape&&!probe_light_observe)||uav_probe;}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
@@ -233,12 +238,13 @@ struct Patch{void **slot;void *original;};
 std::vector<Patch> patches;
 void **vslot(void *o,unsigned n){return &(*reinterpret_cast<void***>(o))[n];}
 template<class F> F original(void *o,unsigned n){
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<std::mutex> g(patch_lock);
     auto *s=vslot(o,n);for(auto &p:patches)if(p.slot==s)return reinterpret_cast<F>(p.original);
     // An installed hook must always have its original.
     std::abort();
 }
 bool patch(void *o,unsigned n,void *fn){
+    std::lock_guard<std::mutex> g(patch_lock);
     auto *s=vslot(o,n);
     for(auto &p:patches)if(p.slot==s)return *s==fn;
     if(!*s||*s==fn||patches.size()>=128)return false;
@@ -293,14 +299,14 @@ void STDMETHODCALLTYPE create_rtv(ID3D12Device *d,ID3D12Resource *r,const D3D12_
 }
 void STDMETHODCALLTYPE copy_desc_simple(ID3D12Device *d,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){
     auto fn=original<decltype(&copy_desc_simple)>(d,24);fn(d,n,dst,src,type);
-    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){std::lock_guard<std::recursive_mutex> g(lock);probe_copy_views(d,1,&dst,&n,1,&src,&n);return;}
+    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<std::recursive_mutex> g(lock);probe_copy_views(d,1,&dst,&n,1,&src,&n);}return;}
     if(type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV)return;
     std::lock_guard<std::recursive_mutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type);
     for(UINT i=0;i<n;++i)rtv_map[dst.ptr+SIZE_T(i)*inc]=rtv_map[src.ptr+SIZE_T(i)*inc];
 }
 void STDMETHODCALLTYPE copy_desc(ID3D12Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *ds,const UINT *dn,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *ss,const UINT *sn,D3D12_DESCRIPTOR_HEAP_TYPE type){
     auto fn=original<decltype(&copy_desc)>(d,23);fn(d,nd,ds,dn,ns,ss,sn,type);
-    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){std::lock_guard<std::recursive_mutex> g(lock);probe_copy_views(d,nd,ds,dn,ns,ss,sn);return;}
+    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<std::recursive_mutex> g(lock);probe_copy_views(d,nd,ds,dn,ns,ss,sn);}return;}
     if(type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV)return;
     std::lock_guard<std::recursive_mutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type),a=0,b=0;
     std::vector<uint64_t> values;
@@ -315,7 +321,7 @@ void STDMETHODCALLTYPE set_rt(ID3D12GraphicsCommandList *cl,UINT n,const D3D12_C
         auto it=rtv_map.find(h);if(it!=rtv_map.end())r.rt[i]=it->second;}}
     fn(cl,n,rt,contiguous,ds);
 }
-void draw_writes(ID3D12GraphicsCommandList *cl,const char *method,unsigned a=0,unsigned b=0,unsigned c=0){auto &r=record(cl);for(auto id:r.rt){invalidate(cl,id,method,a,b,c);if(uav_probe&&is_bb(id))probe_work(r,method,id,false,a,b,c);}}
+void draw_writes(ID3D12GraphicsCommandList *cl,const char *method,unsigned a=0,unsigned b=0,unsigned c=0){auto &r=record(cl);for(auto id:r.rt){invalidate(cl,id,method,a,b,c);if(uav_probe&&!probe_light_observe&&is_bb(id))probe_work(r,method,id,false,a,b,c);}}
 void STDMETHODCALLTYPE draw(ID3D12GraphicsCommandList *cl,UINT a,UINT b,UINT c,UINT d){
     auto fn=original<decltype(&draw)>(cl,12);
     {std::lock_guard<std::recursive_mutex> g(lock);draw_writes(cl,"DrawInstanced",a,b,c);}fn(cl,a,b,c,d);
@@ -355,17 +361,60 @@ bool hook_list(ID3D12GraphicsCommandList *cl){
     if(base)probe_list_hooks(cl);return base;
 }
 Stage *stage(Packet &p,Kind k){return k==cam?&p.camera:k==core?&p.core:k==final?&p.final:nullptr;}
+// Optional probe-only timeline. One private fence per verified native queue;
+// no game queue reference is retained. The shared metadata lock serializes
+// value allocation and Signal calls. Never share a timeline between queues.
+struct ProbeTimeline {
+    uint64_t queue_id=0,next=0;
+    ID3D12CommandQueue *identity=nullptr; // compare only, never dereference
+    ComPtr<ID3D12Fence> fence;
+    bool poisoned=false;
+};
+std::array<ProbeTimeline,16> probe_timelines{};
+Fence signal_point(ID3D12CommandQueue *q,ID3D12Fence *native_fence,uint64_t value){
+    if(!q||!native_fence||!value)return {};
+    Fence f;f.f=native_fence;f.value=value;
+    bool prior=probe_internal_signal;probe_internal_signal=true;
+    auto hr=q->Signal(f.f.Get(),f.value);probe_internal_signal=prior;
+    if(FAILED(hr))return {};return f;
+}
 Fence signal(ID3D12CommandQueue *q){
-    Fence f;if(!device||FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&f.f))))return {};
-    f.value=1;probe_internal_signal=true;auto hr=q->Signal(f.f.Get(),f.value);probe_internal_signal=false;if(FAILED(hr))return {};return f;
+    if(!device||!q)return {};
+    if(uav_probe&&probe_timeline_enabled){
+        auto id=probe_queue_identity(q);
+        ProbeTimeline *slot=nullptr,*empty=nullptr;
+        if(id)for(auto &t:probe_timelines){
+            if(t.queue_id==id){slot=&t;break;}
+            if(!t.queue_id&&!empty)empty=&t;
+        }
+        if(id&&!slot&&empty){
+            slot=empty;slot->queue_id=id;slot->identity=q;
+            if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&slot->fence))))slot->poisoned=true;
+            log("FG D8_TIMELINE queueId=%llu queue=%p fence=%p created=%d",id,q,slot->fence.Get(),!slot->poisoned);
+        }
+        if(slot){
+            if(slot->poisoned||slot->identity!=q||!slot->fence||slot->next>=UINT64_MAX-1){
+                slot->poisoned=true;return {};
+            }
+            auto f=signal_point(q,slot->fence.Get(),++slot->next);
+            if(!f){slot->poisoned=true;log("FG D8_TIMELINE_FAILURE queueId=%llu value=%llu",id,slot->next);}
+            return f;
+        }
+        // Unverified identity or capacity: use the original private-fence path.
+        static bool reported=false;
+        if(!reported){log("FG D8_TIMELINE_FALLBACK queueId=%llu",id);reported=true;}
+    }
+    ComPtr<ID3D12Fence> f;
+    if(FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&f))))return {};
+    return signal_point(q,f.Get(),1);
 }
-bool wait_submitted(ID3D12CommandQueue *q,const Fence &f,ID3D12CommandQueue *producer){
-    if(!f)return false;if(f.done()||q==producer)return true;
-    return SUCCEEDED(q->Wait(f.f.Get(),f.value));
+bool submitted_input_ready(ID3D12CommandQueue *q,const Fence &f,ID3D12CommandQueue *producer){
+    if(!q||!producer||!f)return false;
+    return azfg::submitted_ready(true,q==producer,f.f->GetCompletedValue(),f.value);
 }
-// Process the *actual* native Execute order, not record time or QPC proximity.
-// For a cross-queue copy of proven data, enqueue a wait on the already
-// submitted producer fence before forwarding the native list.
+// Process actual native Execute order. Never insert a reverse cross-queue
+// dependency: already submitted producer work may itself depend on Present.
+
 void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *ls){
     auto fn=original<decltype(&execute)>(q,10);
     std::lock_guard<std::recursive_mutex> order(submit_lock);
@@ -436,7 +485,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
             lineage.erase(o.dst);
             auto *p=find_packet(v.packet);
             bool valid=p&&!p->bad&&!p->presented&&v.gen==generation&&
-              (v.submit==sub||(p->probe_only?(v.fence&&(v.queue==q||v.fence.done())):wait_submitted(q,v.fence,v.queue)));
+              (v.submit==sub||submitted_input_ready(q,v.fence,v.queue));
             if(valid){v.record=rec;v.submit=sub;v.queue=q;v.fence={};lineage[o.dst]=v;}
             if(valid||is_bb(o.dst))log("FG COPY resolve=%llu srcCookie=%llu dstCookie=%llu nativeRecording=%llu submit=%llu queue=%p generation=%llu proven=%d",
                 valid?p->resolve:0,o.src,o.dst,rec,sub,q,generation,valid);
@@ -527,7 +576,7 @@ bool chain_info(IDXGISwapChain1 *sc){
         bool observed=observed_uav_shape(b.Get())&&observed_uav_shape(n.Get());
         CookieDiagnostic probe_diag;
         if(observed)probe_bb[i]=identity_cookie(n.Get(),trace?&probe_diag:nullptr);
-        if(observed){probe_view_bb[i]=probe_view_identity(n.Get());if(trace)log("FG TRANSFER_BUFFER generation=%llu index=%u cookie=%llu viewIdentity=%llu",generation,i,probe_bb[i],probe_view_bb[i]);}
+        if(observed){if(!probe_light_observe)probe_view_bb[i]=probe_view_identity(n.Get());if(trace)log("FG TRANSFER_BUFFER generation=%llu index=%u cookie=%llu viewIdentity=%llu",generation,i,probe_bb[i],probe_view_bb[i]);}
         if(!observed)uav_probe=false;
         if(trace&&observed)log("FG PROBE_BUFFER generation=%llu check=%u index=%u native=%p cookie=%llu cookieRead=%d cookieReadHr=%08lx cookieWrite=%d cookieWriteHr=%08lx",
             generation,diagnostic_checks,i,n.Get(),probe_bb[i],probe_diag.read_attempted,(unsigned long)probe_diag.read_hr,probe_diag.write_attempted,(unsigned long)probe_diag.write_hr);
@@ -563,7 +612,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     if(!a||a>=1024||!b||b>=1024||swprintf_s(path,L"%s\\sl.interposer.dll",runtime)<0)return E_INVALIDARG;
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
-    if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)_wfopen_s(&logfile,path,L"wt");
+    if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)logfile=_wfsopen(path,L"wt",_SH_DENYWR);
     auto init=entry<PFun_slInit>(m,"slInit");auto supported=entry<PFun_slIsFeatureSupported>(m,"slIsFeatureSupported");
     auto set_device=entry<PFun_slSetD3DDevice>(m,"slSetD3DDevice");auto get_fn=entry<PFun_slGetFeatureFunction>(m,"slGetFeatureFunction");
     auto upgrade=entry<PFun_slUpgradeInterface>(m,"slUpgradeInterface");get_native=entry<PFun_slGetNativeInterface>(m,"slGetNativeInterface");
@@ -599,9 +648,13 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     device=dev;present_queue=q;managed=sc.Get();enabled=env(L"FH2_STREAMLINE_LIVE_FG");
     probe_final_write_enabled=env(L"FH2_D61_FINAL_WRITE");
     probe_live_list_read_enabled=env(L"FH2_D61_LIVE_LIST_READ");
+    probe_managed_only=env(L"FH2_D8_MANAGED_ONLY");
+    probe_light_observe=env(L"FH2_D8_LIGHT_OBSERVE");
+    probe_timeline_enabled=env(L"FH2_D8_TIMELINE");
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
-    initialized=ensure_hooks();if(!initialized)enabled=false;
-    chain_info(managed);
+    log("FG D8_CONFIG managedOnly=%d lightObserve=%d timeline=%d nonblocking=1",probe_managed_only,probe_light_observe,probe_timeline_enabled);
+    initialized=!probe_managed_only&&ensure_hooks();if(!initialized)enabled=false;
+    if(!probe_managed_only)chain_info(managed);
     log("FG OWNER managed=%p physical=%p queue=%p device=%p hooks=%d requested=%d generation=%llu",managed,base.Get(),present_queue.Get(),device.Get(),initialized,enabled,generation);
     *result=sc.Detach();return S_OK;
 }
@@ -623,9 +676,9 @@ AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
 AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned color,HRESULT hr){
     std::lock_guard<std::recursive_mutex> g(lock);if(sc!=managed)return;
     if(action==0){off("resize");++generation;lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;}
-    else if(action==1){if(SUCCEEDED(hr))chain_info(sc);}
+    else if(action==1){if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);}
     else if(action==2&&SUCCEEDED(hr)){bool pq=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-        if(pq!=hdr){off("colorspace");++generation;lineage.clear();hdr=pq;}chain_info(sc);}
+        if(pq!=hdr){off("colorspace");++generation;lineage.clear();hdr=pq;}if(!probe_managed_only)chain_info(sc);}
     log("FG CHAIN action=%d hr=%08lx generation=%llu pq=%d shape=%d",action,(unsigned long)hr,generation,hdr,shape);
 }
 AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCommandList *cl,uint64_t resolve,uint64_t recording,uint64_t seq,D3D12_CPU_DESCRIPTOR_HANDLE *rt){
@@ -686,7 +739,7 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
     bool ok=clone(n.Get(),h.Get(),p->hud,ow,oh,DXGI_FORMAT_R10G10B10A2_UNORM,D3D12_RESOURCE_STATE_RENDER_TARGET,p->hud_initialized);
     p->hud_initialized=ok;if(!ok){p->bad=true;p->quarantined=true;}
     add(n.Get(),{final,id,0,p->id,"NativeHDRFinal"});
-    if(p->probe_only){probe_note_final(id,probe_view_identity(t.Get()),p->resolve,p->id);}
+    if(p->probe_only){probe_note_final(id,probe_light_observe?0:probe_view_identity(t.Get()),p->resolve,p->id);}
     log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
 }
 AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
@@ -717,7 +770,7 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
 }
 AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t call){
     std::lock_guard<std::recursive_mutex> g(lock);
-    if(sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
+    if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
     if(!initialized||fatal||!hdr){off("chain_or_hooks_or_gameplay_gate");return 1;}
     if(!chain_info(sc)){
@@ -735,6 +788,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         }
         return 1; // Never tag or enable FG on the diagnostic UAV chain.
     }
+    if(probe_light_observe){off("light_probe_only");return 1;}
     if(!gameplay_gate()){off("chain_or_hooks_or_gameplay_gate");return 1;}
     ComPtr<IDXGISwapChain3> s;if(FAILED(sc->QueryInterface(IID_PPV_ARGS(&s)))){off("chain3");return 1;}
     unsigned index=s->GetCurrentBackBufferIndex();active.index=index;
@@ -757,8 +811,12 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(!p->camera.fence.done()){
         p->bad=true;off("camera_pending");log("FG PRESENT_SKIP call=%llu resolve=%llu packet=%llu reason=camera_fence_pending",call,p->resolve,p->id);return 1;
     }
-    if(!camera_constants(*p,camera,reset)||!wait_submitted(present_queue.Get(),p->core.fence,p->core.queue)||
-       !wait_submitted(present_queue.Get(),p->final.fence,p->final.queue)){
+    if(!submitted_input_ready(present_queue.Get(),v.fence,v.queue)||
+       !submitted_input_ready(present_queue.Get(),p->core.fence,p->core.queue)||
+       !submitted_input_ready(present_queue.Get(),p->final.fence,p->final.queue)){
+        p->bad=true;off("input_not_ready");log("FG PRESENT_SKIP call=%llu resolve=%llu packet=%llu reason=nonblocking_input_not_ready",call,p->resolve,p->id);return 1;
+    }
+    if(!p->token||!camera_constants(*p,camera,reset)){
         p->bad=true;off("guides_or_camera");log("FG PRESENT_SKIP call=%llu resolve=%llu packet=%llu reason=guides_or_camera",call,p->resolve,p->id);return 1;
     }
     if(reset&&armed)off("discontinuity");

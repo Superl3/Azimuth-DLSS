@@ -13,7 +13,7 @@ def fixture(packet='8'):
         f'FG TRANSFER_RECORD attempt=1 execute=1 recording=10 {g} queue=P plannedSubmit=1',
         'FG TRANSFER_OP attempt=1 ordinal=1 method=DrawInstanced dstCookie=4 kind=0',
         f'FG TRANSFER_OP attempt=1 ordinal=2 method=NativeHDRFinal dstCookie=4 kind=4 packet={packet}',
-        f'FG D6_FINAL_RECORD {g} nativeRecording=10 gameRecording=20 resolve=7 cookie=4 packet={packet} afterOp=2 routed=1 missing=0 packetMatches=1',
+        f'FG D6_FINAL_RECORD {g} nativeRecording=10 gameRecording=20 resolve=7 cookie=4 packet={packet} afterOp=2 routed=1 missing=0 packetMatches=1 qpc=51',
         f'FG D6_FINAL_EXECUTE attempt=1 execute=1 recording=10 {g} recordGeneration=3 gameRecording=20 resolve=7 cookie=4 packet={packet} afterOp=2 routed=1 missing=0 repeatOrUnknown=0',
         f'FG FINAL_RECORD {g} nativeRecording=10 gameRecording=20 resolve=7 cookie=4 packet={packet} hudless=1',
         *[f'FG STAGE_SUBMIT {g} packet={packet} stage={k} resolve=7 nativeRecording=10 gameRecording=20 submit=1 queue=P' for k in (2,3,4)],
@@ -44,6 +44,20 @@ class Contract(unittest.TestCase):
     def test_wait_before_signal_and_later_completion(self):
         r=self.check(fixture(),'observed_candidate')
         self.assertEqual(r['observed_candidate_timing']['copy_completion_polled_before_present'],0)
+    def test_marker_and_producer_cutoff(self):
+        r=self.check(fixture(),'observed_candidate')
+        self.assertEqual(r['observed_candidate_timing']['producer_calls_observed_before_present'],1)
+        late=[l.replace('packetMatches=1 qpc=51','packetMatches=1 qpc=62') for l in fixture()]
+        r=self.check(late,'observed_candidate')
+        self.assertEqual(r['observed_candidate_timing']['final_marker_before_present'],0)
+        self.assertEqual(r['observed_candidate_timing']['producer_calls_observed_before_present'],0)
+        missing=[l.replace('packetMatches=1 qpc=51','packetMatches=1') for l in fixture()]
+        r=self.check(missing,'observed_candidate')
+        self.assertEqual(r['observed_candidate_timing']['final_marker_before_present'],0)
+    def test_persistent_fence_values(self):
+        rows=[l.replace('fenceId=9 target=1 completed=1','fenceId=9 target=9 completed=10').replace('fenceId=9 target=1 signalOK=1','fenceId=9 target=9 signalOK=1') for l in fixture()]
+        self.check(rows,'observed_candidate')
+        self.check([l.replace('target=9 completed=10','target=8 completed=10') for l in rows],'copy_completion_unknown')
     def test_untagged(self):
         self.check(fixture('0'),'untagged_source_version')
     def test_unmarked_last_write(self):

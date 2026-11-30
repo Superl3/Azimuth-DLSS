@@ -56,5 +56,29 @@ class RegressionIsolationContract(unittest.TestCase):
         self.assertIn("if(probe_live_list_read_enabled){",probe)
         self.assertIn("if(!p||p->probe_only||p->bad",bridge)
 
+class NonblockingContract(unittest.TestCase):
+    def test_bridge_has_no_new_queue_wait(self):
+        root=Path(__file__).resolve().parents[1]
+        bridge=(root/"bridge/streamline_live.cpp").read_text()
+        self.assertNotIn("->Wait(",bridge)
+        self.assertNotIn("wait_submitted(",bridge)
+        self.assertIn("azfg::submitted_ready(true,q==producer",bridge)
+        self.assertIn("v.submit==sub||submitted_input_ready(q,v.fence,v.queue)",bridge)
+        self.assertIn("submitted_input_ready(present_queue.Get(),p->core.fence,p->core.queue)",bridge)
+        self.assertIn("submitted_input_ready(present_queue.Get(),p->final.fence,p->final.queue)",bridge)
+        self.assertIn("if(!p->camera.fence.done())",bridge)
+    def test_controls_do_not_arm_fg(self):
+        root=Path(__file__).resolve().parents[1]
+        bridge=(root/"bridge/streamline_live.cpp").read_text()
+        probe=(root/"bridge/streamline_transfer_probe.inl").read_text()
+        self.assertIn("initialized=!probe_managed_only&&ensure_hooks()",bridge)
+        self.assertIn("if(probe_managed_only||sc!=managed",bridge)
+        self.assertIn('if(probe_light_observe){off("light_probe_only");return 1;}',bridge)
+        self.assertIn("uav_probe&&probe_timeline_enabled",bridge)
+        self.assertIn("slot->identity!=q",bridge)
+        self.assertIn("std::lock_guard<std::mutex> g(patch_lock)",bridge)
+        self.assertIn("descriptorWork=0",probe)
+        self.assertIn("return 1; // Never tag or enable FG on the diagnostic UAV chain.",bridge)
+
 if __name__=="__main__":
     unittest.main()

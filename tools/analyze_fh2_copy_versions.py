@@ -146,8 +146,12 @@ def analyze(lines, start=None, end=None):
         if any(x[1].get('attempt') != rr.get('attempt') and not (x[0].get('queueId') == queue and integer(x[0],'qpcEnd') <= at) and integer(x[0],'qpcBegin') <= integer(p,'qpc') for x in writes.get((gen,dst),[])):
             reject('destination_write_or_order_unknown'); continue
         present_qpc=integer(p,'qpc')
+        marker_qpc=integer(mr,'qpc')
+        marker_before=0 < marker_qpc <= present_qpc
         rt=one(retired,gen,m['packet'])
         row.update(status='observed_candidate', present_call=p.get('call'), next_write_execute=min(other,key=lambda x:integer(x[0],'qpcBegin'))[0]['execute'],
+                   final_marker_before_present=marker_before,
+                   producer_calls_observed_before_present=bool(marker_before and 0 < integer(pe,'qpcEnd') <= present_qpc and 0 < integer(s,'qpcEnd') <= present_qpc),
                    producer_submit_before_present=integer(pe,'qpcEnd')<=present_qpc,
                    producer_signal_before_present=integer(s,'qpcEnd')<=present_qpc,
                    copy_completion_polled_before_present=integer(d,'qpc')<=present_qpc,
@@ -162,7 +166,7 @@ def analyze(lines, start=None, end=None):
             r['status']='duplicate_present_candidate'
     counts = collections.Counter(r['status'] for r in results)
     accepted = [r for r in results if r['status']=='observed_candidate']
-    readiness = {k:sum(bool(r[k]) for r in accepted) for k in ('producer_submit_before_present','producer_signal_before_present','copy_completion_polled_before_present','all_stages_done_at_retire')}
+    readiness = {k:sum(bool(r[k]) for r in accepted) for k in ('final_marker_before_present','producer_calls_observed_before_present','producer_submit_before_present','producer_signal_before_present','copy_completion_polled_before_present','all_stages_done_at_retire')}
     return dict(counts=dict(counts), observed_candidate_timing=readiness, copies=len(results), unmatched_record_execution=coverage_gaps,
                 limits=len(ev['D5_LIMIT'])+len(ev['D6_LIMIT']), strict_lineage=False,
                 actual_fg_proven=False, cpu_signal_coverage=False,
