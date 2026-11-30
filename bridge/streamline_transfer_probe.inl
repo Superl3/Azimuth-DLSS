@@ -3,6 +3,11 @@
 constexpr GUID probe_view_guid={0xe2b2cdd0,0xad89,0x4c13,{0x85,0x7f,0x91,0x6d,0x4e,0x32,0x9c,0xf1}};
 constexpr GUID probe_fence_guid={0x27cab516,0x1114,0x4678,{0x90,0x6a,0x54,0x2a,0x60,0x93,0xbd,0xa4}};
 uint64_t probe_view_serial=0,probe_fence_serial=0,probe_attempt=0,probe_execute_serial=0;
+constexpr GUID probe_queue_guid={0xb5f41e12,0xef84,0x4b9c,{0xad,0x08,0x81,0xe7,0x42,0x6c,0x7f,0x0a}};
+constexpr GUID probe_list_guid={0xece003bf,0x71b1,0x48f6,{0x9d,0xcb,0x23,0x14,0xc6,0xd9,0xb1,0x22}};
+uint64_t probe_queue_serial=0,probe_list_serial=0;
+constexpr unsigned probe_record_limit=16384,probe_sync_limit=100000,probe_execute_limit=100000;
+bool probe_record_capped=false,probe_sync_capped=false,probe_execute_capped=false;
 std::array<uint64_t,3> probe_view_bb{};
 std::unordered_map<SIZE_T,ProbeView> probe_views;
 std::unordered_map<uintptr_t,ProbeRoot> probe_roots;
@@ -14,6 +19,60 @@ uint64_t probe_private_id(ID3D12Object *o,const GUID &key,uint64_t &serial){
     if(!o)return 0;uint64_t id=0;UINT size=sizeof(id);
     if(SUCCEEDED(o->GetPrivateData(key,&size,&id))&&size==sizeof(id)&&id)return id;
     id=++serial;return SUCCEEDED(o->SetPrivateData(key,sizeof(id),&id))?id:0;
+}
+uint64_t probe_queue_identity(ID3D12CommandQueue *q){return probe_private_id(q,probe_queue_guid,probe_queue_serial);}
+void probe_record_open(ID3D12GraphicsCommandList *cl){
+    auto &r=record(cl);
+    r.probe_lifetime=probe_private_id(cl,probe_list_guid,probe_list_serial);
+    // Do not repair or bless existing strict metadata on an object address reuse.
+    r.probe_open_seen=r.probe_lifetime&&r.ops.empty()&&!r.submitted;
+    r.probe_close_seen=false;r.probe_closed_ops=0;
+}
+HRESULT STDMETHODCALLTYPE probe_close(ID3D12GraphicsCommandList *cl){
+    auto fn=original<decltype(&probe_close)>(cl,9);auto hr=fn(cl);
+    if(SUCCEEDED(hr)){
+        std::lock_guard<std::recursive_mutex> g(lock);auto &r=record(cl);
+        auto id=probe_private_id(cl,probe_list_guid,probe_list_serial);
+        if(!r.probe_lifetime||r.probe_lifetime!=id)r.probe_open_seen=false;
+        r.probe_lifetime=id;r.probe_close_seen=id!=0;r.probe_closed_ops=r.ops.size();
+    }return hr;
+}
+HRESULT STDMETHODCALLTYPE probe_create_list(ID3D12Device *d,UINT node,D3D12_COMMAND_LIST_TYPE type,ID3D12CommandAllocator *alloc,ID3D12PipelineState *p,REFIID iid,void **out){
+    auto fn=original<decltype(&probe_create_list)>(d,12);auto hr=fn(d,node,type,alloc,p,iid,out);
+    if(SUCCEEDED(hr)&&type==D3D12_COMMAND_LIST_TYPE_DIRECT&&out&&*out){
+        ComPtr<ID3D12GraphicsCommandList> cl;
+        if(SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&cl)))&&cl){
+            std::lock_guard<std::recursive_mutex> g(lock);probe_record_open(cl.Get());
+        }
+    }return hr;
+}
+struct ProbePendingFence{uint64_t execute=0,submit=0,gen=0,queue=0,id=0;Fence fence;};
+std::vector<ProbePendingFence> probe_pending_fences;
+bool probe_fence_capped=false;
+void probe_poll_fences(){
+    for(auto it=probe_pending_fences.begin();it!=probe_pending_fences.end();){
+        auto completed=it->fence.f->GetCompletedValue();
+        if(completed==UINT64_MAX||completed>=it->fence.value){
+            log("FG D5_FENCE_DONE execute=%llu submit=%llu generation=%llu queueId=%llu fenceId=%llu target=%llu completed=%llu deviceRemoved=%d qpc=%lld",
+                it->execute,it->submit,it->gen,it->queue,it->id,it->fence.value,completed,completed==UINT64_MAX,qpc());
+            it=probe_pending_fences.erase(it);
+        }else ++it;
+    }
+}
+void probe_track_fence(uint64_t exec,uint64_t sub,uint64_t gen,ID3D12CommandQueue *q,const Fence &f){
+    if(!exec)return;
+    probe_poll_fences();auto qid=probe_queue_identity(q);
+    auto fid=f.f?probe_private_id(f.f.Get(),probe_fence_guid,probe_fence_serial):0;
+    log("FG D5_FENCE execute=%llu submit=%llu generation=%llu queueId=%llu fenceId=%llu target=%llu signalOK=%d qpc=%lld",
+        exec,sub,gen,qid,fid,f.value,bool(f),qpc());
+    if(!f||!fid||!qid)return;
+    // Only our existing private submission fence is retained, never a game buffer/queue.
+    if(probe_pending_fences.size()>=256){
+        if(!probe_fence_capped)log("FG D5_LIMIT kind=pending_fence max=256 generation=%llu qpc=%lld",generation,qpc());
+        probe_fence_capped=true;return;
+    }
+    probe_pending_fences.push_back({exec,sub,gen,qid,fid,f});
+    probe_poll_fences();
 }
 uint64_t probe_view_identity(ID3D12Resource *r){
     return r&&rgb10_geometry(r->GetDesc())?probe_private_id(r,probe_view_guid,probe_view_serial):0;
@@ -185,13 +244,16 @@ void STDMETHODCALLTYPE probe_dispatch(ID3D12GraphicsCommandList *cl,UINT a,UINT 
     {std::lock_guard<std::recursive_mutex> g(lock);if(uav_probe)probe_work(record(cl),"Dispatch",0,true,a,b,c);}fn(cl,a,b,c);
 }
 void probe_log_record(ID3D12CommandQueue *q,const Record &r,UINT list_index,uint64_t planned_submit,bool repeat,bool strict_record,uint64_t exec){
-    if(probe_submit_logs>=4096)return;
+    if(probe_submit_logs>=probe_record_limit){
+        if(!probe_record_capped)log("FG D5_LIMIT kind=record max=%u generation=%llu qpc=%lld",probe_record_limit,generation,qpc());
+        probe_record_capped=true;return;
+    }
     bool relevant=!r.work.empty();
     for(auto &o:r.ops)if(is_bb(o.dst)||probe_is_final(o.dst)||probe_is_final(o.src)){relevant=true;break;}
     if(!relevant)return;
     ++probe_submit_logs;uint64_t attempt=++probe_attempt;
-    log("FG TRANSFER_RECORD attempt=%llu execute=%llu recording=%llu plannedSubmit=%llu queue=%p listIndex=%u generation=%llu known=%d repeatedOrUnknown=%d strictRecord=%d ops=%zu work=%zu descriptorOverflow=%d qpc=%lld",
-        attempt,exec,r.id,strict_record?planned_submit:0,q,list_index,generation,r.known,repeat,strict_record,r.ops.size(),r.work.size(),probe_view_overflow,qpc());
+    log("FG TRANSFER_RECORD attempt=%llu execute=%llu recording=%llu plannedSubmit=%llu queue=%p listIndex=%u generation=%llu known=%d repeatedOrUnknown=%d strictRecord=%d ops=%zu work=%zu descriptorOverflow=%d lifetimeId=%llu openSeen=%d closeSeen=%d closedOps=%zu qpc=%lld",
+        attempt,exec,r.id,strict_record?planned_submit:0,q,list_index,generation,r.known,repeat,strict_record,r.ops.size(),r.work.size(),probe_view_overflow,r.probe_lifetime,r.probe_open_seen,r.probe_close_seen,r.probe_closed_ops,qpc());
     unsigned ordinal=0;
     for(auto &o:r.ops){
         ++ordinal;
@@ -214,30 +276,34 @@ HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT
     auto fn=original<decltype(&probe_signal)>(q,14);
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
     std::lock_guard<std::recursive_mutex> g(lock);
-    if(uav_probe&&!probe_internal_signal&&probe_sync_logs<12000&&gameplay_gate()){
-        ++probe_sync_logs;auto id=probe_private_id(f,probe_fence_guid,probe_fence_serial);
-        log("FG TRANSFER_SYNC method=Signal queue=%p fence=%p fenceId=%llu value=%llu hr=%08lx generation=%llu qpcBegin=%lld qpcEnd=%lld",q,f,id,value,(unsigned long)hr,generation,begin,end);
+    if(uav_probe&&gameplay_gate()){
+        if(probe_sync_logs<probe_sync_limit){
+            ++probe_sync_logs;auto id=probe_private_id(f,probe_fence_guid,probe_fence_serial);
+            log("FG TRANSFER_SYNC method=Signal queue=%p fence=%p fenceId=%llu value=%llu hr=%08lx generation=%llu qpcBegin=%lld qpcEnd=%lld queueId=%llu tid=%lu internal=%d",q,f,id,value,(unsigned long)hr,generation,begin,end,probe_queue_identity(q),(unsigned long)GetCurrentThreadId(),probe_internal_signal);
+        }else if(!probe_sync_capped){probe_sync_capped=true;log("FG D5_LIMIT kind=sync max=%u generation=%llu qpc=%lld",probe_sync_limit,generation,qpc());}
     }return hr;
 }
 HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_wait)>(q,15);
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
     std::lock_guard<std::recursive_mutex> g(lock);
-    if(uav_probe&&probe_sync_logs<12000&&gameplay_gate()){
-        ++probe_sync_logs;auto id=probe_private_id(f,probe_fence_guid,probe_fence_serial);
-        log("FG TRANSFER_SYNC method=Wait queue=%p fence=%p fenceId=%llu value=%llu hr=%08lx generation=%llu qpcBegin=%lld qpcEnd=%lld",q,f,id,value,(unsigned long)hr,generation,begin,end);
+    if(uav_probe&&gameplay_gate()){
+        if(probe_sync_logs<probe_sync_limit){
+            ++probe_sync_logs;auto id=probe_private_id(f,probe_fence_guid,probe_fence_serial);
+            log("FG TRANSFER_SYNC method=Wait queue=%p fence=%p fenceId=%llu value=%llu hr=%08lx generation=%llu qpcBegin=%lld qpcEnd=%lld queueId=%llu tid=%lu internal=0",q,f,id,value,(unsigned long)hr,generation,begin,end,probe_queue_identity(q),(unsigned long)GetCurrentThreadId());
+        }else if(!probe_sync_capped){probe_sync_capped=true;log("FG D5_LIMIT kind=sync max=%u generation=%llu qpc=%lld",probe_sync_limit,generation,qpc());}
     }return hr;
 }
 void probe_list_hooks(ID3D12GraphicsCommandList *cl){
     // Failures affect diagnostic coverage only. Strict hooks remain intact.
-    bool ok=true;
+    bool ok=hook(cl,9,probe_close);
     ok=hook(cl,14,probe_dispatch)&&ok;ok=hook(cl,25,probe_pso)&&ok;ok=hook(cl,28,probe_heaps)&&ok;
     ok=hook(cl,29,probe_croot)&&ok;ok=hook(cl,30,probe_groot)&&ok;ok=hook(cl,31,probe_ctable)&&ok;ok=hook(cl,32,probe_gtable)&&ok;
     static unsigned reports=0;if(!ok&&reports++<8)log("FG TRANSFER_COVERAGE list=%p optionalHooks=0",cl);
 }
 void probe_device_hooks(ID3D12Device *d){
-    bool heap=hook(d,14,probe_heap),root=hook(d,16,probe_root),cbv=hook(d,17,probe_cbv),srv=hook(d,18,probe_srv),uav=hook(d,19,probe_uav);
-    log("FG TRANSFER_COVERAGE device=%p heap=%d root=%d cbv=%d srv=%d uav=%d lateHook=1",d,heap,root,cbv,srv,uav);
+    bool createList=hook(d,12,probe_create_list),heap=hook(d,14,probe_heap),root=hook(d,16,probe_root),cbv=hook(d,17,probe_cbv),srv=hook(d,18,probe_srv),uav=hook(d,19,probe_uav);
+    log("FG TRANSFER_COVERAGE device=%p heap=%d root=%d cbv=%d srv=%d uav=%d lateHook=1 createList=%d",d,heap,root,cbv,srv,uav,createList);
 }
 void probe_queue_hooks(ID3D12CommandQueue *q){
     bool signal=hook(q,14,probe_signal),wait=hook(q,15,probe_wait);

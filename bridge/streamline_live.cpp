@@ -190,7 +190,9 @@ struct ProbeState {
 };
 enum Kind { invalid,copy,cam,core,final,probe_full_copy,probe_other_copy };
 struct Op {Kind kind;uint64_t dst=0,src=0,packet=0;const char *reason=nullptr;unsigned a=0,b=0,c=0;};
-struct Record {uint64_t id=0;bool known=false,submitted=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;};
+struct Record {uint64_t id=0;bool known=false,submitted=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;
+    uint64_t probe_lifetime=0;bool probe_open_seen=false,probe_close_seen=false;size_t probe_closed_ops=0;
+};
 struct Provenance {uint64_t packet=0,record=0,submit=0,gen=0;ID3D12CommandQueue *queue=nullptr;Fence fence;};
 std::unordered_map<ID3D12GraphicsCommandList*,Record> records;
 std::unordered_map<uint64_t,Provenance> lineage;
@@ -253,7 +255,7 @@ void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEX
 }
 HRESULT STDMETHODCALLTYPE reset_list(ID3D12GraphicsCommandList *cl,ID3D12CommandAllocator *a,ID3D12PipelineState *p){
     auto fn=original<decltype(&reset_list)>(cl,10);auto hr=fn(cl,a,p);
-    if(SUCCEEDED(hr)){std::lock_guard<std::recursive_mutex> g(lock);retire(cl);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
+    if(SUCCEEDED(hr)){std::lock_guard<std::recursive_mutex> g(lock);retire(cl);probe_record_open(cl);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
 }
 void STDMETHODCALLTYPE clear_state(ID3D12GraphicsCommandList *cl,ID3D12PipelineState *p){
     auto fn=original<decltype(&clear_state)>(cl,11);
@@ -358,9 +360,25 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     std::vector<Record*> used;
     std::vector<std::pair<uint64_t,Op>> ops;
     // Preserve original recording facts separately from strict repeat rejection.
-    bool observe=uav_probe&&gameplay_gate()&&probe_submit_logs<4096;
+    bool observe=uav_probe&&gameplay_gate();
+    if(observe&&probe_execute_serial>=probe_execute_limit){
+        if(!probe_execute_capped)log("FG D5_LIMIT kind=execute max=%u generation=%llu qpc=%lld",probe_execute_limit,generation,qpc());
+        probe_execute_capped=true;observe=false;
+    }
     uint64_t observe_execute=observe?++probe_execute_serial:0;
     uint64_t observed_submit=submission_serial+1;
+    uint64_t observed_gen=generation;
+    bool fence_observe=false;
+    auto forward=[&](uint64_t strict_sub){
+        // Interval encloses the actual native call, not the preceding log work.
+        auto qid=observe_execute?probe_queue_identity(q):0;
+        guard.unlock();auto begin=qpc();fn(q,n,ls);auto end=qpc();guard.lock();
+        if(observe_execute){
+            log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld",
+                observe_execute,strict_sub,observed_gen,q,qid,(unsigned long)GetCurrentThreadId(),n,begin,end);
+            log("FG TRANSFER_EXECUTE execute=%llu queue=%p strictSubmit=%llu generation=%llu qpc=%lld",observe_execute,q,strict_sub,observed_gen,end);
+        }
+    };
     for(UINT i=0;ls&&i<n;++i){
         auto it=records.find(reinterpret_cast<ID3D12GraphicsCommandList*>(ls[i]));
         if(it==records.end())continue;
@@ -371,7 +389,11 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
             continue;
         }
         bool repeat=r.submitted||!r.known||std::find(used.begin(),used.end(),&r)!=used.end();
-        if(observe)probe_log_record(q,r,i,observed_submit,repeat,true,observe_execute);
+        if(observe){
+            probe_log_record(q,r,i,observed_submit,repeat,true,observe_execute);
+            for(auto &o:r.ops)
+                if(o.kind==final||o.kind==probe_full_copy||o.kind==probe_other_copy)fence_observe=true;
+        }
         if(repeat){
             for(auto &o:r.ops){if(auto *p=find_packet(o.packet))p->bad=true;if(o.dst)lineage.erase(o.dst);}
         }
@@ -382,7 +404,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     if(used.empty()){
         // Diagnostic-only compute/work candidates use a distinct attempt ID;
         // no strict lineage or fence is invented for an untracked submission.
-        guard.unlock();fn(q,n,ls);guard.lock();if(observe_execute)log("FG TRANSFER_EXECUTE execute=%llu queue=%p strictSubmit=0 generation=%llu qpc=%lld",observe_execute,q,generation,qpc());return;
+        forward(0);return;
     }
     uint64_t sub=++submission_serial;
     // The same native submission may contain both the final draw and copy.
@@ -414,10 +436,10 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         log("FG STAGE_SUBMIT stage=%u resolve=%llu packet=%llu gameRecording=%llu nativeRecording=%llu submit=%llu queue=%p generation=%llu",unsigned(o.kind),p->resolve,p->id,s->game_record,rec,sub,q,generation);
     }
     // Never hold the lineage lock while forwarding into another proxy.
-    guard.unlock();fn(q,n,ls);guard.lock();
-    if(observe_execute)log("FG TRANSFER_EXECUTE execute=%llu queue=%p strictSubmit=%llu generation=%llu qpc=%lld",observe_execute,q,sub,generation,qpc());
+    forward(sub);
     for(auto *r:used)r->submitted=true;
     Fence f=signal(q);
+    if(fence_observe)probe_track_fence(observe_execute,sub,observed_gen,q,f);
     for(auto &[rec,o]:ops)if(o.kind==probe_full_copy||o.kind==probe_other_copy)
         log("FG PROBE_COPY srcCookie=%llu dstCookie=%llu nativeRecording=%llu submit=%llu queue=%p generation=%llu fullCandidate=%d signalOK=%d fenceValue=%llu fenceDone=%d qpc=%lld",
             o.src,o.dst,rec,sub,q,generation,o.kind==probe_full_copy,bool(f),f.value,f.done(),qpc());
@@ -657,10 +679,14 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(!chain_info(sc)){
         off("chain_or_hooks_or_gameplay_gate");
         if(uav_probe&&gameplay_gate()){
+            probe_poll_fences();
             ComPtr<IDXGISwapChain3> s;
             if(SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&s)))){
                 unsigned i=s->GetCurrentBackBufferIndex();
-                if(i<probe_bb.size())log("FG PRESENT_SKIP call=%llu generation=%llu index=%u cookie=%llu reason=uav_probe_only qpc=%lld",call,generation,i,probe_bb[i],qpc());
+                if(i<probe_bb.size()){
+                    log("FG PRESENT_SKIP call=%llu generation=%llu index=%u cookie=%llu reason=uav_probe_only qpc=%lld",call,generation,i,probe_bb[i],qpc());
+                    log("FG D5_PRESENT call=%llu generation=%llu index=%u cookie=%llu queueId=%llu tid=%lu qpc=%lld",call,generation,i,probe_bb[i],probe_queue_identity(present_queue.Get()),(unsigned long)GetCurrentThreadId(),qpc());
+                }
             }
         }
         return 1; // Never tag or enable FG on the diagnostic UAV chain.

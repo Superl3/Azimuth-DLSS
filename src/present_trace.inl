@@ -7,6 +7,7 @@ static SRWLOCK azdx_lock=SRWLOCK_INIT;
 static struct {void **slot;void *original;} azdx_slots[AZDX_SLOTS];
 static unsigned azdx_count;
 static volatile LONG64 azdx_call_serial;
+static _Thread_local unsigned long long azdx_parent_call;
 static void *azdx_original(void **slot){
     void *original=NULL;
     AcquireSRWLockShared(&azdx_lock);
@@ -61,8 +62,8 @@ static unsigned long long azdx_begin(IDXGISwapChain1 *sc,const char *method,UINT
     if(!azvis_observing()&&!azsl_managed_chain)return 0;
     unsigned long long id=(unsigned long long)InterlockedIncrement64(&azdx_call_serial);
     AzdxObservation v=azdx_observe(sc);
-    log_msg("DXGI PRESENT_BEGIN call=%llu method=%s chain=%p hwnd=%p tid=%lu sync=%u flags=%u test=%d index=%u buffer=%p bufferOK=%d size=%ux%u fmt=%u descSize=%ux%u descFmt=%u buffers=%u qpc=%lld noRetainedRefs=1",
-        id,method,(void *)sc,(void *)v.hwnd,(unsigned long)GetCurrentThreadId(),sync,flags,(flags&DXGI_PRESENT_TEST)!=0,v.index,(void *)v.resource,v.buffer_ok,v.w,v.h,v.format,v.desc_w,v.desc_h,v.desc_format,v.buffer_count,azvis_qpc());
+    log_msg("DXGI PRESENT_BEGIN call=%llu method=%s chain=%p hwnd=%p tid=%lu sync=%u flags=%u test=%d index=%u buffer=%p bufferOK=%d size=%ux%u fmt=%u descSize=%ux%u descFmt=%u buffers=%u qpc=%lld noRetainedRefs=1 parentCall=%llu",
+        id,method,(void *)sc,(void *)v.hwnd,(unsigned long)GetCurrentThreadId(),sync,flags,(flags&DXGI_PRESENT_TEST)!=0,v.index,(void *)v.resource,v.buffer_ok,v.w,v.h,v.format,v.desc_w,v.desc_h,v.desc_format,v.buffer_count,azvis_qpc(),azdx_parent_call);
     return id;
 }
 static void azdx_end(unsigned long long id,HRESULT hr){
@@ -73,20 +74,22 @@ static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present));
     if(!original)return E_UNEXPECTED;
     unsigned long long id=azdx_begin(sc,"Present",sync,flags);
+    unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
     HRESULT hr=original(sc,sync,flags);
     if(tagged&&azsl_after)azsl_after(hr);
-    azdx_end(id,hr);return hr;
+    azdx_end(id,hr);azdx_parent_call=parent;return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UINT flags,const DXGI_PRESENT_PARAMETERS *params){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT,const DXGI_PRESENT_PARAMETERS *);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1));
     if(!original)return E_UNEXPECTED;
     unsigned long long id=azdx_begin(sc,"Present1",sync,flags);
+    unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
     HRESULT hr=original(sc,sync,flags,params);
     if(tagged&&azsl_after)azsl_after(hr);
-    azdx_end(id,hr);return hr;
+    azdx_end(id,hr);azdx_parent_call=parent;return hr;
 }
 static void azdx_resize_guard(const char *method,void *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt){
     if(azsl_managed_chain){if(sc==(void *)azsl_managed_chain&&azsl_change){InterlockedExchange(&azsl_profile_ready,0);azsl_change(azsl_managed_chain,0,0,S_OK);}}
