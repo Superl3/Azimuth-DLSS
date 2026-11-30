@@ -24,4 +24,4 @@ SLOT(ID3D12CommandQueue,Signal,14);SLOT(ID3D12CommandQueue,Wait,15);
 
 SLOT(ID3D12GraphicsCommandList,Close,9);SLOT(ID3D12Device,CreateCommandList,12);
 
-SLOT(ID3D12Fence,Signal,10);
+

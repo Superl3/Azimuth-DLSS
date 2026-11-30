@@ -69,15 +69,26 @@ static unsigned long long azdx_begin(IDXGISwapChain1 *sc,const char *method,UINT
 static void azdx_end(unsigned long long id,HRESULT hr){
     if(id)log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
 }
+static void azdx_d61_phase(unsigned long long id,const char *phase,HRESULT hr){
+    log_msg("DXGI D61_PRESENT_PHASE call=%llu phase=%s hr=%08lx tid=%lu qpc=%lld",id,phase,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
+}
 static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT flags){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present));
     if(!original)return E_UNEXPECTED;
     unsigned long long id=azdx_begin(sc,"Present",sync,flags);
     unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
+    int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
+    if(diagnostic)azdx_d61_phase(id,"before_enter",E_PENDING);
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
+    if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
     HRESULT hr=original(sc,sync,flags);
-    if(tagged&&azsl_after)azsl_after(hr);
+    if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
+    if(tagged&&azsl_after){
+        if(diagnostic)azdx_d61_phase(id,"after_enter",hr);
+        azsl_after(hr);
+        if(diagnostic)azdx_d61_phase(id,"after_return",hr);
+    }
     azdx_end(id,hr);azdx_parent_call=parent;return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UINT flags,const DXGI_PRESENT_PARAMETERS *params){
@@ -86,9 +97,17 @@ static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UIN
     if(!original)return E_UNEXPECTED;
     unsigned long long id=azdx_begin(sc,"Present1",sync,flags);
     unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
+    int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
+    if(diagnostic)azdx_d61_phase(id,"before_enter",E_PENDING);
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
+    if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
     HRESULT hr=original(sc,sync,flags,params);
-    if(tagged&&azsl_after)azsl_after(hr);
+    if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
+    if(tagged&&azsl_after){
+        if(diagnostic)azdx_d61_phase(id,"after_enter",hr);
+        azsl_after(hr);
+        if(diagnostic)azdx_d61_phase(id,"after_return",hr);
+    }
     azdx_end(id,hr);azdx_parent_call=parent;return hr;
 }
 static void azdx_resize_guard(const char *method,void *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt){

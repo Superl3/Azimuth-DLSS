@@ -6,6 +6,7 @@ typedef HRESULT (__cdecl *AzslCreate)(IDXGIFactory2 *,IUnknown *,HWND,const DXGI
 static _Thread_local int azsl_in_factory;
 static volatile LONG azsl_selected,azsl_profile_ready;
 static IDXGISwapChain1 *azsl_managed_chain;
+static int azsl_d61_final_write,azsl_d61_trace;
 static int (__cdecl *azsl_ready)(void);
 static void (__cdecl *azsl_register_queue)(ID3D12CommandQueue *);
 static int (__cdecl *azsl_native_chain)(IDXGISwapChain1 *,IDXGISwapChain1 **);
@@ -18,6 +19,14 @@ static void (__cdecl *azsl_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,I
 static void (__cdecl *azsl_observe_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,uint64_t,uint64_t,int,unsigned);
 static int (__cdecl *azsl_before)(IDXGISwapChain1 *,UINT,uint64_t);
 static void (__cdecl *azsl_after)(HRESULT);
+static int azsl_d61_env(const wchar_t *name){
+    wchar_t value[2];return GetEnvironmentVariableW(name,value,2)==1&&value[0]==L'1';
+}
+static int azsl_d61_active_trace(void){
+    if(!azsl_d61_trace)return 0;
+    wchar_t path[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_ACTIVE_FILE",path,ARRAYSIZE(path));
+    return n&&n<ARRAYSIZE(path)&&GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
+}
 static int azsl_requested(void){
     wchar_t path[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_CHAIN_PROBE",path,ARRAYSIZE(path));
     return n&&n<ARRAYSIZE(path);
@@ -42,6 +51,9 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
 #undef AZSL_LOAD
     if(!azsl_ready||!azsl_register_queue||!azsl_native_chain||!azsl_change||!azsl_camera_begin||!azsl_camera_end||
        !azsl_core||!azsl_wants_final||!azsl_final||!azsl_before||!azsl_after||!azsl_observe_final){log_msg("STREAMLINE CHAIN_PREPARE missing_exports");return 0;}
+    azsl_d61_final_write=azsl_d61_env(L"FH2_D61_FINAL_WRITE");
+    azsl_d61_trace=azsl_d61_env(L"FH2_D61_PRESENT_TRACE");
+    log_msg("STREAMLINE D61_CONFIG finalWrite=%d trace=%d",azsl_d61_final_write,azsl_d61_trace);
     *chain=NULL;azsl_in_factory=1;
     *result=create(factory,queue,hwnd,desc,fullscreen,output,chain);
     azsl_in_factory=0;

@@ -67,6 +67,8 @@ sl::DLSSGOptions options;
 bool initialized=false, enabled=false, armed=false, hdr=false, shape=false, fatal=false;
 // Exact observed FH2 UAV chain: producer diagnostics only, never FG-ready.
 bool uav_probe=false;
+// D6.1 independent diagnostic opt-ins; never influence strict eligibility.
+bool probe_final_write_enabled=false,probe_live_list_read_enabled=false;
 bool producer_ready(){return shape||uav_probe;}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
@@ -244,7 +246,7 @@ void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resourc
     auto fn=original<decltype(&copy_resource)>(cl,17);
     {std::lock_guard<std::recursive_mutex> g(lock);uint64_t dst=cookie(d),src=cookie(s);
      if(dst)add(cl,{src&&src!=dst?copy:invalid,dst,src,0,"CopyResource"});
-     else if(auto probe=observed_cookie(d)){probe_track_source(src);add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}}
+     else if(auto probe=observed_cookie(d)){if(probe_final_write_enabled)probe_track_source(src);add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}}
     fn(cl,d,s);
 }
 void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *d,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *s,const D3D12_BOX *b){
@@ -256,7 +258,7 @@ void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEX
        d->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&s->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
        d->SubresourceIndex==0&&s->SubresourceIndex==0&&(!b||(b->left==0&&b->top==0&&b->front==0&&b->right==ow&&b->bottom==oh&&b->back==1));
      if(dst)add(cl,{full&&src&&dst!=src?copy:invalid,dst,src,0,"CopyTextureRegion",x,y,z});
-     else if(probe){probe_track_source(src);add(cl,{full&&src?probe_full_copy:probe_other_copy,probe,src,0,"CopyTextureRegion",x,y,z});}}
+     else if(probe){if(probe_final_write_enabled)probe_track_source(src);add(cl,{full&&src?probe_full_copy:probe_other_copy,probe,src,0,"CopyTextureRegion",x,y,z});}}
     fn(cl,d,x,y,z,s,b);
 }
 HRESULT STDMETHODCALLTYPE reset_list(ID3D12GraphicsCommandList *cl,ID3D12CommandAllocator *a,ID3D12PipelineState *p){
@@ -589,6 +591,9 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     ComPtr<IUnknown> base;
     if(get_native(sc.Get(),reinterpret_cast<void**>(base.GetAddressOf()))!=sl::Result::eOk||!base||base.Get()==sc.Get())return E_NOINTERFACE;
     device=dev;present_queue=q;managed=sc.Get();enabled=env(L"FH2_STREAMLINE_LIVE_FG");
+    probe_final_write_enabled=env(L"FH2_D61_FINAL_WRITE");
+    probe_live_list_read_enabled=env(L"FH2_D61_LIVE_LIST_READ");
+    log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
     initialized=ensure_hooks();if(!initialized)enabled=false;
     chain_info(managed);
     log("FG OWNER managed=%p physical=%p queue=%p device=%p hooks=%d requested=%d generation=%llu",managed,base.Get(),present_queue.Get(),device.Get(),initialized,enabled,generation);
@@ -680,7 +685,7 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
 }
 AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
     std::lock_guard<std::recursive_mutex> g(lock);
-    if(!initialized||fatal||!hdr||!uav_probe||!gameplay_gate())return;
+    if(!probe_final_write_enabled||!initialized||fatal||!hdr||!uav_probe||!gameplay_gate())return;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target);
     auto id=t?cookie(t.Get()):0;

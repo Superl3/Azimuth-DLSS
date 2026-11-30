@@ -35,5 +35,26 @@ class Evidence(unittest.TestCase):
         r=analyze(frame(1,1,1,1,2))
         self.assertEqual(r["sdk_multiple_frame_candidates"],0)
         self.assertFalse(r["actual_display_proof"])
+class RegressionIsolationContract(unittest.TestCase):
+    def test_no_cpu_fence_signal_hook(self):
+        root=Path(__file__).resolve().parents[1]
+        probe=(root/"bridge/streamline_transfer_probe.inl").read_text()
+        checks=(root/"bridge/streamline_vtable_check.cpp").read_text()
+        self.assertNotIn("probe_cpu_fence_hook",probe)
+        self.assertNotIn("probe_cpu_signal(",probe)
+        self.assertNotIn("SLOT(ID3D12Fence,Signal,10)",checks)
+    def test_opt_in_and_observation_only(self):
+        root=Path(__file__).resolve().parents[1]
+        bridge=(root/"bridge/streamline_live.cpp").read_text()
+        proxy=(root/"src/preview_capture.inl").read_text()
+        probe=(root/"bridge/streamline_transfer_probe.inl").read_text()
+        self.assertIn("probe_final_write_enabled=false,probe_live_list_read_enabled=false",bridge)
+        self.assertIn('probe_final_write_enabled=env(L"FH2_D61_FINAL_WRITE")',bridge)
+        self.assertIn('probe_live_list_read_enabled=env(L"FH2_D61_LIVE_LIST_READ")',bridge)
+        self.assertIn("if(!probe_final_write_enabled||!initialized",bridge)
+        self.assertEqual(proxy.count("azsl_d61_final_write&&azsl_observe_final"),2)
+        self.assertIn("if(probe_live_list_read_enabled){",probe)
+        self.assertIn("if(!p||p->probe_only||p->bad",bridge)
+
 if __name__=="__main__":
     unittest.main()

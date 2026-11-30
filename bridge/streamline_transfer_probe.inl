@@ -256,11 +256,13 @@ void probe_log_record(ID3D12CommandQueue *q,ID3D12CommandList *cl,const Record &
     for(auto &o:r.ops)if(is_bb(o.dst)||probe_is_final(o.dst)||probe_is_final(o.src)){relevant=true;break;}
     if(!relevant)return;
     ++probe_submit_logs;uint64_t attempt=++probe_attempt;
-    // Read only: a stale object's address cannot be blessed at submission.
-    uint64_t live=0;UINT sz=sizeof(live);
-    if(!cl||FAILED(cl->GetPrivateData(probe_list_guid,&sz,&live))||sz!=sizeof(live))live=0;
-    log("FG D6_LIST attempt=%llu execute=%llu recording=%llu generation=%llu liveLifetimeId=%llu recordedLifetimeId=%llu lifetimeMatch=%d origin=%u openSeen=%d closeSeen=%d ops=%zu closedOps=%zu finalWrites=%zu closedFinalWrites=%zu overflow=%d qpc=%lld",
-        attempt,exec,r.id,generation,live,r.probe_lifetime,live&&live==r.probe_lifetime,r.probe_origin,r.probe_open_seen,r.probe_close_seen,r.ops.size(),r.probe_closed_ops,r.final_writes.size(),r.probe_closed_writes,r.probe_final_overflow,qpc());
+    if(probe_live_list_read_enabled){
+        // Read only: a stale object's address cannot be blessed at submission.
+        uint64_t live=0;UINT sz=sizeof(live);
+        if(!cl||FAILED(cl->GetPrivateData(probe_list_guid,&sz,&live))||sz!=sizeof(live))live=0;
+        log("FG D6_LIST attempt=%llu execute=%llu recording=%llu generation=%llu liveLifetimeId=%llu recordedLifetimeId=%llu lifetimeMatch=%d origin=%u openSeen=%d closeSeen=%d ops=%zu closedOps=%zu finalWrites=%zu closedFinalWrites=%zu overflow=%d qpc=%lld",
+            attempt,exec,r.id,generation,live,r.probe_lifetime,live&&live==r.probe_lifetime,r.probe_origin,r.probe_open_seen,r.probe_close_seen,r.ops.size(),r.probe_closed_ops,r.final_writes.size(),r.probe_closed_writes,r.probe_final_overflow,qpc());
+    }
     for(auto &m:r.final_writes)
         log("FG D6_FINAL_EXECUTE attempt=%llu execute=%llu recording=%llu generation=%llu recordGeneration=%llu resolve=%llu gameRecording=%llu cookie=%llu packet=%llu afterOp=%u routed=%d missing=%u repeatOrUnknown=%d qpc=%lld",
             attempt,exec,r.id,generation,m.gen,m.resolve,m.game_record,m.cookie,m.packet,m.ordinal,m.routed,m.missing,repeat,qpc());
@@ -284,32 +286,10 @@ void probe_log_record(ID3D12CommandQueue *q,ID3D12CommandList *cl,const Record &
         }
     }
 }
-HRESULT STDMETHODCALLTYPE probe_cpu_signal(ID3D12Fence *f,UINT64 value){
-    auto fn=original<decltype(&probe_cpu_signal)>(f,10);
-    auto begin=qpc();auto hr=fn(f,value);auto end=qpc();
-    std::lock_guard<std::recursive_mutex> g(lock);
-    if(uav_probe&&gameplay_gate()){
-        if(probe_sync_logs<probe_sync_limit){
-            ++probe_sync_logs;auto id=probe_private_id(f,probe_fence_guid,probe_fence_serial);
-            log("FG D6_CPU_SIGNAL fenceId=%llu value=%llu hr=%08lx generation=%llu tid=%lu qpcBegin=%lld qpcEnd=%lld",
-                id,value,(unsigned long)hr,generation,(unsigned long)GetCurrentThreadId(),begin,end);
-        }else if(!probe_sync_capped){probe_sync_capped=true;log("FG D5_LIMIT kind=sync max=%u generation=%llu qpc=%lld",probe_sync_limit,generation,qpc());}
-    }return hr;
-}
-void probe_cpu_fence_hook(ID3D12Fence *f){
-    if(!f||!uav_probe||probe_internal_signal)return;
-    auto slot=vslot(f,10);
-    static std::vector<void**> reported;
-    if(std::find(reported.begin(),reported.end(),slot)!=reported.end())return;
-    bool ok=hook(f,10,probe_cpu_signal);
-    if(reported.size()<32){
-        reported.push_back(slot);
-        log("FG D6_FENCE_COVERAGE tableSlot=%p cpuSignalHook=%d lateHook=1 generation=%llu qpc=%lld",slot,ok,generation,qpc());
-    }
-}
+// D6.1 deliberately does not hook ID3D12Fence::Signal. CPU fence
+// workers must not enter the sidecar shared lock/PrivateData path.
 HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_signal)>(q,14);
-    {std::lock_guard<std::recursive_mutex> g(lock);probe_cpu_fence_hook(f);}
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
     std::lock_guard<std::recursive_mutex> g(lock);
     if(uav_probe&&gameplay_gate()){
@@ -321,7 +301,6 @@ HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT
 }
 HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_wait)>(q,15);
-    {std::lock_guard<std::recursive_mutex> g(lock);probe_cpu_fence_hook(f);}
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
     std::lock_guard<std::recursive_mutex> g(lock);
     if(uav_probe&&gameplay_gate()){

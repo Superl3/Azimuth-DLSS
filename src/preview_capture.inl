@@ -398,7 +398,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                 identity=(uintptr_t)t->res;
                 // Independent observation only. Retain the validated live resource
                 // until the post-draw marker, even when replay/input gates fail.
-                if(hash==0x577d52ef&&azsl_observe_final&&azsl_live_available()){
+                if(hash==0x577d52ef&&azsl_d61_final_write&&azsl_observe_final&&azsl_live_available()){
                     fg_observed_target=t->res;ID3D12Resource_AddRef(fg_observed_target);
                 }
             }
@@ -552,8 +552,12 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
         visible_note_final(identity,(uintptr_t)input,cl,s->trace_recording_id,resolve,hash,routed,missing);
     // A marker also exists when no FG packet/HUDless texture was allocated.
     // Null target is an explicit observation gap, not an inferred identity.
-    if(hash==0x577d52ef&&azsl_observe_final&&azsl_live_available())
+    if(hash==0x577d52ef&&azsl_d61_final_write&&azsl_observe_final&&azsl_live_available()){
+        int trace=azsl_d61_active_trace();
+        if(trace)log_msg("STREAMLINE D61_FINAL_CALL phase=enter resolve=%llu recording=%llu tid=%lu qpc=%lld",resolve,s->trace_recording_id,(unsigned long)GetCurrentThreadId(),azvis_qpc());
         azsl_observe_final(cl,fg_observed_target,resolve,s->trace_recording_id,routed,missing);
+        if(trace)log_msg("STREAMLINE D61_FINAL_CALL phase=return resolve=%llu recording=%llu tid=%lu qpc=%lld",resolve,s->trace_recording_id,(unsigned long)GetCurrentThreadId(),azvis_qpc());
+    }
     if(fg_observed_target)ID3D12Resource_Release(fg_observed_target);
     if(target)ID3D12Resource_Release(target);
     if(hdr.scene_ref)ID3D12Resource_Release(hdr.scene_ref);
