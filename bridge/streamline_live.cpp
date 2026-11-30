@@ -109,11 +109,17 @@ void reset_metadata(Packet &p){
     p.id=p.resolve=p.seq=p.gen=0;p.reset=p.bad=p.presented=p.tagged=p.quarantined=p.probe_only=false;
     p.camera={};p.core={};p.final={};p.consumption={};p.token=nullptr;
 }
+// Probe packets never acquire an SDK token. Keep all existing stage
+// retirement/fence guards; correct only the 12-slot observation boundary.
+constexpr bool probe_window_elapsed(uint64_t resolve,uint64_t previous){
+    return resolve>=previous&&resolve-previous>=slots;
+}
+static_assert(!probe_window_elapsed(111,100)&&probe_window_elapsed(112,100)&&!probe_window_elapsed(99,100));
 Packet *allocate(uint64_t resolve,uint64_t seq){
     for(auto &p:ring){
         if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
           (!p.tagged||(!p.quarantined&&p.consumption.done()))&&
-          (p.bad||p.presented||p.gen!=generation||resolve>p.resolve+slots)){
+          (p.bad||p.presented||p.gen!=generation||(p.probe_only?probe_window_elapsed(resolve,p.resolve):resolve>p.resolve+slots))){
             if(p.probe_only)log("FG PROBE_RETIRE resolve=%llu packet=%llu generation=%llu cameraSubmitted=%d cameraDone=%d coreSubmitted=%d coreDone=%d finalSubmitted=%d finalDone=%d bad=%d qpc=%lld",p.resolve,p.id,p.gen,p.camera.submitted,p.camera.fence.done(),p.core.submitted,p.core.fence.done(),p.final.submitted,p.final.fence.done(),p.bad,qpc());
             reset_metadata(p);
         }
