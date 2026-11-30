@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <share.h>
 #include "streamline_queue_ready.h"
+#include "streamline_frame_contract.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -74,6 +75,7 @@ bool uav_probe=false;
 // D6.1 independent diagnostic opt-ins; never influence strict eligibility.
 bool probe_final_write_enabled=false,probe_live_list_read_enabled=false;
 bool probe_managed_only=false,probe_light_observe=false,probe_timeline_enabled=false;
+bool probe_contract_enabled=false;
 bool producer_ready(){return (shape&&!probe_light_observe)||uav_probe;}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
@@ -431,10 +433,13 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     uint64_t observe_execute=observe?++probe_execute_serial:0;
     uint64_t observed_submit=submission_serial+1;
     uint64_t observed_gen=generation;
+    uint64_t observed_qid=observe_execute?probe_queue_identity(q):0;
+    bool contract=d9_window(observe);
+    bool contract_copy=false;
     bool fence_observe=false;unsigned unknown_lists=0,empty_lists=0;
     auto forward=[&](uint64_t strict_sub){
         // Interval encloses the actual native call, not the preceding log work.
-        auto qid=observe_execute?probe_queue_identity(q):0;
+        auto qid=observed_qid;
         guard.unlock();auto begin=qpc();fn(q,n,ls);auto end=qpc();guard.lock();
         if(observe_execute){
             log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld unknownLists=%u emptyLists=%u",
@@ -444,17 +449,21 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     };
     for(UINT i=0;ls&&i<n;++i){
         auto it=records.find(reinterpret_cast<ID3D12GraphicsCommandList*>(ls[i]));
-        if(it==records.end()){++unknown_lists;continue;}
+        if(it==records.end()){++unknown_lists;if(contract)d9_contract.gap();continue;}
         auto &r=it->second;
         if(r.ops.empty()){
             if(r.work.empty()&&r.final_writes.empty())++empty_lists;
             // A compute descriptor candidate may not create any strict op.
-            if(observe&&(!r.work.empty()||!r.final_writes.empty()))probe_log_record(q,ls[i],r,i,observed_submit,r.submitted||!r.known,false,observe_execute);
+            if(observe&&(!r.work.empty()||!r.final_writes.empty())){
+                auto live=probe_log_record(q,ls[i],r,i,observed_submit,r.submitted||!r.known,false,observe_execute);
+                if(contract)d9_record(r,live,q,observed_qid,observed_submit,observe_execute,r.submitted||!r.known,n);
+            }
             continue;
         }
         bool repeat=r.submitted||!r.known||std::find(used.begin(),used.end(),&r)!=used.end();
         if(observe){
-            probe_log_record(q,ls[i],r,i,observed_submit,repeat,true,observe_execute);
+            auto live=probe_log_record(q,ls[i],r,i,observed_submit,repeat,true,observe_execute);
+            if(contract)contract_copy=d9_record(r,live,q,observed_qid,observed_submit,observe_execute,repeat,n)||contract_copy;
             for(auto &o:r.ops)
                 if(o.kind==final||o.kind==probe_full_copy||o.kind==probe_other_copy)fence_observe=true;
         }
@@ -522,6 +531,10 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         else{if(v.submit==sub)v.fence=f;++it;}
     }
     if(lineage.size()>512){lineage.clear();fatal=true;}
+    if(contract&&d9_running&&generation==observed_gen){
+        d9_contract.finish(sub,qpc(),bool(f));
+        if(contract_copy&&f)d9_remember_copy(observe_execute,sub,observed_gen,f);
+    }
 }
 bool ensure_hooks(){
     if(!device||!present_queue)return false;
@@ -651,6 +664,8 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     probe_managed_only=env(L"FH2_D8_MANAGED_ONLY");
     probe_light_observe=env(L"FH2_D8_LIGHT_OBSERVE");
     probe_timeline_enabled=env(L"FH2_D8_TIMELINE");
+    probe_contract_enabled=env(L"FH2_D9_FRAME_CONTRACT")&&probe_final_write_enabled&&probe_live_list_read_enabled&&!probe_managed_only;
+    log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
     log("FG D8_CONFIG managedOnly=%d lightObserve=%d timeline=%d nonblocking=1",probe_managed_only,probe_light_observe,probe_timeline_enabled);
     initialized=!probe_managed_only&&ensure_hooks();if(!initialized)enabled=false;
@@ -782,10 +797,12 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                 unsigned i=s->GetCurrentBackBufferIndex();
                 if(i<probe_bb.size()){
                     log("FG PRESENT_SKIP call=%llu generation=%llu index=%u cookie=%llu reason=uav_probe_only qpc=%lld",call,generation,i,probe_bb[i],qpc());
-                    log("FG D5_PRESENT call=%llu generation=%llu index=%u cookie=%llu queueId=%llu tid=%lu qpc=%lld",call,generation,i,probe_bb[i],probe_queue_identity(present_queue.Get()),(unsigned long)GetCurrentThreadId(),qpc());
+                    auto qid=probe_queue_identity(present_queue.Get());
+                    log("FG D5_PRESENT call=%llu generation=%llu index=%u cookie=%llu queueId=%llu tid=%lu qpc=%lld",call,generation,i,probe_bb[i],qid,(unsigned long)GetCurrentThreadId(),qpc());
+                    if(d9_window(true))d9_present(call,i,probe_bb[i],qid);
                 }
             }
-        }
+        }else d9_window(false);
         return 1; // Never tag or enable FG on the diagnostic UAV chain.
     }
     if(probe_light_observe){off("light_probe_only");return 1;}
