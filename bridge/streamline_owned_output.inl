@@ -15,7 +15,7 @@ struct OwnedOutputCheck {
     ComPtr<ID3D12Resource> physical_readback;
 };
 constexpr unsigned output_preflight_count=3,owned_fg_copy_slots=8;
-constexpr unsigned default_fg_burst_count=120,extended_fg_burst_count=600;
+constexpr unsigned default_fg_burst_count=120,extended_fg_burst_count=1800;
 std::array<OwnedOutputCheck,output_preflight_count+owned_fg_copy_slots> output_checks{};
 unsigned owned_fg_burst_count=default_fg_burst_count;
 bool output_failed=false;

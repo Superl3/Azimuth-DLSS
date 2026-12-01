@@ -65,7 +65,7 @@ void log_physical_execute(ID3D12CommandQueue *queue,UINT count,ID3D12CommandList
     for(UINT i=0;i<count;++i){
         auto r=records.find(reinterpret_cast<ID3D12GraphicsCommandList*>(lists[i]));
         if(r==records.end()||r->second.physical_generation!=generation||!r->second.physical_count||!gameplay_gate())continue;
-        constexpr uint64_t limit=2048;
+        constexpr uint64_t limit=4096;
         if(physical_executions>=limit){
             if(physical_executions++==limit)log("FG PHYSICAL_LIMIT generation=%llu qpc=%lld",generation,qpc());
             return;
