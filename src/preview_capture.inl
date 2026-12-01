@@ -54,6 +54,10 @@ static unsigned azpv_producer_wait_ms;
 static int azpv_gpu_wait;
 /* Reuse only private immutable snapshots after all recording fences retire. */
 static ID3D12Resource *azpv_snapshot_cache[AZPV_TOTAL];
+/* One shader-visible HDR heap per live group, owned for the lifetime of
+   g_device. A live group cannot be allocated again until preview_reap_live
+   has observed every recording reset and completed submission fence. */
+static ID3D12DescriptorHeap *azpv_hdr_heaps[AZPV_LIVE];
 static uint64_t azpv_play_attempts,azpv_play_recorded,azpv_play_completed,azpv_play_busy,azpv_play_native,azpv_play_reuse,azpv_play_stats_ms;
 static struct {uint64_t resolve;uintptr_t postfx,composite;unsigned stages;} azpv_auto_chain;
 static wchar_t azpv_dir[MAX_PATH];
@@ -505,7 +509,8 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
             if(capture)g->requested_mask|=1536u;
             if(hash==0x577d52ef&&azvis_hdr&&chain&&!missing&&target){
                 AzpvBatch *batch=preview_batch(i,cl,s->trace_recording_id);
-                int result=batch?visible_hdr_finalize(&g->visible,cl,s,&hdr,target,resolve,copy_match,capture||fg_capture):0;
+                ID3D12DescriptorHeap **live_heap=i<AZPV_GROUPS?NULL:&azpv_hdr_heaps[i-AZPV_GROUPS];
+                int result=batch?visible_hdr_finalize(&g->visible,cl,s,&hdr,target,resolve,copy_match,capture||fg_capture,live_heap):0;
                 if(result==1)routed=1;
                 if(result==1&&fg_capture){
                     g->requested_mask|=1024u|131072u;

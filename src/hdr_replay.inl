@@ -3,7 +3,7 @@
    SAME SR scene outside conservative native HUD regions. No Present hook.
    Offscreen by default; native target replacement requires explicit opt-in. */
 #include "hdr_replay_policy.h"
-static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *v,AzrpBindings *a,AzrpBindings *b,AzrpBindings *f,unsigned long long resolve){
+static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *v,AzrpBindings *a,AzrpBindings *b,AzrpBindings *f,unsigned long long resolve,ID3D12DescriptorHeap **live_heap){
     memset(a,0,sizeof(*a));memset(b,0,sizeof(*b));memset(f,0,sizeof(*f));
     unsigned passes=v->fg_hudless?3u:2u;
     AzrpRootEvidence e;memset(&e,0,sizeof(e));UINT bytes=(UINT)sizeof(e);
@@ -54,15 +54,25 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
     }
     if(req[3].mode==AZRB_DIRECT&&!(s->trace_graphics_cbv_mask&azrb_bit(req[3].root))){reason="direct_cb0";goto done;}
     if(req[3].mode==AZRB_CONSTANT&&(s->trace_graphics_constant_words[req[3].root]&7)!=7){reason="constant_cb0";goto done;}
-    D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=passes*total;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if(FAILED(real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&v->heap))||!v->heap){reason="heap_allocation";goto done;}
+    ID3D12DescriptorHeap **heap_slot=live_heap?live_heap:&v->heap;
+    int reused=*heap_slot!=NULL;
+    if(!reused){
+        D3D12_DESCRIPTOR_HEAP_DESC hd={0};
+        hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors=live_heap?AZRB_HEAP_LIMIT:passes*total;
+        hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ID3D12DescriptorHeap *created=NULL;
+        if(FAILED(real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&created))||!created){reason="heap_allocation";goto done;}
+        *heap_slot=created;
+    }
+    ID3D12DescriptorHeap *heap=*heap_slot;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-    v->heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(v->heap,&cpu);
-    v->heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(v->heap,&gpu);
+    heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&cpu);
+    heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap,&gpu);
     for(unsigned pass=0;pass<passes;++pass){
         AzrpBindings *o=pass==2?f:pass?b:a;unsigned start=pass*total;
-        o->heap=v->heap;o->num_heaps=s->num_heaps;o->mask=mask;
-        for(UINT i=0;i<s->num_heaps;++i)o->heaps[i]=(int)i==hi?v->heap:s->heaps[i];
+        o->heap=heap;o->num_heaps=s->num_heaps;o->mask=mask;
+        for(UINT i=0;i<s->num_heaps;++i)o->heaps[i]=(int)i==hi?heap:s->heaps[i];
         for(unsigned r=0;r<AZRB_TABLES;++r)if(mask&azrb_bit(r))o->tables[r].ptr=gpu.ptr+(UINT64)(start+base[r])*azrp_shadow_inc;
         if(sampler.mode==AZRB_TABLE){o->mask|=azrb_bit(sampler.root);o->tables[sampler.root]=s->tables[sampler.root];}
         for(unsigned i=0;i<count;++i){
@@ -76,8 +86,8 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
             }else real_CopyDescriptorsSimple(g_device,1,dst,azrp_shadow_handle(d[i]->shadow),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
     }
-    log_msg("VISIBLE HDR_BINDINGS resolve=%llu t0Root=%u t1Root=%u t2Root=%u cb0Mode=%u entries=%u nativeCurve=1 nativeLevels=1 graphicsRestore=%d computeRestore=%d",
-        resolve,req[0].root,req[1].root,req[2].root,req[3].mode,passes*total,graphics,compute);
+    log_msg("VISIBLE HDR_BINDINGS resolve=%llu t0Root=%u t1Root=%u t2Root=%u cb0Mode=%u entries=%u nativeCurve=1 nativeLevels=1 graphicsRestore=%d computeRestore=%d heap=%p pooled=%d reused=%d",
+        resolve,req[0].root,req[1].root,req[2].root,req[3].mode,passes*total,graphics,compute,(void *)heap,live_heap!=NULL,reused);
     ok=1;
 done:
     ReleaseSRWLockExclusive(&azt_lock);
@@ -85,7 +95,7 @@ done:
     return ok;
 }
 static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,const AzHdrContract *h,
-    ID3D12Resource *target,unsigned long long resolve,int copy_match,int capture){
+    ID3D12Resource *target,unsigned long long resolve,int copy_match,int capture,ID3D12DescriptorHeap **live_heap){
     AcquireSRWLockShared(&azt_lock);
     int active=azvis_window_locked();
     ReleaseSRWLockShared(&azt_lock);
@@ -119,7 +129,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
     D3D12_CPU_DESCRIPTOR_HANDLE fg_rtv=rtv[mode==2?3u:2u];
     if(v->fg_hudless)real_CreateRenderTargetView(g_device,v->fg_hudless,NULL,fg_rtv);
     AzrpBindings a,b,f;
-    if(!azhdr_final_bindings(s,h,v,&a,&b,&f,resolve))return 0;
+    if(!azhdr_final_bindings(s,h,v,&a,&b,&f,resolve,live_heap))return 0;
     /* Native final draw already ran. Snapshot the exact current inputs,
        not an earlier possibly stale composite. Only t0/t2 transition;
        t1 and CB0 remain in the native state. */
