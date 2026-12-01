@@ -625,18 +625,21 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination)
         deferred_generation=generation;deferred_observed_resolve=0;
     }
     Packet *next=nullptr;
-    uint64_t oldest=UINT64_MAX;
+    Packet *oldest=nullptr;
     unsigned pending=0;
     for(unsigned i=deferred_begin;i<ring.size();++i){
         auto &p=ring[i];
         if(!p.id||p.gen!=generation||p.bad||p.quarantined||p.resolve<=deferred_observed_resolve)continue;
-        oldest=(std::min)(oldest,p.resolve);++pending;
+        if(!oldest||p.resolve<oldest->resolve)oldest=&p;
+        ++pending;
         if(!p.owned_source||!p.owned_color||!d13_inputs_done(p))continue;
         if(!next||p.resolve<next->resolve)next=&p;
     }
-    if(!next||next->resolve!=oldest){
-        log("FG DEFERRED_PENDING generation=%llu call=%llu index=%u destination=%llu pending=%u qpc=%lld",
-            generation,call,index,destination,pending,qpc());
+    if(!next||next!=oldest){
+        log("FG DEFERRED_PENDING generation=%llu call=%llu index=%u destination=%llu pending=%u oldestResolve=%llu cameraDone=%d coreDone=%d finalDone=%d qpc=%lld",
+            generation,call,index,destination,pending,oldest?oldest->resolve:0,
+            oldest&&oldest->camera.fence.done(),oldest&&oldest->core.fence.done(),
+            oldest&&oldest->final.fence.done(),qpc());
         return nullptr;
     }
     const uint64_t prior=deferred_observed_resolve;
@@ -697,9 +700,8 @@ struct Active {uint64_t packet=0,call=0,gen=0;uint32_t index=0;bool reset=false;
 thread_local Active active;
 
 bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call){
-    // A history gap ends this trial. The original game path remains available.
-    if(burst_frames&&(!armed||p.resolve!=last_resolve+1||p.reset))return false;
-    const bool reset=!burst_frames;
+    if(armed&&(last_generation!=p.gen||p.resolve!=last_resolve+1||p.reset))return false;
+    const bool reset=!armed;
     sl::Constants camera;
     if(!camera_constants(p,camera,reset)||
        new_token(p.token,&(++token_serial))!=sl::Result::eOk||!p.token){
@@ -959,16 +961,15 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     if(d9_window(true))transfer=d9_present(call,i,probe_bb[i],qid);
                     auto *owned=observe_owned_present(call,i,probe_bb[i]);
                     if(verify_owned_output&&owned&&!flags&&call&&transfer.dst){
-                        const bool continuity=!burst_frames||(armed&&owned->resolve==last_resolve+1&&!owned->reset);
+                        const bool continuity=!armed||(last_generation==owned->gen&&owned->resolve==last_resolve+1&&!owned->reset);
                         const bool burst=burst_requested&&!burst_cancelled&&continuity&&
                             burst_frames<owned_fg_burst_count&&owned_output_preflight();
                         const bool copied=copy_owned_output(*owned,s.Get(),i,transfer,call,burst);
                         if(burst){
                             if(copied&&tag_owned_frame(*owned,transfer,i,call))return 1;
-                            // A busy submit lock before the first SDK frame
-                            // does not invalidate the preflight. A tag failure
-                            // or an interruption after activation does.
-                            if(copied||burst_frames)burst_cancelled=true;
+                            // Retry from a new history after a missed copy. A
+                            // rejected SDK operation ends the experiment.
+                            if(copied)burst_cancelled=true;
                             log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%u qpc=%lld",
                                 call,owned->resolve,copied,burst_cancelled,burst_frames,qpc());
                         }
@@ -976,7 +977,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                 }
             }
         }else d9_window(false);
-        if(armed){burst_cancelled=true;off("owned_fg_burst_end_or_gap");}
+        if(armed)off(burst_frames>=owned_fg_burst_count?"owned_fg_burst_limit":"owned_fg_history_gap");
         return 1;
     }
     if(probe_owned_enabled){off("d13_snapshot_only");return 1;}
@@ -1050,7 +1051,10 @@ AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
     log("FG PRESENT_RESULT call=%llu resolve=%llu token=%u reset=%d mode=%d hr=%08lx sdkResult=%u sdkStatus=%u framesSinceQuery=%u consumptionFence=%p consumptionValue=%llu sdkFence=%d qpc=%lld",
        a.call,p?p->resolve:0,p&&p->token?(uint32_t)*p->token:0,a.reset,armed,(unsigned long)hr,(unsigned)r,(unsigned)state.status,state.numFramesActuallyPresented,
        p?p->consumption.f.Get():nullptr,p?p->consumption.value:0,state.inputsProcessingCompletionFence!=nullptr,qpc());
-    if(FAILED(hr)||hr!=S_OK||r!=sl::Result::eOk||state.status!=sl::DLSSGStatus::eOk)off("present_or_sdk_status");
+    if(hr!=S_OK||r!=sl::Result::eOk||state.status!=sl::DLSSGStatus::eOk){
+        if(burst_requested&&p&&p->tagged)burst_cancelled=true;
+        off("present_or_sdk_status");
+    }
 }
 AZEXPORT void __cdecl azslObserveOwnedPhysical(IDXGISwapChain1 *sc,UINT flags,uint64_t parent,uint64_t call){
     if(!verify_physical_output||!parent||!call||flags)return;
