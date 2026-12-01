@@ -74,6 +74,11 @@ PFun_slDLSSGGetState *get_state=nullptr;
 PFun_slReflexSetOptions *reflex_options=nullptr;
 sl::DLSSGOptions options;
 bool initialized=false, enabled=false, armed=false, hdr=false, shape=false, fatal=false;
+bool owned_sdr_trial=false;
+unsigned chain_color_space=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+bool managed_color_ready(){
+    return owned_sdr_trial?chain_color_space==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:hdr;
+}
 // Exact observed FH2 UAV chain: producer diagnostics only, never FG-ready.
 bool uav_probe=false;
 // D6.1 independent diagnostic opt-ins; never influence strict eligibility.
@@ -823,6 +828,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     probe_contract_enabled=env(L"FH2_D9_FRAME_CONTRACT")&&probe_final_write_enabled&&probe_live_list_read_enabled&&!probe_managed_only;
     probe_owned_enabled=env(L"FH2_D13_OWNED_SNAPSHOT");
     observe_deferred_output=env(L"FH2_DEFERRED_OUTPUT_OBSERVE")&&!probe_owned_enabled&&!probe_managed_only;
+    owned_sdr_trial=observe_deferred_output&&env(L"FH2_STREAMLINE_SDR");
     verify_owned_output=observe_deferred_output&&probe_contract_enabled&&probe_timeline_enabled&&env(L"FH2_DEFERRED_OUTPUT_VERIFY");
     verify_physical_output=verify_owned_output&&env(L"FH2_DEFERRED_PHYSICAL_VERIFY");
     trace_physical_transfer=verify_physical_output&&env(L"FH2_DEFERRED_PHYSICAL_TRACE");
@@ -834,7 +840,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
     log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output&&!burst_requested);
     log("FG OWNED_OUTPUT_CONFIG verify=%d physical=%d maxCopies=%u mode=0",verify_owned_output,verify_physical_output,output_preflight_count);
-    log("FG OWNED_FG_CONFIG requested=%d maximum=%u reserve=%d",burst_requested,owned_fg_burst_count,burst_reserve);
+    log("FG OWNED_FG_CONFIG requested=%d maximum=%u reserve=%d sdr=%d colorSpace=%u",burst_requested,owned_fg_burst_count,burst_reserve,owned_sdr_trial,chain_color_space);
     log("FG D13_CONFIG requested=%d forceOff=%d maxSamples=%u regularSlots=%u sampledTiles=3 tileSize=32 ui=NOT_PROVIDED",probe_owned_enabled,probe_owned_enabled,d13_max_samples,slots);
     log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
@@ -853,7 +859,7 @@ AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
     if(!patch(q.Get(),10,reinterpret_cast<void*>(&execute))){fatal=true;log("FG FATAL native_queue_hook_failed queue=%p",q.Get());}
     else probe_queue_hooks(q.Get());
 }
-AZEXPORT int __cdecl azslReady(){std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&hdr&&producer_ready();}
+AZEXPORT int __cdecl azslReady(){std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
     std::lock_guard<std::recursive_mutex> g(lock);if(!out||!get_native||sc!=managed)return 0;*out=nullptr;
     ComPtr<IUnknown> base;if(get_native(sc,reinterpret_cast<void**>(base.GetAddressOf()))!=sl::Result::eOk||!base)return 0;
@@ -863,13 +869,16 @@ AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned co
     std::lock_guard<std::recursive_mutex> g(lock);if(sc!=managed)return;
     if(action==0){off("resize");++generation;lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;}
     else if(action==1){if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);}
-    else if(action==2&&SUCCEEDED(hr)){bool pq=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-        if(pq!=hdr){off("colorspace");++generation;lineage.clear();hdr=pq;}if(!probe_managed_only)chain_info(sc);}
-    log("FG CHAIN action=%d hr=%08lx generation=%llu pq=%d shape=%d",action,(unsigned long)hr,generation,hdr,shape);
+    else if(action==2&&SUCCEEDED(hr)){
+        if(color!=chain_color_space){off("colorspace");++generation;lineage.clear();}
+        chain_color_space=color;hdr=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        if(!probe_managed_only)chain_info(sc);
+    }
+    log("FG CHAIN action=%d hr=%08lx generation=%llu pq=%d shape=%d colorSpace=%u",action,(unsigned long)hr,generation,hdr,shape,chain_color_space);
 }
 AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCommandList *cl,uint64_t resolve,uint64_t recording,uint64_t seq,D3D12_CPU_DESCRIPTOR_HANDLE *rt){
     std::lock_guard<std::recursive_mutex> g(lock);
-    if(!initialized||fatal||!hdr||!producer_ready()||!rt||!resolve||!recording||!wrapper||!gameplay_gate())return 0;
+    if(!initialized||fatal||!managed_color_ready()||!producer_ready()||!rt||!resolve||!recording||!wrapper||!gameplay_gate())return 0;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     if(!n||n.Get()==cl||!hook_list(n.Get()))return 0;
     auto &r=record(n.Get());if(!r.known||r.submitted)return 0;
@@ -913,7 +922,7 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
     add(n.Get(),{core,0,0,p->id});
 }
 AZEXPORT int __cdecl azslWantsFinal(uint64_t resolve){
-    std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&hdr&&producer_ready()&&final_packet(resolve)!=nullptr;
+    std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;
 }
 AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording){
     std::lock_guard<std::recursive_mutex> g(lock);auto *p=final_packet(resolve);
@@ -935,13 +944,13 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
         log("FG DEFERRED_SNAPSHOT generation=%llu packet=%llu resolve=%llu source=%llu recording=%llu slot=%zu copied=%d qpc=%lld",
             generation,p->id,p->resolve,id,r.id,static_cast<size_t>(p-&ring[deferred_begin]),copied,qpc());
     }
-    add(n.Get(),{final,id,0,p->id,"NativeHDRFinal"});
+    add(n.Get(),{final,id,0,p->id,owned_sdr_trial?"NativeSDRFinal":"NativeHDRFinal"});
     if(p->probe_only){probe_note_final(id,probe_light_observe?0:probe_view_identity(t.Get()),p->resolve,p->id);}
     log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
 }
 AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
     std::lock_guard<std::recursive_mutex> g(lock);
-    if(!probe_final_write_enabled||!initialized||fatal||!hdr||!uav_probe||!gameplay_gate())return;
+    if(!probe_final_write_enabled||!initialized||fatal||!managed_color_ready()||!uav_probe||!gameplay_gate())return;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target);
     auto id=t?cookie(t.Get()):0;
@@ -970,7 +979,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
     if(verify_owned_output)poll_owned_output();
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
-    if(!initialized||fatal||!hdr){off("chain_or_hooks_or_gameplay_gate");return 1;}
+    if(!initialized||fatal||!managed_color_ready()){off("chain_or_hooks_or_gameplay_gate");return 1;}
     if(!chain_info(sc)){
         if(uav_probe&&gameplay_gate()){
             probe_poll_fences();d13_poll();

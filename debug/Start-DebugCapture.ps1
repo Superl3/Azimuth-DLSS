@@ -92,7 +92,8 @@ if($FGInputProbe){
 $streamlineTrial=[bool]($StreamlineFG -or $StreamlineControl)
 if($StreamlineFG -and $StreamlineControl){throw 'Choose either StreamlineFG or StreamlineControl.'}
 if($streamlineTrial){
-    if(!$AutoTest -or !$InstallProxy -or $ProxyMode -ne 'ReShade' -or !$VisibleHDR -or !$HDRLive -or !$NoJitter -or $HUD -ne 'delta' -or $Quality -ne 'quality' -or $Output -ne '3840x1600' -or ($RenderSize -and $RenderSize -ne '2592x1080') -or !$ReadyFile -or !$ConfirmSmoothMotionOff -or $FGInputProbe -or $NRTemporalProbe -or $NRGuideProbe -or $VisibleMarker -or $DepthInverted -or $MVJittered -or $MVScaleX -ne 1 -or $MVScaleY -ne 1){throw 'Streamline trial requires the fixed FH2 HDR Quality profile, HUD delta, NoJitter, ReShade, AutoTest, ReadyFile, ConfirmSmoothMotionOff; no other probes or guide overrides.'}
+    $streamlineColorSupported=($VisibleHDR -and $HDRLive) -or ($VisibleSR -and !$VisibleHDR -and $StreamlineControl)
+    if(!$AutoTest -or !$InstallProxy -or $ProxyMode -ne 'ReShade' -or !$streamlineColorSupported -or !$NoJitter -or $HUD -ne 'delta' -or $Quality -ne 'quality' -or $Output -ne '3840x1600' -or ($RenderSize -and $RenderSize -ne '2592x1080') -or !$ReadyFile -or !$ConfirmSmoothMotionOff -or $FGInputProbe -or $NRTemporalProbe -or $NRGuideProbe -or $VisibleMarker -or $DepthInverted -or $MVJittered -or $MVScaleX -ne 1 -or $MVScaleY -ne 1){throw 'Streamline trial requires fixed FH2 Quality, live HDR or SDR StreamlineControl, HUD delta, NoJitter, ReShade, AutoTest, ReadyFile and ConfirmSmoothMotionOff. Disable other probes and guide overrides.'}
     $RenderSize='2592x1080'
     $PresentTrace=$true
     if(!$StreamlineRuntime){throw 'Specify a separate official Streamline 2.14.1 runtime folder.'}
@@ -353,6 +354,8 @@ try {
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_RUNTIME',$(if($streamlineTrial){$StreamlineRuntime}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_LOGS',$(if($streamlineTrial){$streamlineLogs}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_NATIVE_SR',$(if($streamlineTrial){'1'}else{$null}),'Process')
+        $oldEnv['FH2_STREAMLINE_SDR'] = [Environment]::GetEnvironmentVariable('FH2_STREAMLINE_SDR','Process')
+        [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_SDR',$(if($streamlineTrial -and !$VisibleHDR){'1'}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_LIVE_FG',$(if($StreamlineFG){'1'}elseif($streamlineTrial){'0'}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_ACTIVE_FILE',$(if($streamlineTrial){$ReadyFile}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('AZIMUTH_SR_MODE',$(if($Preview){'preview'}else{'debug'}),'Process')

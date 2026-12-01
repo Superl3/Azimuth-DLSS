@@ -1,5 +1,32 @@
 # FH2 HDR Streamline live integration (experimental)
 
+## Owned output via the managed swapchain
+
+The owned-output experiment supports the observed 2592×1080 → 3840×1600 RGB10 FH2 chain with HDR10 PQ or SDR sRGB. It uses the game's native final shader for the owned color and HUD-less inputs. Its SDR profile requires `-VisibleSR -StreamlineControl`. The HDR profile uses `-VisibleHDR -HDRLive -StreamlineControl`. Keep the fixed Quality, HUD Delta, NoJitter, ReShade and ProducerGpuWait settings shown below. Select the corresponding HDR or SDR setting in FH2 before launching.
+
+Use the local owned-output artifact and set these opt-ins in the same PowerShell before starting the launcher. They enable the owned experiment through `-StreamlineControl` after physical RGB preflight verifies three frames.
+
+```powershell
+$env:FH2_D61_FINAL_WRITE = '1'
+$env:FH2_D61_LIVE_LIST_READ = '1'
+$env:FH2_D61_PRESENT_TRACE = '1'
+$env:FH2_D8_LIGHT_OBSERVE = '1'
+$env:FH2_D8_TIMELINE = '1'
+$env:FH2_D9_FRAME_CONTRACT = '1'
+$env:FH2_DEFERRED_OUTPUT_OBSERVE = '1'
+$env:FH2_DEFERRED_OUTPUT_VERIFY = '1'
+$env:FH2_DEFERRED_PHYSICAL_VERIFY = '1'
+$env:FH2_DEFERRED_PHYSICAL_TRACE = '1'
+$env:FH2_DEFERRED_WRITER_READBACK = '1'
+$env:FH2_DEFERRED_FG_BURST = '1'
+$env:FH2_DEFERRED_FG_RESERVE = '1'
+$env:FH2_DEFERRED_FG_EXTENDED = '1'
+```
+
+The extended trial caps FG at 1,800 inputs. The game retains the frame-latency waitable. Input, destination and completion checks apply to every dispatched frame. Remove the ReadyFile before voluntarily leaving gameplay during a trial. A timed capture also stops providing owned Final input once the configured Visible SR window expires. SDK `framesSinceQuery` counts all presents since the last query. Physical PresentMon display rows include both rendered and generated output.
+
+The older direct-lineage HDR investigation follows below.
+
 Target only FH2, 2592x1080 -> 3840x1600 RGB10 PQ/BT.2020, DLSS Quality, HUD Delta, no jitter, no NR evaluation, one interpolated frame. Keep ReShade as dxgi.dll; the temporary proxy is dxgi-dlaa.dll. Do not enable Smooth Motion for azimuth.exe during either trial.
 
 ## Reproduce

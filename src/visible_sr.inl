@@ -349,7 +349,8 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     if(!merge){log_msg("VISIBLE SKIP resolve=%llu stage=final reason=no_exact_sdr_pso",resolve);return 0;}
     v->merged=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(probe){v->probe_final=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);if(!v->probe_final)return 0;}
-    if(azvis_fg_probe&&allow_probe&&!probe)v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if(!probe&&((azvis_fg_probe&&allow_probe)||(azsl_live_available()&&azsl_wants_final&&azsl_wants_final(resolve))))
+        v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=(probe?2u:1u)+(v->fg_hudless?1u:0u);
     if(!v->merged||!real_CreateDescriptorHeap||FAILED(real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&v->rtv))||!v->rtv){
         log_msg("VISIBLE SKIP resolve=%llu stage=final reason=merge_allocation",resolve);return 0;
@@ -386,6 +387,7 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     LARGE_INTEGER qpc;QueryPerformanceCounter(&qpc);
     if(probe){log_msg("VISIBLE PROBE_FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativePreserved=1 presentVerified=0",resolve,(void *)cl,v->recording,(void *)v->probe_final,(long long)qpc.QuadPart);return 2;}
     v->routed=1;v->target_id=(uintptr_t)target;
+    if(v->fg_hudless&&azsl_live_available()&&azsl_final)azsl_final(cl,target,v->fg_hudless,resolve,v->recording);
     log_msg("VISIBLE FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativeFinalShader=1 marker=%d presentVerified=0",resolve,(void *)cl,v->recording,(void *)target,(long long)qpc.QuadPart,azvis_marker);
     return 1;
 }
