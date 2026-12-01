@@ -228,8 +228,12 @@ struct Rig {
             mode_name(mode),opt.hardware,ad.Description,ad.VendorId,ad.DeviceId,(unsigned long)ad.AdapterLuid.HighPart,(unsigned long)ad.AdapterLuid.LowPart);
         check(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)),"D3D12CreateDevice");
         D3D12_COMMAND_QUEUE_DESC q{};q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
-        for(auto *p:{&producer,&copy,&output})check(device->CreateCommandQueue(&q,IID_PPV_ARGS(p->ReleaseAndGetAddressOf())),"CreateCommandQueue");
-        for(auto *f:{&produced,&snapshot,&copied,&overwritten,&consumed})check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(f->ReleaseAndGetAddressOf())),"CreateFence");
+        // WRL overloads operator& for out parameters; use the actual
+        // C++ ComPtr addresses here rather than ComPtrRef temporaries.
+        for(auto *p:{std::addressof(producer),std::addressof(copy),std::addressof(output)})
+            check(device->CreateCommandQueue(&q,IID_PPV_ARGS(p->ReleaseAndGetAddressOf())),"CreateCommandQueue");
+        for(auto *f:{std::addressof(produced),std::addressof(snapshot),std::addressof(copied),std::addressof(overwritten),std::addressof(consumed)})
+            check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(f->ReleaseAndGetAddressOf())),"CreateFence");
         need(producer.Get()!=copy.Get()&&producer.Get()!=output.Get()&&copy.Get()!=output.Get(),"queue alias");
         need(producer->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT&&copy->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT&&output->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT,"queue type mismatch");
         std::printf("D11_QUEUES producer=%p copy=%p output=%p produced=%p snapshot=%p snapshotOwner=%s copied=%p overwritten=%p consumed=%p\n",
