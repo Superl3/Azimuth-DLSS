@@ -168,6 +168,7 @@ struct Cmd {
 using Payload=std::array<ComPtr<ID3D12Resource>,plane_count>;
 // Keep the baseline resource patterns and GPU graph intact.
 #include "d12_streamline_mode_off.inl"
+#include "d121_device_diagnostics.inl"
 struct Slot {
     Lease lease;
     unsigned logical_index=0,source_index=0,physical_index=UINT_MAX;
@@ -177,7 +178,7 @@ struct Slot {
     ComPtr<ID3D12Fence> sdk_fence;Id sdk_value=0;
     Cmd logical,produce,overwrite,output;
 };
-struct Options {bool hardware=false,present=false;unsigned frames=1024;std::string mode="both";Backend backend=Backend::native;};
+struct Options {bool hardware=false,present=false,dred=false;unsigned frames=1024;std::string mode="both",resize_api="auto",present_api="alternate",off_policy="legacy";Backend backend=Backend::native;};
 struct Window {
     HWND hwnd=nullptr;
     ~Window(){if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);}
@@ -223,13 +224,49 @@ struct Rig {
     Id generation=1,next_frame=0,serial=0,last_output=0,last_retired=0,last_producer_signal=0;
     unsigned logical_returns=0,verified=0,presents=0,discards=0,stale_rejects=0,test_presents=0,peak_slots=0;
     Id backpressure=0,combined_hash=14695981039346656037ull;
-    bool pq_set=false;
+    bool pq_set=false,first_failure_logged=false;
+    Id active_frame=0;
+    const char *active_phase="init";
+    bool resize1()const{return opt.resize_api=="auto"?mode==Mode::producer:opt.resize_api=="buffers1";}
+    bool present1(Id id)const{return opt.present_api=="alternate"?id%2==0:opt.present_api=="present1";}
+    void diagnose(const char *phase,Id id,HRESULT hr,bool hr_known=true)noexcept{
+        if(first_failure_logged)return;first_failure_logged=true;
+        HRESULT removed_reason=device?device->GetDeviceRemovedReason():E_POINTER;
+        std::printf("D121_FIRST_FAILURE phase=%s generation=%llu frame=%llu lastAllocated=%llu lastOutput=%llu hrKnown=%d hr=%08lx deviceAvailable=%d deviceReason=%08lx dredRequested=%d qpc=%llu\n",
+            phase,ull(generation),ull(id),ull(next_frame),ull(last_output),hr_known,(unsigned long)hr,bool(device),(unsigned long)removed_reason,opt.dred,ull(qpc()));
+        auto value=[](ID3D12Fence *f)->Id{return f?f->GetCompletedValue():0;};
+        std::printf("D121_FAILURE_FENCES producer=%llu snapshot=%llu logical=%llu overwrite=%llu output=%llu\n",
+            ull(value(produced.Get())),ull(value(snapshot.Get())),ull(value(copied.Get())),ull(value(overwritten.Get())),ull(value(consumed.Get())));
+        if(device&&(FAILED(removed_reason)||hr==DXGI_ERROR_DEVICE_REMOVED||hr==DXGI_ERROR_DEVICE_RESET||hr==DXGI_ERROR_DEVICE_HUNG))
+            d121_dred(device.Get());
+    }
+    void checkpoint(const char *phase,Id id){
+        active_phase=phase;active_frame=id;
+        HRESULT reason=device->GetDeviceRemovedReason();
+        std::printf("D121_DEVICE_CHECK phase=%s generation=%llu frame=%llu reason=%08lx qpc=%llu\n",phase,ull(generation),ull(id),(unsigned long)reason,ull(qpc()));
+        if(FAILED(reason)){diagnose(phase,id,reason);check(reason,phase);}
+    }
+    void name_payloads(){
+        if(!opt.dred)return;
+        auto prefix=L"D121.g"+std::to_wstring(generation)+L".";
+        for(unsigned i=0;i<source_count;++i)for(unsigned p=0;p<plane_count;++p)
+            d121_name(sources[i][p].Get(),prefix+L"source"+std::to_wstring(i)+L".plane"+std::to_wstring(p));
+        for(unsigned i=0;i<logical_count;++i)d121_name(logical[i].Get(),prefix+L"logical"+std::to_wstring(i));
+        for(unsigned i=0;i<slot_count;++i){
+            auto &s=slots[i];auto name=prefix+L"slot"+std::to_wstring(i)+L".";
+            for(unsigned p=0;p<plane_count;++p)d121_name(s.owned[p].Get(),name+L"owned"+std::to_wstring(p));
+            d121_name(s.logical.l.Get(),name+L"logicalList");d121_name(s.produce.l.Get(),name+L"producerList");
+            d121_name(s.overwrite.l.Get(),name+L"overwriteList");d121_name(s.output.l.Get(),name+L"outputList");
+        }
+    }
     Rig(const Options &o,Mode m):opt(o),mode(m){}
     ~Rig(){if(latency)CloseHandle(latency);}
     void init(){
         owner_check();
         std::printf("D12_BEGIN backend=%s mode=%s hardware=%d present=%d tid=%lu requestedFlags=%u\n",backend_name(opt.backend),mode_name(mode),opt.hardware,opt.present,(unsigned long)owner,flags());
-        if(is_sl())sdk.init();
+        std::printf("D121_CONFIG resizeApi=%s selectedResize=%s presentApi=%s offPolicy=%s dred=%d mode=%s\n",opt.resize_api.c_str(),resize1()?"ResizeBuffers1":"ResizeBuffers",opt.present_api.c_str(),opt.off_policy.c_str(),opt.dred,mode_name(mode));
+        if(opt.dred)d121_enable_dred();
+        if(is_sl()){sdk.legacy_off=opt.off_policy=="legacy";sdk.init();}
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");
         if(opt.hardware){
             for(UINT i=0;;++i){
@@ -253,6 +290,7 @@ struct Rig {
             check(queue_device->CreateCommandQueue(&q,IID_PPV_ARGS(p->ReleaseAndGetAddressOf())),"CreateCommandQueue");
         for(auto *f:{std::addressof(produced),std::addressof(snapshot),std::addressof(copied),std::addressof(overwritten),std::addressof(consumed)})
             check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(f->ReleaseAndGetAddressOf())),"CreateFence");
+        if(opt.dred){d121_name(producer.Get(),L"D121.producer");d121_name(copy.Get(),L"D121.copy");d121_name(output.Get(),L"D121.output");}
         need(producer.Get()!=copy.Get()&&producer.Get()!=output.Get()&&copy.Get()!=output.Get(),"queue alias");
         need(producer->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT&&copy->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT&&output->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT,"queue type mismatch");
         std::printf("D11_QUEUES producer=%p copy=%p output=%p produced=%p snapshot=%p snapshotOwner=%s copied=%p overwritten=%p consumed=%p\n",
@@ -276,7 +314,7 @@ struct Rig {
             if(is_sl())sdk.off("created");
             observe_chain("created");refresh_latency();test_present();color_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         }
-        init_payloads();
+        init_payloads();checkpoint("init_complete",0);
     }
     void observe_chain(const char *phase){
         owner_check();DXGI_SWAP_CHAIN_DESC1 m{};check(chain->GetDesc1(&m),"managed GetDesc1");
@@ -327,7 +365,7 @@ struct Rig {
         UINT j=chain->GetCurrentBackBufferIndex();
         std::printf("D11_PRESENT_TEST generation=%llu before=%u after=%u hr=%08lx\n",ull(generation),i,j,(unsigned long)hr);
         need(hr==S_OK&&i==j&&!accepted_present(hr,DXGI_PRESENT_TEST),"DXGI_TEST unavailable/advanced");
-        ++test_presents;
+        ++test_presents;checkpoint("test_present",0);
     }
     void init_payloads(){
         need(pending.empty(),"resource init with pending outputs");
@@ -354,6 +392,7 @@ struct Rig {
             if(is_sl())s.camera_for_tag=staging(device.Get(),specs[4],false);
             s.logical.init(device.Get());s.produce.init(device.Get());s.overwrite.init(device.Get());s.output.init(device.Get());
         }
+        name_payloads();
         std::printf("D11_RESOURCES generation=%llu size=%ux%u sources=%u logical=%u owned=%u physical=%u committed=1 ui=NOT_PROVIDED\n",
             ull(generation),width,height,source_count,logical_count,slot_count,opt.present?2u:0u);
     }
@@ -385,7 +424,7 @@ struct Rig {
         return -1;
     }
     void enqueue(unsigned index){
-        auto &s=slots[index];Id id=++next_frame;
+        auto &s=slots[index];Id id=++next_frame;active_frame=id;active_phase="enqueue";
         need(s.lease.phase==Phase::free,"premature slot reuse");
         s.logical_index=static_cast<unsigned>((id-1)%logical_count);
         s.source_index=static_cast<unsigned>((id-1)%source_count);
@@ -425,6 +464,7 @@ struct Rig {
         auto state=sample();
         if(!s.lease.ready(generation,state))return false;
         Id id=s.lease.frame;
+        active_frame=id;active_phase="output_prepare";
         need(id>last_output,"duplicate/out-of-order output");
         UINT physical=UINT_MAX;
         if(opt.present){
@@ -450,6 +490,7 @@ struct Rig {
             read_plane(l,s.read_physical.Get(),s.backbuffer.Get(),specs[0]);
         }
         s.output.submit(output.Get());
+        if(opt.present&&generation==2&&id==Id(opt.frames/2+2))checkpoint("first_post_resize_output_submit",id);
         if(opt.present){
             HRESULT hr;UINT native_before=physical,native_after=UINT_MAX;
             ComPtr<IDXGISwapChain3> n;
@@ -462,20 +503,24 @@ struct Rig {
             }
             std::printf("D12_PRESENT_ENTER generation=%llu frame=%llu backend=%s managed=%p native=%p managedIndex=%u nativeIndex=%u destination=%p tid=%lu qpc=%llu\n",
                 ull(generation),ull(id),backend_name(opt.backend),chain.Get(),is_sl()?n.Get():chain.Get(),physical,native_before,s.backbuffer.Get(),(unsigned long)owner,ull(qpc()));
-            if(id%2){hr=chain->Present(0,0);}
-            else{DXGI_PRESENT_PARAMETERS pp{};hr=chain->Present1(0,0,&pp);}
+            active_phase=present1(id)?"Present1":"Present";active_frame=id;
+            if(present1(id)){DXGI_PRESENT_PARAMETERS pp{};hr=chain->Present1(0,0,&pp);}
+            else hr=chain->Present(0,0);
+            // Query removal before SDK GetState, cleanup or another GPU submission.
+            if(hr!=S_OK)diagnose(active_phase,id,hr);
             UINT after=chain->GetCurrentBackBufferIndex();
             native_after=is_sl()?n->GetCurrentBackBufferIndex():after;
             std::printf("D12_PRESENT_RETURN generation=%llu frame=%llu managedBefore=%u managedAfter=%u nativeBefore=%u nativeAfter=%u hr=%08lx tid=%lu qpc=%llu\n",
                 ull(generation),ull(id),physical,after,native_before,native_after,(unsigned long)hr,(unsigned long)owner,ull(qpc()));
+            if(hr!=S_OK)throw std::runtime_error("managed Present failed");
             if(is_sl()){sdk.end(hr,s.sdk_fence,s.sdk_value);if(s.sdk_value)++sdk_fences_returned;}
             std::printf("D11_REAL_PRESENT generation=%llu frame=%llu method=%s before=%u after=%u hr=%08lx qpc=%llu\n",
-                ull(generation),ull(id),id%2?"Present":"Present1",physical,after,(unsigned long)hr,ull(qpc()));
+                ull(generation),ull(id),present1(id)?"Present1":"Present",physical,after,(unsigned long)hr,ull(qpc()));
             need(accepted_present(hr,0)&&after<2&&after!=physical,"real Present did not succeed/rotate");
             ++presents;physical_busy[physical]=id;s.physical_index=physical;
         }
         // This proves our output copy/readback completed; never scanout or SDK consumption.
-        signal(output.Get(),consumed.Get(),id);last_output=id;
+        active_phase="output_signal";signal(output.Get(),consumed.Get(),id);last_output=id;
         std::printf("D11_OUTPUT_SUBMIT generation=%llu frame=%llu producer=%llu snapshot=%llu logical=%llu overwrite=%llu target=%llu qpc=%llu\n",
             ull(generation),ull(id),ull(state.producer),ull(state.snapshot),ull(state.logical),ull(state.overwrite),ull(id),ull(qpc()));
         return true;
@@ -494,6 +539,7 @@ struct Rig {
         auto &s=slots[pending.front()];auto state=sample();
         Id id=s.lease.frame,gen=s.lease.generation;
         if(s.lease.phase!=Phase::consuming||!completed(state.output,id))return false;
+        active_frame=id;active_phase="retire";
         if(s.sdk_value){need(bool(s.sdk_fence),"SDK fence missing");Id v=fence_value(s.sdk_fence.Get());if(!completed(v,s.sdk_value))return false;
             std::printf("D12_SDK_FENCE_DONE generation=%llu frame=%llu fence=%p target=%llu completed=%llu\n",ull(gen),ull(id),s.sdk_fence.Get(),ull(s.sdk_value),ull(v));}
         need(gen==generation&&id>last_retired,"stale/duplicate retire");
@@ -557,25 +603,33 @@ struct Rig {
             width=96;height=48;
             if(opt.present){
                 for(auto &t:slots)need(!t.backbuffer,"backbuffer retained before Resize");
-                HRESULT hr;
-                if(mode==Mode::copy)hr=chain->ResizeBuffers(2,width,height,color_format,flags());
-                else{UINT masks[2]={1,1};IUnknown *queues[2]={output.Get(),output.Get()};
-                    hr=chain->ResizeBuffers1(2,width,height,color_format,flags(),masks,queues);}
-                std::printf("D12_RESIZE generation=%llu method=%s hr=%08lx flags=%u width=%u height=%u\n",ull(generation),mode==Mode::copy?"ResizeBuffers":"ResizeBuffers1",(unsigned long)hr,flags(),width,height);
-                check(hr,"ResizeBuffers/ResizeBuffers1");
+                checkpoint("before_resize",id);
+                HRESULT hr;const char *method=resize1()?"ResizeBuffers1":"ResizeBuffers";
+                active_phase=method;
+                if(!resize1())hr=chain->ResizeBuffers(2,width,height,color_format,flags());
+                else{
+                    UINT masks[2]={1,1};IUnknown *queues[2]={output.Get(),output.Get()};
+                    ComPtr<IUnknown> native_queue;
+                    if(is_sl())sdk.call("slGetNativeResizeQueue",sdk.get_native(output.Get(),reinterpret_cast<void**>(native_queue.GetAddressOf())));
+                    std::printf("D121_RESIZE_QUEUE generation=%llu input0=%p input1=%p observedNative=%p mask0=%u mask1=%u\n",ull(generation),queues[0],queues[1],is_sl()?native_queue.Get():queues[0],masks[0],masks[1]);
+                    hr=chain->ResizeBuffers1(2,width,height,color_format,flags(),masks,queues);
+                }
+                std::printf("D12_RESIZE generation=%llu method=%s hr=%08lx flags=%u width=%u height=%u\n",ull(generation),method,(unsigned long)hr,flags(),width,height);
+                if(hr!=S_OK){diagnose(method,id,hr);throw std::runtime_error("ResizeBuffers failed");}
+                checkpoint("resize_returned",id);
                 DXGI_SWAP_CHAIN_DESC1 desc{};check(chain->GetDesc1(&desc),"post-resize GetDesc1");
                 need(desc.Width==width&&desc.Height==height&&desc.BufferCount==2,"resize descriptor mismatch");
                 if(is_sl()){sdk.dimensions(width,height);sdk.off("post_resize");}
                 observe_chain("resized");refresh_latency();color_space(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);test_present();
             }
-            init_payloads();
+            init_payloads();checkpoint("post_resize_resources",id);
         }
     }
     void run(){
         init();batch(opt.frames/2);discard_boundary(true);
         batch(opt.frames-opt.frames/2);discard_boundary(false);
         if(opt.present)test_present();
-        check(device->GetDeviceRemovedReason(),"GetDeviceRemovedReason");
+        checkpoint("before_shutdown",0);
         need(verified==opt.frames&&logical_returns==opt.frames+2&&discards==2&&stale_rejects==2&&peak_slots<=slot_count,"final accounting");
         need(presents==(opt.present?verified:0u),"real Present count mismatch");
         need(!opt.present||(app_waitable()?wait_ready==presents:(wait_calls==0&&latency_gets==0&&latency_sets==0)),"waitable ownership/count mismatch");
@@ -608,9 +662,16 @@ int main(int argc,char **argv){
                 need(end==n.size()&&count>=2&&count<=10000,"invalid frame count");opt.frames=static_cast<unsigned>(count);
             }else if(a=="--mode"&&i+1<argc)opt.mode=argv[++i];
             else if(a=="--backend"&&i+1<argc){std::string b=argv[++i];if(b=="native")opt.backend=Backend::native;else if(b=="streamline-app")opt.backend=Backend::app;else if(b=="streamline-sdk")opt.backend=Backend::sdk;else throw std::runtime_error("invalid backend");}
-            else throw std::runtime_error("usage: --warp|--hardware [--present] --frames 1024 --mode copy|producer|both");
+            else if(a=="--resize-api"&&i+1<argc)opt.resize_api=argv[++i];
+            else if(a=="--present-api"&&i+1<argc)opt.present_api=argv[++i];
+            else if(a=="--off-policy"&&i+1<argc)opt.off_policy=argv[++i];
+            else if(a=="--dred")opt.dred=true;
+            else throw std::runtime_error("usage: --warp|--hardware [--present] --frames 1024 --mode copy|producer|both --resize-api auto|buffers|buffers1 --present-api alternate|present|present1 --off-policy legacy|boundary [--dred]");
         }
         need(opt.mode=="copy"||opt.mode=="producer"||opt.mode=="both","invalid mode");
+        need(opt.resize_api=="auto"||opt.resize_api=="buffers"||opt.resize_api=="buffers1","invalid resize API");
+        need(opt.present_api=="alternate"||opt.present_api=="present"||opt.present_api=="present1","invalid Present API");
+        need(opt.off_policy=="legacy"||opt.off_policy=="boundary","invalid OFF policy");
         need(opt.backend==Backend::native||(opt.hardware&&opt.present&&opt.mode!="both"),"SL requires --hardware --present and one snapshot mode per process");
         LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
         std::printf("D11_BEGIN version=1 framesPerMode=%u present=%d hardware=%d qpcFrequency=%llu\n",opt.frames,opt.present,opt.hardware,ull(freq.QuadPart));
@@ -618,6 +679,7 @@ int main(int argc,char **argv){
             auto r=std::make_unique<Rig>(opt,mode);
             try{r->run();}
             catch(const std::exception &e){
+                r->diagnose(r->active_phase,r->active_frame,E_FAIL,false);
                 std::fprintf(stderr,"D12_FAILURE backend=%s mode=%s generation=%llu frame=%llu lastOutput=%llu what=%s\n",
                     backend_name(opt.backend),mode_name(mode),ull(r->generation),ull(r->next_frame),ull(r->last_output),e.what());
                 if(r->is_sl())r->sdk.failure_off();

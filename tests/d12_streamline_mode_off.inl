@@ -23,7 +23,7 @@ std::wstring env_path(const wchar_t *name){
 }
 struct D12Sdk {
     HMODULE module=nullptr;
-    bool initialized=false,off_confirmed=false;
+    bool initialized=false,off_confirmed=false,legacy_off=true;
     DWORD owner=0;
     Id generation=1,frame=0;
     std::wstring runtime,logs;
@@ -142,7 +142,8 @@ struct D12Sdk {
     void begin(Id gen,Id id,unsigned w,unsigned h,uint32_t camera_word,Id camera_hash,ID3D12Resource *depth,ID3D12Resource *mv,ID3D12Resource *hud,ID3D12Resource *backbuffer,unsigned index){
         using namespace DirectX;
         thread();generation=gen;frame=id;need(!active_token&&!tags_maybe_live&&id<UINT32_MAX,"previous token still active");
-        off("frame");
+        if(legacy_off)off("frame");
+        else{need(off_confirmed,"no successful OFF request");std::printf("D121_OFF_HELD phase=frame generation=%llu frame=%llu requested=OFF tid=%lu\n",ull(generation),ull(frame),(unsigned long)owner);}
         uint32_t frame_index=static_cast<uint32_t>(id);
         call("slGetNewFrameToken",new_token(active_token,&frame_index));
         need(active_token&&static_cast<uint32_t>(*active_token)==frame_index,"frame token mismatch");
@@ -211,7 +212,9 @@ struct D12Sdk {
             value=state.lastPresentInputsProcessingCompletionFenceValue;
         }
         need(clear_tags(),"SDK tag clear failed");
-        active_token=nullptr;off("after_present");
+        active_token=nullptr;
+        if(legacy_off)off("after_present");
+        else{need(off_confirmed,"no successful OFF request");std::printf("D121_OFF_HELD phase=after_present generation=%llu frame=%llu requested=OFF tid=%lu\n",ull(generation),ull(frame),(unsigned long)owner);}
     }
     void failure_off()noexcept{
         if(initialized){

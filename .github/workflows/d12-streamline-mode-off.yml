@@ -1,4 +1,4 @@
-name: D12 standalone Streamline mode-off prototype
+name: D12.1 standalone Streamline resize isolation
 'on':
   workflow_dispatch:
   push:
@@ -7,6 +7,7 @@ name: D12 standalone Streamline mode-off prototype
     paths:
       - 'tests/test_d12_owned_gpu.cpp'
       - 'tests/d12_streamline_mode_off.inl'
+      - 'tests/d121_device_diagnostics.inl'
       - 'tools/verify_d12_owned_log.py'
       - 'docs/FG_D12_STREAMLINE_MODE_OFF.md'
       - '.github/workflows/d12-streamline-mode-off.yml'
@@ -37,7 +38,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path d12-build/source/bridge,d12-build/source/tests,d12-build/source/tools -Force | Out-Null
           Copy-Item bridge/owned_gpu_policy.h d12-build/source/bridge/
-          Copy-Item tests/test_d11_owned_gpu.cpp,tests/test_d12_owned_gpu.cpp,tests/d12_streamline_mode_off.inl d12-build/source/tests/
+          Copy-Item tests/test_d11_owned_gpu.cpp,tests/test_d12_owned_gpu.cpp,tests/d12_streamline_mode_off.inl,tests/d121_device_diagnostics.inl d12-build/source/tests/
           Copy-Item tools/verify_d11_owned_log.py,tools/verify_d12_owned_log.py d12-build/source/tools/
           Copy-Item tools/verify_d11_owned_log.py,tools/verify_d12_owned_log.py,docs/FG_D12_STREAMLINE_MODE_OFF.md -Destination d12-build
           git rev-parse HEAD | Set-Content -Encoding ascii d12-build/commit.txt
@@ -70,6 +71,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: azimuth-d12-streamline-mode-off-windows-x64
+          name: azimuth-d121-streamline-resize-isolation-windows-x64
           path: d12-build/
           if-no-files-found: error
