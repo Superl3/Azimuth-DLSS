@@ -108,9 +108,10 @@ struct Packet {
     ComPtr<ID3D12DescriptorHeap> camera_heap;
     sl::FrameToken *token=nullptr;
 };
-constexpr unsigned deferred_slots=4;
+constexpr unsigned default_deferred_slots=4, reserved_deferred_slots=6;
+unsigned deferred_slots=default_deferred_slots;
 constexpr unsigned deferred_begin=slots+d13_max_samples;
-std::array<Packet,deferred_begin+deferred_slots> ring{};
+std::array<Packet,deferred_begin+reserved_deferred_slots> ring{};
 uint64_t deferred_generation=0,deferred_observed_resolve=0;
 bool is_deferred_slot(const Packet &p){return &p>=&ring[deferred_begin]&&&p<=&ring.back();}
 bool d13_wants_sample(uint64_t resolve);
@@ -147,7 +148,7 @@ Packet *allocate(uint64_t resolve,uint64_t seq){
         p.id=++serial;p.resolve=resolve;p.seq=seq;p.gen=generation;p.probe_only=true;p.d13_pinned=true;
         d13_reserve(p);return &p;
     }
-    if(observe_deferred_output&&uav_probe)for(unsigned i=deferred_begin;i<ring.size();++i){
+    if(observe_deferred_output&&uav_probe)for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i){
         auto &p=ring[i];
         if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
            (!p.owned_output||p.owned_output.done())&&(!p.tagged||(p.consumption&&p.consumption.done()))&&
@@ -647,6 +648,21 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination)
             oldest&&oldest->final.fence.done(),qpc());
         return nullptr;
     }
+    // In the opt-in reserve trial, start with one more Resolve queued than
+    // the normal two-stage producer lead. The oldest frame still needs all
+    // its fences complete; the following packets must exist in sequence.
+    if(burst_reserve&&!armed&&!burst_cancelled&&burst_frames<owned_fg_burst_count&&owned_output_preflight()){
+        unsigned successors=0;
+        for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i){
+            const auto &p=ring[i];
+            if(p.id&&p.gen==generation&&!p.bad&&!p.quarantined&&p.resolve==next->resolve+1)successors|=1;
+            if(p.id&&p.gen==generation&&!p.bad&&!p.quarantined&&p.resolve==next->resolve+2)successors|=2;
+        }
+        if(successors!=3){
+            log("FG OWNED_FG_RESERVE call=%llu resolve=%llu successors=%u pending=%u qpc=%lld",call,next->resolve,successors,pending,qpc());
+            return nullptr;
+        }
+    }
     const uint64_t prior=deferred_observed_resolve;
     deferred_observed_resolve=next->resolve;
     log("FG DEFERRED_READY generation=%llu call=%llu index=%u destination=%llu packet=%llu resolve=%llu priorResolve=%llu slot=%zu source=%llu final=%p cameraFence=%llu coreFence=%llu finalFence=%llu qpc=%lld",
@@ -812,10 +828,12 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     trace_physical_transfer=verify_physical_output&&env(L"FH2_DEFERRED_PHYSICAL_TRACE");
     read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
     burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
+    burst_reserve=burst_requested&&env(L"FH2_DEFERRED_FG_RESERVE");
+    deferred_slots=burst_reserve?reserved_deferred_slots:default_deferred_slots;
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
     log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output&&!burst_requested);
     log("FG OWNED_OUTPUT_CONFIG verify=%d physical=%d maxCopies=%u mode=0",verify_owned_output,verify_physical_output,output_preflight_count);
-    log("FG OWNED_FG_CONFIG requested=%d maximum=%u",burst_requested,owned_fg_burst_count);
+    log("FG OWNED_FG_CONFIG requested=%d maximum=%u reserve=%d",burst_requested,owned_fg_burst_count,burst_reserve);
     log("FG D13_CONFIG requested=%d forceOff=%d maxSamples=%u regularSlots=%u sampledTiles=3 tileSize=32 ui=NOT_PROVIDED",probe_owned_enabled,probe_owned_enabled,d13_max_samples,slots);
     log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);

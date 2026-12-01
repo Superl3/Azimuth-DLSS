@@ -17,7 +17,7 @@ struct OwnedOutputCheck {
 constexpr unsigned output_preflight_count=3,owned_fg_burst_count=120;
 std::array<OwnedOutputCheck,output_preflight_count+owned_fg_burst_count> output_checks{};
 bool output_failed=false;
-bool burst_requested=false,burst_cancelled=false;
+bool burst_requested=false,burst_cancelled=false,burst_reserve=false;
 unsigned burst_frames=0;
 
 bool owned_output_preflight(){
