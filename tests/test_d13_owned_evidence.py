@@ -22,6 +22,7 @@ def fixture():
                   f'FG D13_VERIFY_SUBMIT {f} laterPacket={later} recording={v} submit={v} value=7']
         for plane,bytes_ in PLANES.items():
             lines.append(f'FG D13_PAYLOAD {f} laterResolve={lr} plane={plane} mapOK=1 equal=1 bytes={bytes_} first=1234567890abcdef second=1234567890abcdef')
+        lines.append(f'FG D13_SOURCE_MATCH {f} mapOK=1 equal=1 bytes=12288 original=1234567890abcdef owned=1234567890abcdef')
         lines.append(f'FG D13_COMPLETE {f} cookie=4 laterResolve={lr} verificationRecording={v} verifyFenceDone=1 initialStagesDone=1 payloadSamplesEqual=1 sourceMapOK=1 sourceChanged=1 sourceFirst=1234567890abcdef sourceLater=2234567890abcdef bytes=12288 sampledOnly=1 strictReady=0 mode=0')
     return lines
 class Test(unittest.TestCase):
@@ -34,5 +35,6 @@ class Test(unittest.TestCase):
     def test_missing_stage(self):self.assertFalse(self.good([x for x in fixture() if 'stage=3' not in x]))
     def test_stale_generation(self):self.assertFalse(self.good([x.replace('D13_VERIFY_SUBMIT generation=3','D13_VERIFY_SUBMIT generation=2') for x in fixture()]))
     def test_missing_marker(self):self.assertFalse(self.good([x for x in fixture() if 'FG D6_FINAL_RECORD' not in x]))
+    def test_initial_source_mismatch(self):self.assertFalse(self.good([x.replace('D13_SOURCE_MATCH','D13_SOURCE_MATCH').replace('original=1234567890abcdef','original=2234567890abcdef') for x in fixture()]))
     def test_one_sample(self):self.assertFalse(self.good(fixture()[:next(i for i,x in enumerate(fixture()) if 'D13_RESERVE generation=3 packet=3' in x)]))
 if __name__=='__main__':unittest.main()

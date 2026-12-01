@@ -26,7 +26,7 @@ def analyze(lines):
     owner=ev['OWNER']
     off=off and bool(owner) and all(r.get('requested')=='0' for _,r in owner)
     by=collections.defaultdict(lambda:collections.defaultdict(list))
-    for event in ('D13_RESERVE','D13_SNAPSHOT','D13_VERIFY_RECORD','D13_VERIFY_SUBMIT','D13_PAYLOAD','D13_COMPLETE','D13_REJECT','STAGE_SUBMIT','D6_FINAL_RECORD'):
+    for event in ('D13_RESERVE','D13_SNAPSHOT','D13_VERIFY_RECORD','D13_VERIFY_SUBMIT','D13_PAYLOAD','D13_SOURCE_MATCH','D13_COMPLETE','D13_REJECT','STAGE_SUBMIT','D6_FINAL_RECORD'):
         for pos,row in ev[event]:
             if num(row,'packet'):by[(num(row,'generation'),num(row,'packet'))][event].append((pos,row))
     reserves=[(g,p) for (g,p),e in by.items() if e['D13_RESERVE']]
@@ -71,6 +71,8 @@ def analyze(lines):
             payload[plane]=r
             need(num(r,'mapOK')==num(r,'equal')==1 and num(r,'bytes')==PLANES.get(plane) and hash_ok(r.get('first')) and r.get('first')==r.get('second'),'payload_mismatch')
         need(set(payload)==set(PLANES),'payload_plane_count')
+        mp,match=single('D13_SOURCE_MATCH')
+        need(xp<mp<cp and num(match,'resolve')==resolve and num(match,'mapOK')==num(match,'equal')==1 and num(match,'bytes')==PLANES['final'] and hash_ok(match.get('original')) and match.get('original')==match.get('owned')==payload.get('final',{}).get('first'),'initial_source_copy_mismatch')
         need(num(c,'payloadSamplesEqual')==num(c,'sourceMapOK')==num(c,'sourceChanged')==num(c,'sampledOnly')==1 and num(c,'strictReady')==num(c,'mode')==0,'source_not_changed_or_compare_failed')
         need(num(c,'bytes')==PLANES['final'] and c.get('sourceFirst')==payload.get('final',{}).get('first') and hash_ok(c.get('sourceLater')) and c.get('sourceFirst')!=c.get('sourceLater'),'source_hash')
         need(not e['D13_REJECT'],'sample_rejected')
@@ -80,7 +82,7 @@ def analyze(lines):
     valid=configured and off and 1<=len(reserves)<=3 and len(config)==1 and passed>=2 and not ev['FATAL']
     return {'sampled_owned_payload':'PASS' if valid else 'PARTIAL_OR_NOT_TESTED','configuration':configured,'fg_off_observed':off,
             'reserved':len(reserves),'verified_samples':passed,'samples':samples,
-            'scope':'Three 32x32 tiles per color/guide texture, all 256 camera bytes. Full final GPU clone recorded; only sampled bytes compared. Same-cookie later final changed sampled color. No proof of all source versions or full-image equality.',
+            'scope':'Three 32x32 tiles per color/guide texture, all 256 camera bytes. Full final GPU clone recorded; only sampled bytes compared. Initial source/owned color samples matched; same-cookie later final changed sampled color. No proof of all source versions or full-image equality.',
             'strict_lineage':'NOT_READY','sdk_input_consumption':'NOT_TESTED','actual_fg':'NOT_ACTIVATED','physical_performance':'NOT_MEASURED'}
 def main():
     p=argparse.ArgumentParser(description=__doc__)

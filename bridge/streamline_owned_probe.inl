@@ -23,7 +23,7 @@ struct D13Sample {
     uint64_t packet=0,gen=0,resolve=0,cookie=0,verify_record=0,verify_packet=0,verify_resolve=0;
     bool core_recorded=false,final_recorded=false,verify_submitted=false,verify_retired=false,reported=false,failed=false;
     Fence verify_fence;
-    ComPtr<ID3D12Resource> final_color,source_later;
+    ComPtr<ID3D12Resource> final_color,source_first,source_later;
     std::array<ComPtr<ID3D12Resource>,d13_plane_count> first,second;
 };
 std::array<D13Sample,d13_max_samples> d13_samples{};
@@ -59,6 +59,7 @@ void d13_reserve(Packet &p){
             if(i!=4)ok=d13_readback(s.first[i],d13_planes[i].bytes)&&ok;
             ok=d13_readback(s.second[i],d13_planes[i].bytes)&&ok;
         }
+        ok=d13_readback(s.source_first,d13_planes[0].bytes)&&ok;
         ok=d13_readback(s.source_later,d13_planes[0].bytes)&&ok;
         if(!ok)d13_fail(s,"readback_allocation");
         log("FG D13_RESERVE generation=%llu packet=%llu resolve=%llu maxSamples=%u pinUntilExit=1 readbacksReady=%d qpc=%lld",
@@ -112,7 +113,9 @@ void d13_final(Packet &p,ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ui
         }else{
             bool a=d13_read(cl,s->final_color.Get(),s->first[0].Get(),d13_planes[0],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             bool b=d13_read(cl,p.hud.Get(),s->first[1].Get(),d13_planes[1],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            s->final_recorded=a&&b;s->cookie=cookie;
+            // Independent initial readback of the actual final target, not just our clone.
+            bool source=d13_read(cl,target,s->source_first.Get(),d13_planes[0],D3D12_RESOURCE_STATE_RENDER_TARGET);
+            s->final_recorded=a&&b&&source;s->cookie=cookie;
             if(!s->final_recorded)d13_fail(*s,"final_readback");
             log("FG D13_SNAPSHOT generation=%llu packet=%llu resolve=%llu cookie=%llu recording=%llu gameRecording=%llu target=%p ownedFinal=%p ownedHud=%p ownedDepth=%p ownedMV=%p cameraReadback=%p fullColorCopy=%d sampledTiles=3 tileSize=32 ui=NOT_PROVIDED qpc=%lld",
                 s->gen,s->packet,s->resolve,cookie,p.final.record,p.final.game_record,target,s->final_color.Get(),p.hud.Get(),p.depth.Get(),p.mv.Get(),p.camera_rb.Get(),s->final_recorded,qpc());
@@ -202,7 +205,11 @@ void d13_poll(){
             log("FG D13_PAYLOAD generation=%llu packet=%llu resolve=%llu laterResolve=%llu plane=%s mapOK=%d equal=%d bytes=%llu first=%016llx second=%016llx qpc=%lld",
                 s.gen,s.packet,s.resolve,s.verify_resolve,d13_names[i],r.ok,r.equal,r.bytes,r.a,r.b,qpc());
         }
-        auto source=d13_compare(s.first[0].Get(),s.source_later.Get(),d13_planes[0]);
+        auto original=d13_compare(s.source_first.Get(),s.first[0].Get(),d13_planes[0]);
+        auto source=d13_compare(s.source_first.Get(),s.source_later.Get(),d13_planes[0]);
+        log("FG D13_SOURCE_MATCH generation=%llu packet=%llu resolve=%llu mapOK=%d equal=%d bytes=%llu original=%016llx owned=%016llx qpc=%lld",
+            s.gen,s.packet,s.resolve,original.ok,original.equal,original.bytes,original.a,original.b,qpc());
+        all=all&&original.ok&&original.equal;
         s.reported=true;
         log("FG D13_COMPLETE generation=%llu packet=%llu resolve=%llu cookie=%llu laterResolve=%llu verificationRecording=%llu verifyFenceDone=1 initialStagesDone=1 payloadSamplesEqual=%d sourceMapOK=%d sourceChanged=%d sourceFirst=%016llx sourceLater=%016llx bytes=%llu sampledOnly=1 strictReady=0 mode=0 qpc=%lld",
             s.gen,s.packet,s.resolve,s.cookie,s.verify_resolve,s.verify_record,all,source.ok,source.ok&&!source.equal,source.a,source.b,source.bytes,qpc());
