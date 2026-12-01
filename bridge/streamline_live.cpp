@@ -29,7 +29,7 @@
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
-constexpr unsigned slots=12, rw=2592,rh=1080,ow=3840,oh=1600;
+constexpr unsigned slots=12, d13_max_samples=3, rw=2592,rh=1080,ow=3840,oh=1600;
 constexpr GUID unwrap_guid={0x7f2c9a11,0x3b4e,0x4d6a,{0x81,0x2f,0x5e,0x9c,0xd3,0x7a,0x1b,0x42}};
 constexpr GUID cookie_guid={0x5505b313,0x928e,0x4d53,{0x85,0x42,0x01,0x47,0x6a,0xf2,0x73,0x50}};
 template<class T> ComPtr<T> native(IUnknown *o){
@@ -75,8 +75,8 @@ bool uav_probe=false;
 // D6.1 independent diagnostic opt-ins; never influence strict eligibility.
 bool probe_final_write_enabled=false,probe_live_list_read_enabled=false;
 bool probe_managed_only=false,probe_light_observe=false,probe_timeline_enabled=false;
-bool probe_contract_enabled=false;
-bool producer_ready(){return (shape&&!probe_light_observe)||uav_probe;}
+bool probe_contract_enabled=false,probe_owned_enabled=false;
+bool producer_ready(){return probe_owned_enabled?uav_probe:((shape&&!probe_light_observe)||uav_probe);}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
@@ -93,14 +93,19 @@ struct Stage {
 struct Packet {
     uint64_t id=0,resolve=0,seq=0,gen=0;
     bool reset=false,bad=false,presented=false,tagged=false,quarantined=false,probe_only=false;
-    bool guide_initialized=false,core_initialized=false,hud_initialized=false;
+    bool guide_initialized=false,core_initialized=false,hud_initialized=false,d13_pinned=false;
     Stage camera,core,final;
     Fence consumption;
     ComPtr<ID3D12Resource> camera_tex,camera_rb,depth,mv,hud;
     ComPtr<ID3D12DescriptorHeap> camera_heap;
     sl::FrameToken *token=nullptr;
 };
-std::array<Packet,slots> ring{};
+std::array<Packet,slots+d13_max_samples> ring{};
+bool d13_wants_sample(uint64_t resolve);
+void d13_reserve(Packet &p);
+void d13_retire(uint64_t record_id);
+void d13_repeat(uint64_t record_id);
+void d13_submitted(uint64_t record_id,uint64_t submit,ID3D12CommandQueue *q,const Fence &f);
 Packet *find_packet(uint64_t id){
     if(!id)return nullptr;for(auto &p:ring)if(p.id==id)return &p;return nullptr;
 }
@@ -123,7 +128,12 @@ constexpr bool probe_window_elapsed(uint64_t resolve,uint64_t previous){
 }
 static_assert(!probe_window_elapsed(111,100)&&probe_window_elapsed(112,100)&&!probe_window_elapsed(99,100));
 Packet *allocate(uint64_t resolve,uint64_t seq){
-    for(auto &p:ring){
+    if(d13_wants_sample(resolve))for(unsigned i=slots;i<ring.size();++i){
+        auto &p=ring[i];if(p.id)continue;
+        p.id=++serial;p.resolve=resolve;p.seq=seq;p.gen=generation;p.probe_only=true;p.d13_pinned=true;
+        d13_reserve(p);return &p;
+    }
+    for(unsigned i=0;i<slots;++i){auto &p=ring[i];
         if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
           (!p.tagged||(!p.quarantined&&p.consumption.done()))&&
           (p.bad||p.presented||p.gen!=generation||(p.probe_only?probe_window_elapsed(resolve,p.resolve):resolve>p.resolve+slots))){
@@ -231,7 +241,7 @@ void add(ID3D12GraphicsCommandList *cl,Op op){
 }
 void invalidate(ID3D12GraphicsCommandList *cl,uint64_t dst,const char *reason=nullptr,unsigned a=0,unsigned b=0,unsigned c=0){if(dst)add(cl,{invalid,dst,0,0,reason,a,b,c});}
 void retire(ID3D12GraphicsCommandList *cl){
-    auto &r=record(cl);
+    auto &r=record(cl);d13_retire(r.id);
     for(auto &p:ring)for(auto *s:{&p.camera,&p.core,&p.final})
         if(s->record==r.id){s->retired=true;if(!s->submitted){p.bad=true;if(s==&p.core){p.core_initialized=false;p.depth.Reset();p.mv.Reset();}if(s==&p.final){p.hud_initialized=false;p.hud.Reset();}}}
     r={};r.id=++recording_serial;r.known=true;
@@ -468,6 +478,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
                 if(o.kind==final||o.kind==probe_full_copy||o.kind==probe_other_copy)fence_observe=true;
         }
         if(repeat){
+            d13_repeat(r.id);
             for(auto &o:r.ops){if(auto *p=find_packet(o.packet))p->bad=true;if(o.dst)lineage.erase(o.dst);}
         }
         for(auto o:r.ops){if(repeat){if(o.dst)ops.push_back({r.id,{invalid,o.dst,0,0}});}
@@ -525,6 +536,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     for(auto *r:used)for(auto &o:r->ops)if(auto *p=find_packet(o.packet)){
         if(auto *s=stage(*p,o.kind)){s->fence=f;if(!f)p->quarantined=true;}
     }
+    if(probe_owned_enabled)for(auto *r:used)d13_submitted(r->id,sub,q,f);
     for(auto it=lineage.begin();it!=lineage.end();){
         auto &v=it->second;auto *p=find_packet(v.packet);
         if(!p||p->bad||p->presented||v.gen!=generation||(v.submit==sub&&!f))it=lineage.erase(it);
@@ -564,6 +576,7 @@ bool clone(ID3D12GraphicsCommandList *cl,ID3D12Resource *src,ComPtr<ID3D12Resour
     transition(cl,src,D3D12_RESOURCE_STATE_COPY_SOURCE,state);
     transition(cl,dst.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);return true;
 }
+#include "streamline_owned_probe.inl"
 bool chain_info(IDXGISwapChain1 *sc){
     if(sc!=managed)return false;ComPtr<IDXGISwapChain3> s;
     // Called under lock. Limit detailed logging to the first eight checks
@@ -665,6 +678,9 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     probe_light_observe=env(L"FH2_D8_LIGHT_OBSERVE");
     probe_timeline_enabled=env(L"FH2_D8_TIMELINE");
     probe_contract_enabled=env(L"FH2_D9_FRAME_CONTRACT")&&probe_final_write_enabled&&probe_live_list_read_enabled&&!probe_managed_only;
+    probe_owned_enabled=env(L"FH2_D13_OWNED_SNAPSHOT");
+    if(probe_owned_enabled)enabled=false; // hard OFF in snapshot-only mode
+    log("FG D13_CONFIG requested=%d forceOff=%d maxSamples=%u regularSlots=%u sampledTiles=3 tileSize=32 ui=NOT_PROVIDED",probe_owned_enabled,probe_owned_enabled,d13_max_samples,slots);
     log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
     log("FG D8_CONFIG managedOnly=%d lightObserve=%d timeline=%d nonblocking=1",probe_managed_only,probe_light_observe,probe_timeline_enabled);
@@ -738,6 +754,7 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
     bool a=clone(n.Get(),d.Get(),p->depth,rw,rh,DXGI_FORMAT_R32_FLOAT,(D3D12_RESOURCE_STATES)state,p->core_initialized);
     bool b=clone(n.Get(),m.Get(),p->mv,rw,rh,DXGI_FORMAT_R16G16_FLOAT,(D3D12_RESOURCE_STATES)state,p->core_initialized);
     p->core_initialized=a&&b;if(!a||!b){p->bad=true;p->quarantined=true;}
+    if(probe_owned_enabled)d13_core(*p,n.Get());
     add(n.Get(),{core,0,0,p->id});
 }
 AZEXPORT int __cdecl azslWantsFinal(uint64_t resolve){
@@ -753,6 +770,7 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
     p->final.record=r.id;p->final.game_record=recording;
     bool ok=clone(n.Get(),h.Get(),p->hud,ow,oh,DXGI_FORMAT_R10G10B10A2_UNORM,D3D12_RESOURCE_STATE_RENDER_TARGET,p->hud_initialized);
     p->hud_initialized=ok;if(!ok){p->bad=true;p->quarantined=true;}
+    if(probe_owned_enabled&&!p->bad)d13_final(*p,n.Get(),t.Get(),id);
     add(n.Get(),{final,id,0,p->id,"NativeHDRFinal"});
     if(p->probe_only){probe_note_final(id,probe_light_observe?0:probe_view_identity(t.Get()),p->resolve,p->id);}
     log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
@@ -791,7 +809,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(!chain_info(sc)){
         off("chain_or_hooks_or_gameplay_gate");
         if(uav_probe&&gameplay_gate()){
-            probe_poll_fences();
+            probe_poll_fences();d13_poll();
             ComPtr<IDXGISwapChain3> s;
             if(SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&s)))){
                 unsigned i=s->GetCurrentBackBufferIndex();
@@ -805,6 +823,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         }else d9_window(false);
         return 1; // Never tag or enable FG on the diagnostic UAV chain.
     }
+    if(probe_owned_enabled){off("d13_snapshot_only");return 1;}
     if(probe_light_observe){off("light_probe_only");return 1;}
     if(!gameplay_gate()){off("chain_or_hooks_or_gameplay_gate");return 1;}
     ComPtr<IDXGISwapChain3> s;if(FAILED(sc->QueryInterface(IID_PPV_ARGS(&s)))){off("chain3");return 1;}

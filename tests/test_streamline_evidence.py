@@ -80,5 +80,22 @@ class NonblockingContract(unittest.TestCase):
         self.assertIn("descriptorWork=0",probe)
         self.assertIn("return 1; // Never tag or enable FG on the diagnostic UAV chain.",bridge)
 
+class OwnedSnapshotContract(unittest.TestCase):
+    def test_d13_opt_in_and_off_guards(self):
+        root=Path(__file__).resolve().parents[1]
+        bridge=(root/"bridge/streamline_live.cpp").read_text()
+        probe=(root/"bridge/streamline_owned_probe.inl").read_text()
+        self.assertIn('probe_owned_enabled=env(L"FH2_D13_OWNED_SNAPSHOT")',bridge)
+        self.assertIn("if(probe_owned_enabled)enabled=false",bridge)
+        self.assertIn('if(probe_owned_enabled){off("d13_snapshot_only");return 1;}',bridge)
+        self.assertIn("return probe_owned_enabled?uav_probe:",bridge)
+        self.assertIn("slots+d13_max_samples",bridge)
+        self.assertIn("for(unsigned i=0;i<slots;++i)",bridge)
+        self.assertIn("for(unsigned i=slots;i<ring.size();++i)",bridge)
+        self.assertIn("d13_inputs_done(*old)",probe)
+        self.assertIn("s.verify_fence.done()",probe)
+        self.assertIn("s.verify_retired",probe)
+        for forbidden in ("->Wait(","ExecuteCommandLists(","->Signal(","new_token(","set_tag(","set_options(","->Present("):
+            self.assertNotIn(forbidden,probe)
 if __name__=="__main__":
     unittest.main()
