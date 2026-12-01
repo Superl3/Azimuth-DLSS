@@ -1110,10 +1110,11 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
             p->core_initialized&&p->camera.record&&p->core.record;
         const bool accepted=menu_gate.native_final(generation,resolve,packet,qpc(),serial,valid);
         // A menu Final without a destination closes the prior D9 observation
-        // epoch. Restart before submitting a newly qualified gameplay Final.
+        // epoch. Restart before submitting a newly qualified gameplay Final,
+        // including when the menu interrupted initial FG qualification.
         // Keep the menu cutoff, completed-input checks and physical preflight.
         if(owned_play_mode&&!armed&&d9_running&&d9_generation==generation&&d9_unknown_final_gap&&
-           accepted&&menu_gate.transition_pending&&
+           accepted&&
            menu_gate.final.qualified(menu_gate.frames,menu_gate.ticks(menu_gate.required_span_ms()))){
             d9_begin_epoch();
             log("FG OWNED_D9_REARM generation=%llu resolve=%llu packet=%llu cutPacket=%llu qpc=%lld",
