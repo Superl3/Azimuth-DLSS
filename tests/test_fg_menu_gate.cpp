@@ -1,9 +1,12 @@
 #include "streamline_menu_gate.h"
+#include "streamline_owned_preflight_policy.h"
 #include <cstdio>
+#include <initializer_list>
 using azmenu::Id;using azmenu::Gate;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);return 1;}}while(false)
 int main(){
-    Gate g;g.configure(10000);g.suspend(3,100);
+    // Keep the original 100 ms policy regression as an explicit control.
+    Gate g;g.configure(10000,8,200,100);g.suspend(3,100);
     // 30 ms producer cadence, candidates lag behind two frames.
     for(Id i=0;i<12;++i){
         Id now=10000+i*300;
@@ -59,6 +62,75 @@ int main(){
         CHECK(!g.candidate(4,20+i,161+i,60001+i*10,false,161+i));
     }
     CHECK(!g.active);
+    // Reproduce the valid, consecutive Final timing after reactivation.
+    // D12-2026 menu test, 10 MHz QPC: B 1,839,189 ticks, C 1,791,637;
+    // B250 1,812,879, C250 1,756,023. These are native Final gaps,
+    // not an assertion that the SDK caused the delay.
+    CHECK(azmenu::default_gap_ms==250);
+    for(Id gap : {Id(1839189),Id(1791637),Id(1812879),Id(1756023),Id(2121000),Id(2500000)}){
+        for(unsigned limit : {100u,250u}){
+            Gate r;r.configure(10000000,8,200,limit);r.suspend(7,100);
+            for(Id i=0;i<8;++i){
+                Id now=10000000+i*300000;
+                CHECK(r.native_final(7,1000+i,101+i,now,101+i,true));
+                bool can=r.candidate(7,1000+i,101+i,now+1,false,101+i);
+                CHECK(can==(i==7));if(can)r.tagged();
+            }
+            CHECK(r.active);
+            Id now=12100000+gap;
+            CHECK(r.native_final(7,1008,109,now,109,true)==(limit==250));
+            CHECK(r.active==(limit==250));
+            CHECK(r.candidate(7,1008,109,now+1,false,109)==(limit==250));
+            if(limit==250){
+                // An explicit invalid Final must still suspend immediately,
+                // even at only 1 tick after a valid one. No stale candidate.
+                CHECK(!r.native_final(7,1009,0,now+2,110,false));
+                CHECK(!r.active&&r.cut==110);
+                CHECK(!r.candidate(7,1008,109,now+3,false,110));
+            }
+        }
+    }
+    // The new default is bounded, not a blanket grace period.
+    Gate def;def.configure(10000000);CHECK(def.gap_ms==250);
+    def.suspend(9,10);
+    CHECK(def.native_final(9,1,11,10000000,11,true));
+    CHECK(def.native_final(9,2,12,12500000,12,true)); // inclusive
+    CHECK(!def.native_final(9,3,13,15000001,13,true)); // one tick too late
+    CHECK(def.cut==13&&!def.active);
+    CHECK(def.native_final(9,4,14,15300000,14,true));
+    CHECK(!def.native_final(9,6,15,15300001,15,true)); // sequence gap even at 1 tick
+    CHECK(def.cut==15);
+    // Old menu bursts with fewer than 8 inputs cannot qualify under 250 ms.
+    for(Id i=0;i<3;++i){
+        Id now=20000000+i*1790000;
+        CHECK(def.native_final(9,10+i,16+i,now,16+i,true));
+        CHECK(!def.candidate(9,10+i,16+i,now+1,false,16+i));
+    }
+    CHECK(!def.active);
+    CHECK(!def.native_final(9,13,0,24000000,19,false));
+    CHECK(def.cut==19&&!def.active);
+    // Generation-local RGB/writer preflight remains at three matches.
+    // Recycling only affects bounded storage of old, fully retired checks.
+    using azowned::PreflightLease;using azowned::reclaim_preflight;
+    PreflightLease lease{true,3,true,true,true,true,true,true,true,true};
+    CHECK(reclaim_preflight(lease,4));
+    CHECK(!reclaim_preflight(lease,3));
+    CHECK(!reclaim_preflight(lease,2));
+    auto bad=lease;bad.returned=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.success=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.reported=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.managed_done=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.physical_fence_present=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.physical_reported=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.physical_done=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.physical_submitted=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.occupied=false;CHECK(!reclaim_preflight(bad,4));
+    bad=lease;bad.generation=0;CHECK(!reclaim_preflight(bad,4));
+    PreflightLease no_physical{true,3,true,true,true,true,false,false,false,false};
+    CHECK(reclaim_preflight(no_physical,4));
+    CHECK(!reclaim_preflight(no_physical,3));
+    std::puts("PASS owned preflight: no same-generation or unfinished lease reclamation");
+    std::puts("PASS FH2 menu 250ms default: measured gap controls, explicit invalidation and bounded continuity");
     std::puts("PASS FH2 menu continuity gate: qualified fresh runs, gaps, reset, stale cut, generation, duplicate, clock and minimum duration");
     return 0;
 }

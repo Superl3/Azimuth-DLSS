@@ -2,6 +2,8 @@
 #include <cstdint>
 namespace azmenu {
 using Id=std::uint64_t;
+// Measured A250/B250/C250, SDR250 and NR250 control configuration.
+constexpr unsigned default_gap_ms=250;
 struct Run {
     Id first=0,last=0,first_resolve=0,resolve=0,packet=0;
     unsigned count=0;
@@ -16,11 +18,11 @@ struct Run {
 };
 struct Gate {
     Id generation=0,cut=0,frequency=0;
-    unsigned frames=8,span_ms=200,gap_ms=100;
+    unsigned frames=8,span_ms=200,gap_ms=default_gap_ms;
     Run final,ready;
     bool active=false;
     Id ticks(unsigned ms)const{return frequency/1000*ms+(frequency%1000)*ms/1000;}
-    void configure(Id f,unsigned n=8,unsigned span=200,unsigned gap=100){
+    void configure(Id f,unsigned n=8,unsigned span=200,unsigned gap=default_gap_ms){
         frequency=f;frames=n;span_ms=span;gap_ms=gap;
     }
     void suspend(Id gen,Id serial){

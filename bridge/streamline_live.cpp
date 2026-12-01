@@ -28,6 +28,7 @@
 #include "streamline_queue_ready.h"
 #include "streamline_frame_contract.h"
 #include "streamline_menu_gate.h"
+#include "streamline_owned_preflight_policy.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -882,7 +883,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
         menu_gate.configure(freq.QuadPart>0?static_cast<uint64_t>(freq.QuadPart):0,
             menu_env_uint(L"FH2_OWNED_MENU_GATE_FRAMES",8,4,60),
             menu_env_uint(L"FH2_OWNED_MENU_GATE_SPAN_MS",200,100,2000),
-            menu_env_uint(L"FH2_OWNED_MENU_GATE_GAP_MS",100,30,250));
+            menu_env_uint(L"FH2_OWNED_MENU_GATE_GAP_MS",azmenu::default_gap_ms,30,250));
         menu_gate.suspend(generation,serial);
         if(!probe_final_write_enabled||!menu_gate.frequency)burst_cancelled=true;
     }

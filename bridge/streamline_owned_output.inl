@@ -175,6 +175,25 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     auto free=std::find_if(first,last,[fg](const OwnedOutputCheck &entry){
         return !entry.call||(fg&&entry.returned&&entry.fence.done());
     });
+    if(!fg&&free==last){
+        // Existing unused slots take priority. Only if the bounded preflight
+        // pool is full may a fully retired prior-generation proof be reclaimed.
+        // Same-generation attempts, output failure, and missing completion
+        // evidence remain fail-closed. No change to FG slot reuse.
+        free=std::find_if(first,last,[](const OwnedOutputCheck &entry){
+            const azowned::PreflightLease lease{
+                entry.call!=0,entry.gen,entry.returned,entry.present_hr==S_OK,
+                entry.reported,entry.fence.done(),entry.physical_call!=0,
+                bool(entry.physical_fence),entry.physical_reported,entry.physical_fence.done()};
+            return azowned::reclaim_preflight(lease,generation);
+        });
+        if(free!=last){
+            log("FG OWNED_PREFLIGHT_RECLAIM oldGeneration=%llu generation=%llu call=%llu packet=%llu resolve=%llu managedDone=1 physicalSubmitted=%d physicalDone=%d qpc=%lld",
+                free->gen,generation,free->call,free->packet,free->resolve,
+                free->physical_call!=0,free->physical_fence.done(),qpc());
+            *free=OwnedOutputCheck{};
+        }
+    }
     if(free==last)return reject("output_slots");
     // Take only the submitting queue's lock. Another queue recording or
     // forwarding work must not prevent a copy from a GPU-complete snapshot.
