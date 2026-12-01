@@ -39,7 +39,9 @@ static void visible_init(void){
     if(hn&&!(hn==6&&!strcmp(hud,"native"))&&!azvis_hud_delta){azvis_enabled=0;log_msg("VISIBLE HUD_INVALID nativeFallback=1");}
     if(azvis_hud_delta)log_msg("VISIBLE HUD_CONFIG mode=delta alpha=lower_bound_estimate nativeResolutionUI=0 experimental=1");
     UINT seconds=0;
-    if(azt_env_uint("AZIMUTH_DEBUG_VISIBLE_SECONDS",&seconds))azvis_ms=azvis_duration_ms(seconds);
+    char play[2];DWORD pn=GetEnvironmentVariableA("FH2_OWNED_PLAY",play,sizeof(play));
+    if(azt_env_uint("AZIMUTH_DEBUG_VISIBLE_SECONDS",&seconds))
+        azvis_ms=pn==1&&play[0]=='1'?azvis_owned_play_duration_ms(seconds):azvis_duration_ms(seconds);
     if(requested)log_msg("VISIBLE CONFIG enabled=%d durationMs=%u mode=native_hud_region_retention sdr=%d hdr=%d hdrLive=%d presentVerified=0 swapchainRefs=0",azvis_enabled,azvis_ms,!azvis_hdr,azvis_hdr,azvis_hdr_live);
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_FG_INPUT",b,sizeof(b));
     azvis_fg_probe=azvis_enabled&&!dlss_sr_play_mode()&&n==1&&b[0]=='1';

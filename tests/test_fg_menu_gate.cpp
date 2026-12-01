@@ -1,4 +1,5 @@
 #include "streamline_menu_gate.h"
+#include "streamline_play_policy.h"
 #include "streamline_owned_preflight_policy.h"
 #include <cstdio>
 #include <initializer_list>
@@ -131,7 +132,7 @@ int main(){
     CHECK(!reclaim_preflight(no_physical,3));
     // Explicit transition gets a separate sticky qualification window.
     // Preserve short startup and routine completed-input failure recovery.
-    Gate transition;transition.configure(10000000);
+    Gate transition;transition.configure(10000000,8,200,250,1250);
     CHECK(transition.required_span_ms()==200);
     transition.suspend(3,100);
     for(Id i=0;i<8;++i){
@@ -187,6 +188,22 @@ int main(){
     // An explicitly configured smaller recovery span cannot weaken base span.
     Gate low;low.configure(10000000,8,500,250,100);low.tagged();low.invalidate_transition(1,0);
     CHECK(low.required_span_ms()==500);
+    CHECK(azmenu::default_recovery_span_ms==200);
+    for(unsigned multiplier=2;multiplier<=6;++multiplier){
+        CHECK(azplay::generated(multiplier)==multiplier-1);
+        CHECK(azplay::supported(multiplier,5,true));
+        CHECK(azplay::supported(multiplier,1,true)==(multiplier==2));
+        CHECK(azplay::supported(multiplier,5,false)==(multiplier==2));
+    }
+    CHECK(!azplay::valid_multiplier(1)&&!azplay::valid_multiplier(7));
+    CHECK(!azplay::supported(0,5,true));
+    CHECK(!azplay::has_budget(false,1800,1800)&&azplay::has_budget(true,1800,1800));
+    CHECK(azplay::has_budget(true,1000000,1800)&&!azplay::has_budget(true,UINT64_MAX,1800));
+    for(auto limit:{16384ull,100000ull,4096ull}){
+        CHECK(!azplay::observe(false,limit,limit)&&azplay::observe(true,limit,limit));
+        CHECK(!azplay::detail(true,0,limit)&&!azplay::detail(false,limit,limit));
+    }
+    std::puts("PASS FH2 Play Alpha: multiplier/capability, continuous budget and diagnostic quota isolation");
     std::puts("PASS FH2 loading gate: post-transition span, long external inhibit, fresh cut and generation");
     std::puts("PASS owned preflight: no same-generation or unfinished lease reclamation");
     std::puts("PASS FH2 menu 250ms default: measured gap controls, explicit invalidation and bounded continuity");

@@ -11,6 +11,9 @@ param(
     [switch]$FGInputProbe,
     [switch]$StreamlineFG,
     [switch]$StreamlineControl,
+    [switch]$OwnedPlay,
+    [switch]$OwnedPlayTrace,
+    [ValidateRange(2,6)][int]$FGMultiplier=2,
     [string]$StreamlineRuntime='',
     [switch]$ConfirmSmoothMotionOff,
     [ValidateSet('native','delta')][string]$HUD = 'native',
@@ -40,7 +43,7 @@ param(
     [switch]$PresentTrace,
     [switch]$ProducerGpuWait,
     [switch]$VisibleMarker,
-    [ValidateRange(10,120)][int]$VisibleSeconds = 10,
+    [ValidateRange(10,600)][int]$VisibleSeconds = 10,
     [switch]$AutoTest,
     [ValidateRange(0,12)][int]$ProducerWaitMs = 0,
     [ValidateRange(500,15000)][int]$AutoWarmupMs = 2000,
@@ -57,6 +60,15 @@ $ErrorActionPreference = 'Stop'
 if($LodBias -notin @('off','auto')){
     $lodNumber=0.0
     if(![double]::TryParse($LodBias,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$lodNumber) -or [double]::IsNaN($lodNumber) -or $lodNumber -lt -2.5 -or $lodNumber -gt 0){throw 'LodBias must be off, auto or a finite number in -2.5..0.'}
+}
+if($OwnedPlay){
+    if($StreamlineFG){throw '-OwnedPlay uses the owned-output StreamlineControl path, not StreamlineFG.'}
+    $StreamlineControl=$true
+    if(!$PSBoundParameters.ContainsKey('VisibleSeconds')){$VisibleSeconds=120}
+    if(!$PSBoundParameters.ContainsKey('WaitSeconds')){$WaitSeconds=[Math]::Max(180,$VisibleSeconds+180)}
+    if($WaitSeconds -le $VisibleSeconds+15){throw 'OwnedPlay requires WaitSeconds longer than VisibleSeconds+15.'}
+}elseif($VisibleSeconds -gt 120 -or $OwnedPlayTrace -or $PSBoundParameters.ContainsKey('FGMultiplier')){
+    throw 'Long duration, FGMultiplier and OwnedPlayTrace require -OwnedPlay.'
 }
 if($HDRLive -and !$VisibleHDR){throw '-HDRLive requires -VisibleHDR.'}
 if($VisibleHDR){$VisibleSR=$true}
@@ -350,6 +362,21 @@ try {
         foreach ($key in @('AZIMUTH_SR_MODE','AZIMUTH_DEBUG_RENDERDOC','AZIMUTH_DEBUG_SHADER_DISASM','AZIMUTH_DEBUG_AUTO_RESOLVE','AZIMUTH_DEBUG_AUTO_TEST','AZIMUTH_DEBUG_PRODUCER_WAIT_MS','AZIMUTH_DEBUG_PRODUCER_GPU_WAIT','AZIMUTH_DEBUG_PRESENT_TRACE','AZIMUTH_DEBUG_AUTO_WARMUP_MS','AZIMUTH_DEBUG_AUTO_READY_FILE','AZIMUTH_SR_OUTPUT','AZIMUTH_SR_RENDER','AZIMUTH_SR_PRESET','AZIMUTH_DEBUG_NR_GUIDES','AZIMUTH_DEBUG_NR_TEMPORAL','AZIMUTH_DEBUG_FG_INPUT','AZIMUTH_SR_HUD','AZIMUTH_SR_DEPTH_INVERTED','AZIMUTH_SR_MV_JITTERED','AZIMUTH_SR_MV_SCALE_X','AZIMUTH_SR_MV_SCALE_Y','AZIMUTH_SR_PRE_EXPOSURE','AZIMUTH_SR_EXPOSURE_SCALE','AZIMUTH_SR_LOD_BIAS','AZIMUTH_SR_QUALITY','AZIMUTH_DEBUG_PREVIEW_POSTFX','AZIMUTH_DEBUG_PREVIEW_JITTER','AZIMUTH_DEBUG_POSTFX_REPLAY','AZIMUTH_DEBUG_SR_REPLAY','AZIMUTH_DEBUG_VISIBLE_SR','AZIMUTH_DEBUG_VISIBLE_HDR','AZIMUTH_DEBUG_HDR_LIVE','AZIMUTH_DEBUG_VISIBLE_MARKER','AZIMUTH_DEBUG_VISIBLE_SECONDS','AZIMUTH_DEBUG_QUEUE_TRACE','FH2_STREAMLINE_CHAIN_PROBE','FH2_STREAMLINE_RUNTIME','FH2_STREAMLINE_LOGS','FH2_STREAMLINE_NATIVE_SR','FH2_STREAMLINE_LIVE_FG','FH2_STREAMLINE_ACTIVE_FILE')) {
             $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
         }
+        if($OwnedPlay){
+            $playOn=@('FH2_OWNED_PLAY','FH2_D61_FINAL_WRITE','FH2_D61_LIVE_LIST_READ','FH2_D8_LIGHT_OBSERVE','FH2_D8_TIMELINE','FH2_D9_FRAME_CONTRACT','FH2_DEFERRED_OUTPUT_OBSERVE','FH2_DEFERRED_OUTPUT_VERIFY','FH2_DEFERRED_PHYSICAL_VERIFY','FH2_DEFERRED_PHYSICAL_TRACE','FH2_DEFERRED_WRITER_READBACK','FH2_DEFERRED_FG_BURST','FH2_DEFERRED_FG_RESERVE')
+            $playOff=@('FH2_D8_MANAGED_ONLY','FH2_D13_OWNED_SNAPSHOT','FH2_OWNED_MENU_GATE_DISABLE')
+            $playValues=@{}
+            foreach($key in $playOn){$playValues[$key]='1'}
+            foreach($key in $playOff){$playValues[$key]='0'}
+            $playValues['FH2_OWNED_PLAY_TRACE']=$(if($OwnedPlayTrace){'1'}else{'0'})
+            $playValues['FH2_D61_PRESENT_TRACE']=$(if($OwnedPlayTrace){'1'}else{'0'})
+            $playValues['FH2_OWNED_FG_MULTIPLIER']=[string]$FGMultiplier
+            foreach($key in $playValues.Keys){
+                $oldEnv[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+                [Environment]::SetEnvironmentVariable($key,$playValues[$key],'Process')
+            }
+            Write-Warning "OwnedPlay Alpha: bounded $VisibleSeconds seconds, requested FG ${FGMultiplier}x; SDK support and actual display must be verified. External MFG runtime not installed or altered."
+        }
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_CHAIN_PROBE',$(if($streamlineTrial){$streamlineSidecar}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_RUNTIME',$(if($streamlineTrial){$StreamlineRuntime}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_LOGS',$(if($streamlineTrial){$streamlineLogs}else{$null}),'Process')
@@ -576,6 +603,7 @@ try {
         auto_gate_open = [bool]($content -match '(?m)^PREVIEW AUTO_GATE_OPEN ')
         auto_ready = [bool]($content -match '(?m)^PREVIEW AUTO_READY ')
         visible_hdr_requested = [bool]$VisibleHDR; hdr_live_requested = [bool]$HDRLive
+        owned_play_requested=[bool]$OwnedPlay; owned_play_trace=[bool]$OwnedPlayTrace; owned_fg_multiplier_requested=$(if($OwnedPlay){$FGMultiplier}else{$null})
         streamline_fg_requested=[bool]$StreamlineFG; streamline_control_requested=[bool]$StreamlineControl; smooth_motion_off_operator_confirmed=[bool]$ConfirmSmoothMotionOff; streamline_sidecar_sha256=$(if($streamlineTrial){(Get-FileHash -LiteralPath $streamlineSidecar -Algorithm SHA256).Hash}else{$null})
         sr_render_requested = $RenderSize; sr_preset_requested = $Preset; sr_no_jitter_requested = [bool]$NoJitter
         nr_guide_probe_requested=[bool]$NRGuideProbe; nr_temporal_probe_requested=[bool]$NRTemporalProbe; fg_input_probe_requested=[bool]$FGInputProbe; sr_lod_bias_requested=$LodBias; sr_hud_requested=$HUD; sr_depth_inverted_requested=$DepthInverted; sr_mv_jittered_requested=$MVJittered; sr_mv_scale_requested=@($MVScaleX,$MVScaleY); sr_pre_exposure_requested=$PreExposure; sr_exposure_scale_requested=$ExposureScale

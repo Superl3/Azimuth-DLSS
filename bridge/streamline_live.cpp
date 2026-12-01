@@ -28,6 +28,7 @@
 #include "streamline_queue_ready.h"
 #include "streamline_frame_contract.h"
 #include "streamline_menu_gate.h"
+#include "streamline_play_policy.h"
 #include "streamline_owned_preflight_policy.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
@@ -56,9 +57,18 @@ std::recursive_mutex &queue_submit_lock(ID3D12CommandQueue *queue){
 // Only patch publication/original lookup. Never acquired across a native call.
 std::mutex patch_lock;
 FILE *logfile=nullptr;
+bool owned_play_mode=false,owned_play_compact=false;
+unsigned owned_multiplier=2,owned_max_generated=0;
+uint64_t owned_caps_generation=0;
+bool owned_caps_known=false;
+bool compact_detail(const char *fmt){
+    static const char *const prefixes[]={"FG D5_EXECUTE ","FG D5_PRESENT ","FG D5_FENCE ","FG D5_FENCE_DONE ","FG D6_LIST ","FG D6_FINAL_EXECUTE ","FG D6_FINAL_RECORD ","FG TRANSFER_","FG PROBE_COPY ","FG INVALIDATE ","FG STAGE_SUBMIT ","FG CAMERA_RECORD ","FG CORE_RECORD ","FG FINAL_RECORD ","FG DEFERRED_READY ","FG DEFERRED_REUSE ","FG DEFERRED_PENDING ","FG MENU_GATE_FINAL ","FG MENU_GATE_READY ","FG PRESENT_SKIP ","FG D9_PRESENT "};
+    for(auto p:prefixes)if(!std::strncmp(fmt,p,std::strlen(p)))return true;
+    return false;
+}
 long long qpc(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 void log(const char *fmt,...){
-    if(!logfile)return;
+    if(!logfile||(owned_play_compact&&compact_detail(fmt)))return;
     va_list a;va_start(a,fmt);std::vfprintf(logfile,fmt,a);va_end(a);
     std::fputc('\n',logfile);std::fflush(logfile);
 }
@@ -528,7 +538,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     std::vector<std::pair<uint64_t,Op>> ops;
     // Preserve original recording facts separately from strict repeat rejection.
     bool observe=uav_probe&&gameplay_gate();
-    if(observe&&probe_execute_serial>=probe_execute_limit){
+    if(observe&&!azplay::observe(owned_play_mode,probe_execute_serial,probe_execute_limit)){
         if(!probe_execute_capped)log("FG D5_LIMIT kind=execute max=%u generation=%llu qpc=%lld",probe_execute_limit,generation,qpc());
         probe_execute_capped=true;observe=false;
     }
@@ -544,7 +554,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         auto qid=observed_qid;
         guard.unlock();auto begin=qpc();fn(q,n,ls);auto end=qpc();guard.lock();
         log_physical_execute(q,n,ls,begin,end);
-        if(observe_execute){
+        if(observe_execute&&azplay::detail(owned_play_compact,observe_execute-1,probe_execute_limit)){
             log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld unknownLists=%u emptyLists=%u",
                 observe_execute,strict_sub,observed_gen,q,qid,(unsigned long)GetCurrentThreadId(),n,begin,end,unknown_lists,empty_lists);
             log("FG TRANSFER_EXECUTE execute=%llu queue=%p strictSubmit=%llu generation=%llu qpc=%lld",observe_execute,q,strict_sub,observed_gen,end);
@@ -616,7 +626,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     forward(sub);
     for(auto *r:used)r->submitted=true;
     Fence f=signal(q);
-    if(fence_observe)probe_track_fence(observe_execute,sub,observed_gen,q,f);
+    if(fence_observe&&observe_execute&&azplay::detail(owned_play_compact,observe_execute-1,probe_execute_limit))probe_track_fence(observe_execute,sub,observed_gen,q,f);
     for(auto &[rec,o]:ops)if(o.kind==probe_full_copy||o.kind==probe_other_copy)
         log("FG PROBE_COPY srcCookie=%llu dstCookie=%llu nativeRecording=%llu submit=%llu queue=%p generation=%llu fullCandidate=%d signalOK=%d fenceValue=%llu fenceDone=%d qpc=%lld",
             o.src,o.dst,rec,sub,q,generation,o.kind==probe_full_copy,bool(f),f.value,f.done(),qpc());
@@ -710,7 +720,7 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination)
     // In the opt-in reserve trial, start with one more Resolve queued than
     // the normal two-stage producer lead. The oldest frame still needs all
     // its fences complete; the following packets must exist in sequence.
-    if(burst_reserve&&!armed&&!burst_cancelled&&burst_frames<owned_fg_burst_count&&owned_output_preflight()){
+    if(burst_reserve&&!armed&&!burst_cancelled&&burst_budget()&&owned_output_preflight()){
         unsigned successors=0;
         for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i){
             const auto &p=ring[i];
@@ -809,7 +819,11 @@ bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uin
     }
     if(result==sl::Result::eOk)result=marker(sl::PCLMarker::ePresentStart,*p.token);
     if(result==sl::Result::eOk&&!armed){
+        options.numFramesToGenerate=azplay::generated(owned_multiplier);
         options.mode=sl::DLSSGMode::eOn;
+        log("FG MFG_REQUEST multiplier=%u generated=%u sdkMaxGenerated=%u capabilityKnown=%d generation=%llu qpc=%lld",
+            owned_multiplier,options.numFramesToGenerate,owned_max_generated,
+            owned_caps_known&&owned_caps_generation==generation,generation,qpc());
         result=set_options(vp,options);
         armed=result==sl::Result::eOk;
         if(!armed){
@@ -845,6 +859,8 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     if(!a||a>=1024||!b||b>=1024||swprintf_s(path,L"%s\\sl.interposer.dll",runtime)<0)return E_INVALIDARG;
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
+    owned_play_mode=env(L"FH2_OWNED_PLAY");
+    owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
     if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)logfile=_wfsopen(path,L"wt",_SH_DENYWR);
     auto init=entry<PFun_slInit>(m,"slInit");auto supported=entry<PFun_slIsFeatureSupported>(m,"slIsFeatureSupported");
     auto set_device=entry<PFun_slSetD3DDevice>(m,"slSetD3DDevice");auto get_fn=entry<PFun_slGetFeatureFunction>(m,"slGetFeatureFunction");
@@ -894,6 +910,16 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
     burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
     burst_reserve=burst_requested&&env(L"FH2_DEFERRED_FG_RESERVE");
+    SetLastError(ERROR_SUCCESS);
+    const DWORD multiplier_n=GetEnvironmentVariableW(L"FH2_OWNED_FG_MULTIPLIER",nullptr,0);
+    const DWORD multiplier_error=multiplier_n?ERROR_SUCCESS:GetLastError();
+    if(multiplier_n)owned_multiplier=menu_env_uint(L"FH2_OWNED_FG_MULTIPLIER",0,2,6);
+    else if(multiplier_error!=ERROR_ENVVAR_NOT_FOUND)owned_multiplier=0;
+    if(!azplay::valid_multiplier(owned_multiplier))burst_cancelled=true;
+    // Play does not arm any missing preflight or override the existing opt-in.
+    if(owned_play_mode&&(!burst_requested||!burst_reserve||env(L"FH2_OWNED_MENU_GATE_DISABLE")))burst_cancelled=true;
+    log("FG PLAY_CONFIG enabled=%d compact=%d requestedMultiplier=%u frameCap=%s cancelled=%d qpc=%lld",
+        owned_play_mode,owned_play_compact,owned_multiplier,owned_play_mode?"NONE":"BURST",burst_cancelled,qpc());
     // Default ON only for the existing explicit experimental owned-FG burst.
     // Legacy comparison needs a separate deliberate opt-out, never arms FG.
     menu_gate_enabled=burst_requested&&!env(L"FH2_OWNED_MENU_GATE_DISABLE");
@@ -1146,7 +1172,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                                 menu_gate.final.last-menu_gate.final.first,menu_gate.ready.last-menu_gate.ready.first,qpc());
                         }
                         const bool burst=burst_requested&&!burst_cancelled&&continuity&&qualified&&
-                            burst_frames<owned_fg_burst_count&&owned_output_preflight();
+                            burst_budget()&&owned_output_preflight()&&mfg_ready();
                         // Qualification uses completed candidates without
                         // substituting their color into the game's output.
                         // Even OFF preflight copies wait for qualification.
@@ -1156,7 +1182,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                             // Retry from a new history after a missed copy. A
                             // rejected SDK operation ends the experiment.
                             if(copied)burst_cancelled=true;
-                            log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%u qpc=%lld",
+                            log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%llu qpc=%lld",
                                 call,owned->resolve,copied,burst_cancelled,burst_frames,qpc());
                         }
                     }
@@ -1169,7 +1195,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
             // Retire pre-menu snapshots via their existing fences.
             discard_deferred_pending();
         }
-        if(armed)off(burst_frames>=owned_fg_burst_count?"owned_fg_burst_limit":"owned_fg_history_gap");
+        if(armed)off(!burst_budget()?"owned_fg_burst_limit":"owned_fg_history_gap");
         return 1;
     }
     if(observe_deferred_output){menu_suspend("managed_shape_changed",true);off("owned_fg_shape_changed");return 1;}
@@ -1228,6 +1254,11 @@ AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
     if(p&&p->token)marker(sl::PCLMarker::ePresentEnd,*p->token);
     sl::DLSSGState state;
     auto r=get_state?get_state(sl::ViewportHandle(0),state,nullptr):static_cast<sl::Result>(-1);
+    if(r==sl::Result::eOk){
+        if(!owned_caps_known||owned_caps_generation!=generation||owned_max_generated!=state.numFramesToGenerateMax)
+            log("FG MFG_CAPS generation=%llu sdkMaxGenerated=%u requestedMultiplier=%u qpc=%lld",generation,state.numFramesToGenerateMax,owned_multiplier,qpc());
+        owned_caps_known=true;owned_caps_generation=generation;owned_max_generated=state.numFramesToGenerateMax;
+    }else owned_caps_known=false;
     if(verify_owned_output)complete_owned_present(a.call,hr);
     if(p&&p->tagged){
         if(r==sl::Result::eOk&&state.inputsProcessingCompletionFence&&state.lastPresentInputsProcessingCompletionFenceValue){
@@ -1241,9 +1272,19 @@ AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
         }
         if(!p->consumption)p->quarantined=true;
     }
-    log("FG PRESENT_RESULT call=%llu resolve=%llu token=%u reset=%d mode=%d hr=%08lx sdkResult=%u sdkStatus=%u framesSinceQuery=%u consumptionFence=%p consumptionValue=%llu sdkFence=%d qpc=%lld",
+    log("FG PRESENT_RESULT call=%llu resolve=%llu token=%u reset=%d mode=%d hr=%08lx sdkResult=%u sdkStatus=%u framesSinceQuery=%u consumptionFence=%p consumptionValue=%llu sdkFence=%d requestedMultiplier=%u sdkMaxGenerated=%u qpc=%lld",
        a.call,p?p->resolve:0,p&&p->token?(uint32_t)*p->token:0,a.reset,armed,(unsigned long)hr,(unsigned)r,(unsigned)state.status,state.numFramesActuallyPresented,
-       p?p->consumption.f.Get():nullptr,p?p->consumption.value:0,state.inputsProcessingCompletionFence!=nullptr,qpc());
+       p?p->consumption.f.Get():nullptr,p?p->consumption.value:0,state.inputsProcessingCompletionFence!=nullptr,owned_multiplier,r==sl::Result::eOk?state.numFramesToGenerateMax:0,qpc());
+    if(owned_play_mode){
+        static uint64_t reported=0,queries=0,tagged_queries=0,next_stats=0;
+        if(hr==S_OK&&r==sl::Result::eOk){++queries;reported+=state.numFramesActuallyPresented;if(p&&p->tagged)++tagged_queries;}
+        auto now=GetTickCount64();
+        if(now>=next_stats){
+            next_stats=now+1000;
+            log("FG PLAY_STATS generation=%llu taggedInputs=%llu taggedQueries=%llu queries=%llu sdkReportedPresents=%llu requestedMultiplier=%u sdkMaxGenerated=%u mode=%d cancelled=%d records=%zu execute=%llu qpc=%lld",
+                generation,burst_frames,tagged_queries,queries,reported,owned_multiplier,owned_max_generated,armed,burst_cancelled,records.size(),probe_execute_serial,qpc());
+        }
+    }
     if(hr!=S_OK||r!=sl::Result::eOk||state.status!=sl::DLSSGStatus::eOk){
         if(burst_requested&&p&&p->tagged)burst_cancelled=true;
         off("present_or_sdk_status");

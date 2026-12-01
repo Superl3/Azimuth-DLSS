@@ -86,6 +86,10 @@ class NonblockingContract(unittest.TestCase):
         self.assertIn("if(!probe_final_write_enabled||!menu_gate.frequency)burst_cancelled=true",bridge)
         self.assertIn('if(!menu_permit()){',bridge)
         self.assertIn('off("owned_fg_transition_inhibit")',bridge)
+        self.assertIn("options.numFramesToGenerate=azplay::generated(owned_multiplier)",bridge)
+        self.assertIn("burst_budget()&&owned_output_preflight()&&mfg_ready()",bridge)
+        self.assertIn("!owned_play_mode&&(probe_record_capped||probe_sync_capped||probe_execute_capped)",probe)
+        self.assertIn("if(!detail)return live",probe)
         self.assertIn('menu_gate.invalidate_transition(generation,serial)',bridge)
 
 class OwnedSnapshotContract(unittest.TestCase):

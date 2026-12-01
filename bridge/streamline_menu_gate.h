@@ -6,7 +6,7 @@ using Id=std::uint64_t;
 constexpr unsigned default_gap_ms=250;
 // Experimental: the observed garage bridge lasted about 994 ms.
 // A longer post-transition qualification is not a semantic loading detector.
-constexpr unsigned default_recovery_span_ms=1250;
+constexpr unsigned default_recovery_span_ms=200; // 1250 remains an explicit experiment
 struct Run {
     Id first=0,last=0,first_resolve=0,resolve=0,packet=0;
     unsigned count=0;

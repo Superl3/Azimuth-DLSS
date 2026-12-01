@@ -61,13 +61,15 @@ static AzdxObservation azdx_observe(IDXGISwapChain1 *sc){
 static unsigned long long azdx_begin(IDXGISwapChain1 *sc,const char *method,UINT sync,UINT flags){
     if(!azvis_observing()&&!azsl_managed_chain)return 0;
     unsigned long long id=(unsigned long long)InterlockedIncrement64(&azdx_call_serial);
+    // Keep call/parent identities and callbacks; omit redundant tracing QI/GetBuffer in compact mode.
+    if(azsl_owned_play_compact&&azsl_managed_chain)return id;
     AzdxObservation v=azdx_observe(sc);
     log_msg("DXGI PRESENT_BEGIN call=%llu method=%s chain=%p hwnd=%p tid=%lu sync=%u flags=%u test=%d index=%u buffer=%p bufferOK=%d size=%ux%u fmt=%u descSize=%ux%u descFmt=%u buffers=%u qpc=%lld noRetainedRefs=1 parentCall=%llu",
         id,method,(void *)sc,(void *)v.hwnd,(unsigned long)GetCurrentThreadId(),sync,flags,(flags&DXGI_PRESENT_TEST)!=0,v.index,(void *)v.resource,v.buffer_ok,v.w,v.h,v.format,v.desc_w,v.desc_h,v.desc_format,v.buffer_count,azvis_qpc(),azdx_parent_call);
     return id;
 }
 static void azdx_end(unsigned long long id,HRESULT hr){
-    if(id)log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
+    if(id&&(!azsl_owned_play_compact||hr!=S_OK))log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
 }
 static void azdx_d61_phase(unsigned long long id,const char *phase,HRESULT hr){
     log_msg("DXGI D61_PRESENT_PHASE call=%llu phase=%s hr=%08lx tid=%lu qpc=%lld",id,phase,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());

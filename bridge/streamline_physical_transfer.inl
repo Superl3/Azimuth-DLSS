@@ -44,7 +44,7 @@ void record_physical(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,ID3D12Res
     if(r.physical_count==r.physical_ops.size()){r.physical_overflow=true;return;}
     auto &op=r.physical_ops[r.physical_count++];
     op={dst,src,method,a,b,c};
-    if(src){
+    if(src&&!owned_play_compact){
         constexpr GUID name_w={0x4cca5fd8,0x921f,0x42c8,{0x85,0x66,0x70,0xca,0xf2,0xa9,0xb7,0x41}};
         constexpr GUID name_a={0x429b8c22,0x9188,0x4b0c,{0x87,0x42,0xac,0xb0,0xbf,0x85,0xc2,0x00}};
         wchar_t wide[96]{};
@@ -66,7 +66,7 @@ void log_physical_execute(ID3D12CommandQueue *queue,UINT count,ID3D12CommandList
         auto r=records.find(reinterpret_cast<ID3D12GraphicsCommandList*>(lists[i]));
         if(r==records.end()||r->second.physical_generation!=generation||!r->second.physical_count||!gameplay_gate())continue;
         constexpr uint64_t limit=4096;
-        if(physical_executions>=limit){
+        if(!azplay::observe(owned_play_mode,physical_executions,limit)){
             if(physical_executions++==limit)log("FG PHYSICAL_LIMIT generation=%llu qpc=%lld",generation,qpc());
             return;
         }
@@ -88,7 +88,7 @@ void log_physical_execute(ID3D12CommandQueue *queue,UINT count,ID3D12CommandList
                op[0].c!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES||op[2].c!=op[0].c)continue;
             writer.queue=queue;writer.source=op[1].src;writer.batch=serial;writer.begin=begin;writer.end=end;
         }
-        for(unsigned ordinal=0;ordinal<entry.physical_count;++ordinal){
+        if(!owned_play_compact)for(unsigned ordinal=0;ordinal<entry.physical_count;++ordinal){
             auto &op=entry.physical_ops[ordinal];
             log("FG PHYSICAL_WRITE generation=%llu batch=%llu recording=%llu list=%p listIndex=%u queue=%p queueId=%llu tid=%lu ordinal=%u method=%s dst=%p src=%p srcName=%s a=%u b=%u c=%u overflow=%d qpcBegin=%lld qpcEnd=%lld",
                 generation,serial,entry.id,lists[i],i,queue,probe_queue_identity(queue),(unsigned long)GetCurrentThreadId(),

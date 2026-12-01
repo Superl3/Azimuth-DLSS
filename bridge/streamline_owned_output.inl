@@ -20,7 +20,20 @@ std::array<OwnedOutputCheck,output_preflight_slots+owned_fg_copy_slots> output_c
 unsigned owned_fg_burst_count=default_fg_burst_count;
 bool output_failed=false;
 bool burst_requested=false,burst_cancelled=false,burst_reserve=false;
-unsigned burst_frames=0;
+uint64_t burst_frames=0;
+bool burst_budget(){return azplay::has_budget(owned_play_mode,burst_frames,owned_fg_burst_count);}
+bool mfg_ready(){
+    if(!azplay::valid_multiplier(owned_multiplier)||token_serial==UINT32_MAX)return false;
+    if(armed)return true;
+    const bool known=owned_caps_known&&owned_caps_generation==generation;
+    if(azplay::supported(owned_multiplier,owned_max_generated,known))return true;
+    if(known){
+        burst_cancelled=true;
+        log("FG MFG_REJECT requestedMultiplier=%u sdkMaxGenerated=%u generation=%llu reason=sdk_capability qpc=%lld",
+            owned_multiplier,owned_max_generated,generation,qpc());
+    }
+    return false;
+}
 
 bool owned_output_preflight(){
     if(output_failed)return false;
