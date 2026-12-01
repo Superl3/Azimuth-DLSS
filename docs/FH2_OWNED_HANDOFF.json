@@ -1,0 +1,21 @@
+{
+  "public_base": "dd6df11e494edc53afc2014851d2049fad0a8d95",
+  "original_local_head": "c12202c144481a0fa5fbc06fed82e77b2dac3630",
+  "reconstructed_head": "02f49574746b475909abe2054ae62911b0ebbce9",
+  "reconstructed_tree": "3c6b9eaf2b9248e4edbae04793bfcacf0d659ed6",
+  "original_sha_matches": false,
+  "restored_commits": 13,
+  "patch_sha256": "2aecbe58d63c72c15be04425a3638c4914f55fbbee5b14e8ad556f2d7794f81b",
+  "restored_blobs": {
+    "bridge/streamline_live.cpp": "c6536a360807bd3c47cf17ae132a7db029e79516",
+    "bridge/streamline_owned_output.inl": "ad78b0e99b40ca5512e933a35e7e304632420f00",
+    "bridge/streamline_transfer_probe.inl": "b438c99416344da932ad80b89cff00de70ee505d",
+    "src/present_trace.inl": "5c80c04082d21d15e6744ff5d5f4445c65c7d379",
+    "src/streamline_live.inl": "c010eceb51d4d77f4589df1b6ae2c505eb4f2cab",
+    "bridge/streamline_physical_transfer.inl": "dc317b805d0b1c48820408e0ba217cbcea21bb7f",
+    "debug/Start-DebugCapture.ps1": "3b64e834b52b44c8e9a7d048bc1bbf86e2c11a04",
+    "docs/FG_STREAMLINE_LIVE.md": "106699954e9a4deda389b2a91c5f3ca85efe1116",
+    "src/preview_capture.inl": "5f2fcb2aea20edeb4428ce66ba725760f0d9cca0",
+    "src/visible_sr.inl": "178af9fd1c922f58e15ab6f433e398010b5ca359"
+  }
+}

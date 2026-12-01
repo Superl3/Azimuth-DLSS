@@ -23,9 +23,11 @@
 #include <cstdarg>
 #include <algorithm>
 #include <cstdlib>
+#include <cwchar>
 #include <share.h>
 #include "streamline_queue_ready.h"
 #include "streamline_frame_contract.h"
+#include "streamline_menu_gate.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -93,6 +95,20 @@ bool producer_ready(){return (probe_owned_enabled||observe_deferred_output)?uav_
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
+bool menu_gate_enabled=false;
+azmenu::Gate menu_gate;
+void menu_suspend(const char *reason){
+    if(!menu_gate_enabled)return;
+    menu_gate.suspend(generation,serial);
+    log("FG MENU_GATE_SUSPEND reason=%s generation=%llu cutPacket=%llu qpc=%lld",
+        reason,generation,menu_gate.cut,qpc());
+}
+unsigned menu_env_uint(const wchar_t *key,unsigned fallback,unsigned lo,unsigned hi){
+    wchar_t buf[24]{};DWORD n=GetEnvironmentVariableW(key,buf,_countof(buf));
+    if(!n||n>=_countof(buf))return fallback;
+    wchar_t *end=nullptr;auto v=std::wcstoul(buf,&end,10);
+    return end==buf+n&&v>=lo&&v<=hi?static_cast<unsigned>(v):fallback;
+}
 struct Fence {
     ComPtr<ID3D12Fence> f;uint64_t value=0;
     bool done()const{if(!f)return false;auto v=f->GetCompletedValue();return v!=UINT64_MAX&&v>=value;}
@@ -130,9 +146,12 @@ Packet *find_packet(uint64_t id){
     if(!id)return nullptr;for(auto &p:ring)if(p.id==id)return &p;return nullptr;
 }
 void off(const char *reason){
+    // A true active history failure starts a new epoch. A producer-side
+    // invalidation has already set the cutoff; do not move it again here.
+    if(armed&&menu_gate_enabled&&menu_gate.active)menu_suspend(reason);
     if(armed&&set_options){options.mode=sl::DLSSGMode::eOff;
         auto r=set_options(sl::ViewportHandle(0),options);
-        log("FG OFF reason=%s result=%u",reason,(unsigned)r);
+        log("FG OFF reason=%s result=%u generation=%llu qpc=%lld",reason,(unsigned)r,generation,qpc());
         if(r!=sl::Result::eOk)fatal=true;
     }
     armed=false;last_resolve=last_generation=last_tick=0;
@@ -643,6 +662,13 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination)
     if(deferred_generation!=generation){
         deferred_generation=generation;deferred_observed_resolve=0;
     }
+    if(menu_gate_enabled){
+        // Cutoff only changes selection, never GPU/SDK fence retirement.
+        // Reuse still follows all existing camera/core/final/output fences.
+        for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i)
+            if(ring[i].gen==generation&&ring[i].id&&ring[i].id<=menu_gate.cut)
+                deferred_observed_resolve=(std::max)(deferred_observed_resolve,ring[i].resolve);
+    }
     Packet *next=nullptr;
     Packet *oldest=nullptr;
     unsigned pending=0;
@@ -735,6 +761,10 @@ thread_local Active active;
 
 bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call){
     if(armed&&(last_generation!=p.gen||p.resolve!=last_resolve+1||p.reset))return false;
+    // The Present path has just qualified this very packet. No old token
+    // may cross a suspension, even if the slot still contains valid bytes.
+    if(menu_gate_enabled&&(p.gen!=menu_gate.generation||p.id<=menu_gate.cut||
+        menu_gate.ready.packet!=p.id||menu_gate.ready.resolve!=p.resolve))return false;
     const bool reset=!armed;
     sl::Constants camera;
     if(!camera_constants(p,camera,reset)||
@@ -771,6 +801,7 @@ bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uin
         active.packet=p.id;active.index=index;active.reset=reset;
         p.presented=true;
         ++burst_frames;
+        if(menu_gate_enabled)menu_gate.tagged();
         last_resolve=p.resolve;last_generation=generation;last_tick=GetTickCount64();
     }else if(p.tagged){
         // A failed SDK operation may still hold a resource reference.
@@ -843,6 +874,20 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
     burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
     burst_reserve=burst_requested&&env(L"FH2_DEFERRED_FG_RESERVE");
+    // Default ON only for the existing explicit experimental owned-FG burst.
+    // Legacy comparison needs a separate deliberate opt-out, never arms FG.
+    menu_gate_enabled=burst_requested&&!env(L"FH2_OWNED_MENU_GATE_DISABLE");
+    if(menu_gate_enabled){
+        LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
+        menu_gate.configure(freq.QuadPart>0?static_cast<uint64_t>(freq.QuadPart):0,
+            menu_env_uint(L"FH2_OWNED_MENU_GATE_FRAMES",8,4,60),
+            menu_env_uint(L"FH2_OWNED_MENU_GATE_SPAN_MS",200,100,2000),
+            menu_env_uint(L"FH2_OWNED_MENU_GATE_GAP_MS",100,30,250));
+        menu_gate.suspend(generation,serial);
+        if(!probe_final_write_enabled||!menu_gate.frequency)burst_cancelled=true;
+    }
+    log("FG MENU_GATE_CONFIG enabled=%d frames=%u spanMs=%u gapMs=%u frequency=%llu generation=%llu observer=%d cancelled=%d qpc=%lld",
+        menu_gate_enabled,menu_gate.frames,menu_gate.span_ms,menu_gate.gap_ms,menu_gate.frequency,generation,probe_final_write_enabled,burst_cancelled,qpc());
     owned_fg_burst_count=burst_reserve&&env(L"FH2_DEFERRED_FG_EXTENDED")?extended_fg_burst_count:default_fg_burst_count;
     deferred_slots=burst_reserve?reserved_deferred_slots:default_deferred_slots;
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
@@ -876,17 +921,17 @@ AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
 AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned color,HRESULT hr){
     std::lock_guard<std::recursive_mutex> g(lock);if(sc!=managed)return;
     if(action==0){
-        chain_resizing=true;off("resize");++generation;lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
+        chain_resizing=true;off("resize");++generation;menu_suspend("resize_generation");lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
     }else if(action==1){
         chain_resizing=false;
         if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);
     }else if(action==3&&color!=chain_color_space){
         chain_color_changing=true;
-        off("colorspace");discard_deferred_pending();
+        off("colorspace");menu_suspend("colorspace_begin");discard_deferred_pending();
     }else if(action==2){
         chain_color_changing=false;
         if(SUCCEEDED(hr)){
-            if(color!=chain_color_space){off("colorspace");++generation;lineage.clear();}
+            if(color!=chain_color_space){off("colorspace");++generation;menu_suspend("colorspace_generation");lineage.clear();}
             chain_color_space=color;hdr=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
             if(!probe_managed_only)chain_info(sc);
         }
@@ -974,6 +1019,7 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
     auto id=t?cookie(t.Get()):0;
     if(!id&&t)id=observed_cookie(t.Get());
     if(!n||n.Get()==cl||n->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT){
+        menu_suspend("native_final_list");
         log("FG D6_FINAL_GAP resolve=%llu gameRecording=%llu cookie=%llu reason=native_list routed=%d missing=%u generation=%llu qpc=%lld",resolve,game_record,id,routed,missing,generation,qpc());return;
     }
     auto &r=record(n.Get());uint64_t packet=0;unsigned matches=0;
@@ -994,6 +1040,16 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
         if(p&&p->gen==generation&&p->resolve==resolve&&p->final.record==r.id&&p->final.game_record==game_record){packet=p->id;++matches;}
     }
     if(matches!=1)packet=0;
+    if(menu_gate_enabled){
+        auto *p=find_packet(packet);
+        const bool valid=routed&&missing==0&&id&&r.known&&!r.submitted&&game_record&&
+            r.final_writes.size()<64&&p&&is_deferred_slot(*p)&&!p->bad&&!p->quarantined&&
+            p->owned_source==id&&p->owned_color&&p->owned_color_initialized&&p->hud_initialized&&
+            p->core_initialized&&p->camera.record&&p->core.record;
+        const bool accepted=menu_gate.native_final(generation,resolve,packet,qpc(),serial,valid);
+        log("FG MENU_GATE_FINAL generation=%llu resolve=%llu packet=%llu valid=%d accepted=%d routed=%d missing=%u nativeRun=%u readyRun=%u active=%d cutPacket=%llu qpc=%lld",
+            generation,resolve,packet,valid,accepted,routed,missing,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,qpc());
+    }
     if(r.final_writes.size()>=64){
         if(!r.probe_final_overflow)log("FG D6_LIMIT kind=final_markers max=64 recording=%llu generation=%llu qpc=%lld",r.id,generation,qpc());
         r.probe_final_overflow=true;return;
@@ -1008,7 +1064,15 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
     if(verify_owned_output)poll_owned_output();
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
-    if(!initialized||fatal||!managed_color_ready()){off("chain_or_hooks_or_gameplay_gate");return 1;}
+    if(!initialized||fatal||!managed_color_ready()){
+        menu_suspend("chain_not_ready");off("chain_or_hooks_or_gameplay_gate");return 1;
+    }
+    // The native producer callback only records invalidation. SDK mode
+    // changes remain at the existing managed Present / DXGI boundaries.
+    if(menu_gate_enabled&&armed&&!menu_gate.active)off("owned_fg_native_final_gap");
+    if(menu_gate_enabled&&armed&&!menu_gate.recent(generation,qpc())){
+        menu_suspend("native_final_stale");off("owned_fg_native_final_stale");
+    }
     if(!chain_info(sc)){
         if(uav_probe&&gameplay_gate()){
             probe_poll_fences();d13_poll();
@@ -1024,9 +1088,22 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     auto *owned=observe_owned_present(call,i,probe_bb[i]);
                     if(verify_owned_output&&owned&&!flags&&call&&transfer.dst){
                         const bool continuity=!armed||(last_generation==owned->gen&&owned->resolve==last_resolve+1&&!owned->reset);
-                        const bool burst=burst_requested&&!burst_cancelled&&continuity&&
+                        bool qualified=true;
+                        if(menu_gate_enabled){
+                            // No CPU or GPU wait: candidate already passed
+                            // d13_inputs_done in observe_owned_present.
+                            if(!continuity){menu_suspend("owned_history_gap");off("owned_fg_history_gap");}
+                            qualified=continuity&&menu_gate.candidate(owned->gen,owned->resolve,owned->id,qpc(),owned->reset,serial);
+                            if(!qualified&&armed)off("owned_fg_menu_requalify");
+                            log("FG MENU_GATE_READY call=%llu generation=%llu packet=%llu resolve=%llu qualified=%d nativeRun=%u readyRun=%u active=%d cutPacket=%llu qpc=%lld",
+                                call,generation,owned->id,owned->resolve,qualified,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,qpc());
+                        }
+                        const bool burst=burst_requested&&!burst_cancelled&&continuity&&qualified&&
                             burst_frames<owned_fg_burst_count&&owned_output_preflight();
-                        const bool copied=copy_owned_output(*owned,s.Get(),i,transfer,call,burst);
+                        // Qualification uses completed candidates without
+                        // substituting their color into the game's output.
+                        // Even OFF preflight copies wait for qualification.
+                        const bool copied=qualified&&copy_owned_output(*owned,s.Get(),i,transfer,call,burst);
                         if(burst){
                             if(copied&&tag_owned_frame(*owned,transfer,i,call))return 1;
                             // Retry from a new history after a missed copy. A
@@ -1039,6 +1116,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                 }
             }
         }else {
+            menu_suspend("gameplay_gate_closed");
             if(armed)off("owned_fg_gameplay_gate");
             d9_window(false);
             // Retire pre-menu snapshots via their existing fences.
@@ -1047,6 +1125,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         if(armed)off(burst_frames>=owned_fg_burst_count?"owned_fg_burst_limit":"owned_fg_history_gap");
         return 1;
     }
+    if(observe_deferred_output){menu_suspend("managed_shape_changed");off("owned_fg_shape_changed");return 1;}
     if(probe_owned_enabled){off("d13_snapshot_only");return 1;}
     if(probe_light_observe){off("light_probe_only");return 1;}
     if(!gameplay_gate()){off("chain_or_hooks_or_gameplay_gate");return 1;}
