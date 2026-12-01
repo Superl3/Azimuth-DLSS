@@ -34,14 +34,13 @@ cp "$root/payload/streamline_menu_gate.h" bridge/streamline_menu_gate.h
 cp "$root/payload/test_fg_menu_gate.cpp" tests/test_fg_menu_gate.cpp
 cp "$root/payload/test_streamline_evidence.py" tests/test_streamline_evidence.py
 cp "$root/payload/FG_OWNED_MENU_GATE.md" docs/FG_OWNED_MENU_GATE.md
-cp "$root/payload/sr-build.yml" .github/workflows/sr-build.yml
 test "$(git hash-object bridge/streamline_live.cpp)" = f8942485226b2d6a162bb878c24dbe96b92c86e8
 test "$(git hash-object bridge/streamline_menu_gate.h)" = f4cd8dffb205dcc0c88bf79dead48fa5b79af964
 python tests/test_streamline_evidence.py
 mkdir -p "$root/checks"
 c++ -std=c++17 -Wall -Wextra -Werror -O2 -Ibridge tests/test_fg_menu_gate.cpp -o "$root/checks/menu-gate"
 "$root/checks/menu-gate" | tee "$root/source/host-gate-test.txt"
-git add bridge/streamline_live.cpp bridge/streamline_menu_gate.h tests/test_fg_menu_gate.cpp tests/test_streamline_evidence.py docs/FG_OWNED_MENU_GATE.md docs/FH2_OWNED_HANDOFF.json .github/workflows/sr-build.yml
+git add bridge/streamline_live.cpp bridge/streamline_menu_gate.h tests/test_fg_menu_gate.cpp tests/test_streamline_evidence.py docs/FG_OWNED_MENU_GATE.md docs/FH2_OWNED_HANDOFF.json
 git diff --cached --check
 git commit -m 'FH2: qualify fresh owned frames across menu and loading gaps'
 git branch fh2-owned-menu-recovered HEAD
@@ -52,8 +51,8 @@ git log --format='%H %s' "$base"..HEAD > "$root/source/complete-history.txt"
 cp docs/FH2_OWNED_HANDOFF.json "$root/source/"
 printf '%s\n' "$head" > "$root/source/commit.txt"
 # Publish only to a new experiment branch; never force or touch PR #10.
-# GitHub may reject a workflow-token update to a workflow file; the bundle
-# still permits an exact Windows build and an explicit subsequent publication.
+# Keep the inherited workflows unchanged in the published code commit.
+# The bootstrap workflow separately runs the new gate test and packages provenance.
 target=refs/heads/experiment/fh2-owned-menu-gate
 existing="$(git ls-remote origin "$target" | cut -f1)"
 if [ -z "$existing" ]; then
