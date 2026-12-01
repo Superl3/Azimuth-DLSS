@@ -77,6 +77,7 @@ bool probe_final_write_enabled=false,probe_live_list_read_enabled=false;
 bool probe_managed_only=false,probe_light_observe=false,probe_timeline_enabled=false;
 bool probe_contract_enabled=false,probe_owned_enabled=false,observe_deferred_output=false;
 bool verify_owned_output=false,verify_physical_output=false;
+bool trace_physical_transfer=false,read_on_physical_writer=false;
 bool producer_ready(){return (probe_owned_enabled||observe_deferred_output)?uav_probe:((shape&&!probe_light_observe)||uav_probe);}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
@@ -145,7 +146,7 @@ Packet *allocate(uint64_t resolve,uint64_t seq){
     if(observe_deferred_output&&uav_probe)for(unsigned i=deferred_begin;i<ring.size();++i){
         auto &p=ring[i];
         if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
-           (!p.owned_output||p.owned_output.done())&&
+           (!p.owned_output||p.owned_output.done())&&(!p.tagged||(p.consumption&&p.consumption.done()))&&
            (p.bad||p.gen!=generation||(p.gen==deferred_generation&&p.resolve<=deferred_observed_resolve))){
             log("FG DEFERRED_REUSE generation=%llu packet=%llu resolve=%llu slot=%u qpc=%lld",
                 p.gen,p.id,p.resolve,i-deferred_begin,qpc());
@@ -242,10 +243,20 @@ struct ProbeFinalWrite {
     uint64_t resolve=0,game_record=0,cookie=0,packet=0,gen=0;
     unsigned ordinal=0,missing=0;bool routed=false;
 };
+struct PhysicalOp {
+    ID3D12Resource *dst=nullptr,*src=nullptr;
+    const char *method=nullptr;
+    unsigned a=0,b=0,c=0;
+    std::array<char,96> source_name{};
+};
 struct Record {uint64_t id=0;bool known=false,submitted=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;
     uint64_t probe_lifetime=0;bool probe_open_seen=false,probe_close_seen=false;size_t probe_closed_ops=0;
     unsigned probe_origin=0;size_t probe_closed_writes=0;
     std::vector<ProbeFinalWrite> final_writes;bool probe_final_overflow=false;
+    std::array<PhysicalOp,12> physical_ops{};
+    unsigned physical_count=0;
+    uint64_t physical_generation=0;
+    bool physical_overflow=false;
 };
 struct Provenance {uint64_t packet=0,record=0,submit=0,gen=0;ID3D12CommandQueue *queue=nullptr;Fence fence;};
 std::unordered_map<ID3D12GraphicsCommandList*,Record> records;
@@ -289,9 +300,11 @@ bool patch(void *o,unsigned n,void *fn){
 }
 template<class T> bool hook(void *o,unsigned n,T fn){return patch(o,n,reinterpret_cast<void*>(fn));}
 #include "streamline_transfer_probe.inl"
+#include "streamline_physical_transfer.inl"
 void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resource *d,ID3D12Resource *s){
     auto fn=original<decltype(&copy_resource)>(cl,17);
     {std::lock_guard<std::recursive_mutex> g(lock);uint64_t dst=cookie(d),src=cookie(s);
+     record_physical(cl,d,s,"CopyResource");
      if(dst)add(cl,{src&&src!=dst?copy:invalid,dst,src,0,"CopyResource"});
      else if(auto probe=observed_cookie(d)){if(probe_final_write_enabled)probe_track_source(src);add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}}
     fn(cl,d,s);
@@ -299,6 +312,7 @@ void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resourc
 void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *d,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *s,const D3D12_BOX *b){
     auto fn=original<decltype(&copy_region)>(cl,16);
     {std::lock_guard<std::recursive_mutex> g(lock);
+     if(d&&s)record_physical(cl,d->pResource,s->pResource,"CopyTextureRegion",d->Type,s->Type,b!=nullptr);
      uint64_t dst=d?cookie(d->pResource):0,src=s?cookie(s->pResource):0;
      uint64_t probe=!dst&&d?observed_cookie(d->pResource):0;
      bool full=(dst||probe)&&s&&x==0&&y==0&&z==0&&
@@ -320,6 +334,9 @@ void STDMETHODCALLTYPE barriers(ID3D12GraphicsCommandList *cl,UINT n,const D3D12
     auto fn=original<decltype(&barriers)>(cl,26);
     {std::lock_guard<std::recursive_mutex> g(lock);
      for(UINT i=0;b&&i<n;++i){
+        if(b[i].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            record_physical(cl,b[i].Transition.pResource,nullptr,"Transition",
+                b[i].Transition.StateBefore,b[i].Transition.StateAfter,b[i].Transition.Subresource);
         if(b[i].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION&&
            (b[i].Transition.StateAfter&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_COPY_DEST|D3D12_RESOURCE_STATE_UNORDERED_ACCESS|D3D12_RESOURCE_STATE_RESOLVE_DEST)))
              invalidate(cl,write_cookie(b[i].Transition.pResource),"Transition",(unsigned)b[i].Transition.StateBefore,(unsigned)b[i].Transition.StateAfter,b[i].Transition.Subresource);
@@ -474,6 +491,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         // Interval encloses the actual native call, not the preceding log work.
         auto qid=observed_qid;
         guard.unlock();auto begin=qpc();fn(q,n,ls);auto end=qpc();guard.lock();
+        log_physical_execute(q,n,ls,begin,end);
         if(observe_execute){
             log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld unknownLists=%u emptyLists=%u",
                 observe_execute,strict_sub,observed_gen,q,qid,(unsigned long)GetCurrentThreadId(),n,begin,end,unknown_lists,empty_lists);
@@ -666,6 +684,7 @@ bool chain_info(IDXGISwapChain1 *sc){
         }
     }
     if(!uav_probe||shape){uav_probe=false;probe_bb={};probe_view_bb={};}
+    if(uav_probe)observe_physical_buffers(sc);
     // No ambiguous virtual identity can participate in observation.
     if(uav_probe&&(!probe_bb[0]||!probe_bb[1]||!probe_bb[2]||
        probe_bb[0]==probe_bb[1]||probe_bb[0]==probe_bb[2]||probe_bb[1]==probe_bb[2]))probe_bb={};
@@ -676,6 +695,55 @@ bool chain_info(IDXGISwapChain1 *sc){
 #include "streamline_camera.inl"
 struct Active {uint64_t packet=0,call=0,gen=0;uint32_t index=0;bool reset=false;};
 thread_local Active active;
+
+bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call){
+    // A history gap ends this trial. The original game path remains available.
+    if(burst_frames&&(!armed||p.resolve!=last_resolve+1||p.reset))return false;
+    const bool reset=!burst_frames;
+    sl::Constants camera;
+    if(!camera_constants(p,camera,reset)||
+       new_token(p.token,&(++token_serial))!=sl::Result::eOk||!p.token){
+        log("FG OWNED_FG_REJECT call=%llu resolve=%llu reason=camera_or_token qpc=%lld",call,p.resolve,qpc());
+        return false;
+    }
+    const sl::ViewportHandle vp(0);
+    sl::Extent render{0,0,rw,rh},full{0,0,ow,oh};
+    const auto state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    sl::Resource depth(sl::ResourceType::eTex2d,p.depth.Get(),state);
+    sl::Resource mv(sl::ResourceType::eTex2d,p.mv.Get(),state);
+    sl::Resource hud(sl::ResourceType::eTex2d,p.hud.Get(),state);
+    const sl::ResourceTag tags[]={{&depth,sl::kBufferTypeDepth,sl::eValidUntilPresent,&render},
+        {&mv,sl::kBufferTypeMotionVectors,sl::eValidUntilPresent,&render},
+        {&hud,sl::kBufferTypeHUDLessColor,sl::eValidUntilPresent,&full},
+        {nullptr,sl::kBufferTypeBackbuffer,sl::eValidUntilPresent,&full}};
+    auto result=set_constants(camera,*p.token,vp);
+    if(result==sl::Result::eOk){
+        p.tagged=true;
+        result=set_tag(*p.token,vp,tags,_countof(tags),nullptr);
+    }
+    if(result==sl::Result::eOk)result=marker(sl::PCLMarker::ePresentStart,*p.token);
+    if(result==sl::Result::eOk&&!armed){
+        options.mode=sl::DLSSGMode::eOn;
+        result=set_options(vp,options);
+        armed=result==sl::Result::eOk;
+        if(!armed){
+            options.mode=sl::DLSSGMode::eOff;
+            if(set_options(vp,options)!=sl::Result::eOk)fatal=true;
+        }
+    }
+    if(result==sl::Result::eOk){
+        active.packet=p.id;active.index=index;active.reset=reset;
+        p.presented=true;
+        ++burst_frames;
+        last_resolve=p.resolve;last_generation=generation;last_tick=GetTickCount64();
+    }else if(p.tagged){
+        // A failed SDK operation may still hold a resource reference.
+        p.quarantined=true;
+    }
+    log("FG OWNED_FG_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u destination=%llu reset=%d mode=%d result=%u qpc=%lld",
+        call,p.resolve,p.id,(uint32_t)*p.token,generation,index,transfer.dst,reset,armed,(unsigned)result,qpc());
+    return result==sl::Result::eOk;
+}
 }
 AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnknown *queue_arg,HWND window,const DXGI_SWAP_CHAIN_DESC1 *desc,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs,IDXGIOutput *out,IDXGISwapChain1 **result){
     std::lock_guard<std::recursive_mutex> guard(lock);
@@ -734,9 +802,13 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     observe_deferred_output=env(L"FH2_DEFERRED_OUTPUT_OBSERVE")&&!probe_owned_enabled&&!probe_managed_only;
     verify_owned_output=observe_deferred_output&&probe_contract_enabled&&probe_timeline_enabled&&env(L"FH2_DEFERRED_OUTPUT_VERIFY");
     verify_physical_output=verify_owned_output&&env(L"FH2_DEFERRED_PHYSICAL_VERIFY");
+    trace_physical_transfer=verify_physical_output&&env(L"FH2_DEFERRED_PHYSICAL_TRACE");
+    read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
+    burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
-    log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output);
-    log("FG OWNED_OUTPUT_CONFIG verify=%d physical=%d maxCopies=%zu mode=0",verify_owned_output,verify_physical_output,output_checks.size());
+    log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output&&!burst_requested);
+    log("FG OWNED_OUTPUT_CONFIG verify=%d physical=%d maxCopies=%u mode=0",verify_owned_output,verify_physical_output,output_preflight_count);
+    log("FG OWNED_FG_CONFIG requested=%d maximum=%u",burst_requested,owned_fg_burst_count);
     log("FG D13_CONFIG requested=%d forceOff=%d maxSamples=%u regularSlots=%u sampledTiles=3 tileSize=32 ui=NOT_PROVIDED",probe_owned_enabled,probe_owned_enabled,d13_max_samples,slots);
     log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
@@ -874,7 +946,6 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
     if(!initialized||fatal||!hdr){off("chain_or_hooks_or_gameplay_gate");return 1;}
     if(!chain_info(sc)){
-        off("chain_or_hooks_or_gameplay_gate");
         if(uav_probe&&gameplay_gate()){
             probe_poll_fences();d13_poll();
             ComPtr<IDXGISwapChain3> s;
@@ -887,12 +958,26 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     azfg::Transfer transfer;
                     if(d9_window(true))transfer=d9_present(call,i,probe_bb[i],qid);
                     auto *owned=observe_owned_present(call,i,probe_bb[i]);
-                    if(verify_owned_output&&owned&&!flags&&call&&transfer.dst)
-                        copy_owned_output(*owned,s.Get(),i,transfer,call);
+                    if(verify_owned_output&&owned&&!flags&&call&&transfer.dst){
+                        const bool continuity=!burst_frames||(armed&&owned->resolve==last_resolve+1&&!owned->reset);
+                        const bool burst=burst_requested&&!burst_cancelled&&continuity&&
+                            burst_frames<owned_fg_burst_count&&owned_output_preflight();
+                        const bool copied=copy_owned_output(*owned,s.Get(),i,transfer,call,burst);
+                        if(burst){
+                            if(copied&&tag_owned_frame(*owned,transfer,i,call))return 1;
+                            // A busy submit lock before the first SDK frame
+                            // does not invalidate the preflight. A tag failure
+                            // or an interruption after activation does.
+                            if(copied||burst_frames)burst_cancelled=true;
+                            log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%u qpc=%lld",
+                                call,owned->resolve,copied,burst_cancelled,burst_frames,qpc());
+                        }
+                    }
                 }
             }
         }else d9_window(false);
-        return 1; // Never tag or enable FG on the diagnostic UAV chain.
+        if(armed){burst_cancelled=true;off("owned_fg_burst_end_or_gap");}
+        return 1;
     }
     if(probe_owned_enabled){off("d13_snapshot_only");return 1;}
     if(probe_light_observe){off("light_probe_only");return 1;}

@@ -2,8 +2,10 @@
 struct OwnedOutputCheck {
     uint64_t call=0,gen=0,packet=0,resolve=0,destination=0;
     uint64_t physical_call=0;
+    long long managed_submit_qpc=0;
+    ID3D12Resource *managed_resource=nullptr;
     HRESULT present_hr=E_PENDING;
-    bool returned=false,reported=false,physical_reported=false;
+    bool returned=false,reported=false,physical_reported=false,physical_verified=false,writer_matches=false,fg=false;
     Fence fence,physical_fence;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -12,8 +14,20 @@ struct OwnedOutputCheck {
     ComPtr<ID3D12GraphicsCommandList> physical_list;
     ComPtr<ID3D12Resource> physical_readback;
 };
-std::array<OwnedOutputCheck,3> output_checks{};
+constexpr unsigned output_preflight_count=3,owned_fg_burst_count=120;
+std::array<OwnedOutputCheck,output_preflight_count+owned_fg_burst_count> output_checks{};
 bool output_failed=false;
+bool burst_requested=false,burst_cancelled=false;
+unsigned burst_frames=0;
+
+bool owned_output_preflight(){
+    if(output_failed)return false;
+    for(unsigned i=0;i<output_preflight_count;++i){
+        const auto &entry=output_checks[i];
+        if(!entry.physical_verified||!entry.writer_matches||entry.gen!=generation||entry.present_hr!=S_OK)return false;
+    }
+    return true;
+}
 
 struct PackedColorMatch {
     unsigned pixels=0,rgb_equal=0,alpha_equal=0;
@@ -51,6 +65,7 @@ PackedColorMatch compare_packed_color(ID3D12Resource *source,ID3D12Resource *des
 void poll_owned_output(){
     for(auto &check:output_checks){
         if(!check.call||!check.returned||check.reported||!check.fence.done())continue;
+        if(check.fg){check.reported=true;continue;}
         auto comparison=d13_compare(check.expected.Get(),check.actual.Get(),d13_planes[0]);
         check.reported=true;
         output_failed|=check.present_hr!=S_OK||!comparison.ok||!comparison.equal;
@@ -65,7 +80,8 @@ void poll_owned_output(){
         auto game=d13_compare(check.game_color.Get(),check.physical_readback.Get(),d13_planes[0]);
         auto original=compare_packed_color(check.game_color.Get(),check.physical_readback.Get());
         check.physical_reported=true;
-        output_failed|=!comparison.ok||channels.pixels!=3072||channels.rgb_equal!=channels.pixels;
+        check.physical_verified=comparison.ok&&channels.pixels==3072&&channels.rgb_equal==channels.pixels;
+        output_failed|=!check.physical_verified;
         log("FG OWNED_PHYSICAL_CHECK generation=%llu parent=%llu call=%llu packet=%llu resolve=%llu value=%llu bytes=%llu equal=%d mapOK=%d sourceHash=%016llx physicalHash=%016llx pixels=%u rgbEqual=%u alphaEqual=%u maxR=%u maxG=%u maxB=%u firstExpected=%08x firstActual=%08x gameHash=%016llx gameRgbEqual=%u gameAlphaEqual=%u gameMaxR=%u gameMaxG=%u gameMaxB=%u qpc=%lld",
             check.gen,check.call,check.physical_call,check.packet,check.resolve,check.physical_fence.value,
             comparison.bytes,comparison.equal,comparison.ok,comparison.a,comparison.b,channels.pixels,
@@ -87,7 +103,7 @@ void complete_owned_present(uint64_t call,HRESULT hr){
 void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call){
     auto match=std::find_if(output_checks.begin(),output_checks.end(),
                            [parent](const OwnedOutputCheck &entry){return entry.call==parent;});
-    if(match==output_checks.end()||match->returned||match->physical_call||match->gen!=generation)return;
+    if(match==output_checks.end()||match->fg||match->returned||match->physical_call||match->gen!=generation)return;
     std::unique_lock<std::recursive_mutex> serial_submit(submit_lock,std::try_to_lock);
     if(!serial_submit)return;
     ComPtr<IUnknown> native_chain;
@@ -99,7 +115,22 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
     const unsigned index=chain3->GetCurrentBackBufferIndex();
     if(FAILED(chain3->GetBuffer(index,IID_PPV_ARGS(&buffer)))||!rgb10_geometry(buffer->GetDesc()))return;
     auto &sample=*match;
-    auto forward=original<decltype(&execute)>(present_queue.Get(),10);
+    auto *read_queue=present_queue.Get();
+    uint64_t writer_batch=0;
+    if(read_on_physical_writer){
+        if(physical_generation!=generation||index>=physical_buffers.size()||physical_buffers[index]!=buffer.Get())return;
+        const auto &writer=physical_writers[index];
+        if(!writer.queue||writer.begin<sample.managed_submit_qpc){
+            log("FG OWNED_PHYSICAL_NO_WRITER parent=%llu call=%llu index=%u qpc=%lld",parent,call,index,qpc());
+            return;
+        }
+        read_queue=writer.queue.Get();writer_batch=writer.batch;
+        sample.writer_matches=writer.source==sample.managed_resource;
+        log("FG OWNED_PHYSICAL_WRITER parent=%llu call=%llu batch=%llu writerQueue=%p writerSource=%p managedResource=%p sameManaged=%d begin=%lld end=%lld qpc=%lld",
+            parent,call,writer.batch,read_queue,writer.source,sample.managed_resource,
+            sample.writer_matches,writer.begin,writer.end,qpc());
+    }
+    auto forward=original<decltype(&execute)>(read_queue,10);
     if(!forward||FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&sample.physical_allocator)))||
        FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,sample.physical_allocator.Get(),nullptr,IID_PPV_ARGS(&sample.physical_list)))||
        !d13_readback(sample.physical_readback,d13_planes[0].bytes)||
@@ -111,67 +142,71 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
     }
     sample.physical_call=call;
     ID3D12CommandList *lists[]={sample.physical_list.Get()};
-    forward(present_queue.Get(),1,lists);
-    sample.physical_fence=signal(present_queue.Get());
+    forward(read_queue,1,lists);
+    sample.physical_fence=signal(read_queue);
     if(!sample.physical_fence)output_failed=true;
-    log("FG OWNED_PHYSICAL_SUBMIT generation=%llu parent=%llu call=%llu packet=%llu resolve=%llu physical=%p index=%u buffer=%p queue=%p fence=%p value=%llu qpc=%lld",
+    log("FG OWNED_PHYSICAL_SUBMIT generation=%llu parent=%llu call=%llu packet=%llu resolve=%llu physical=%p index=%u buffer=%p queue=%p writerBatch=%llu fence=%p value=%llu qpc=%lld",
         sample.gen,parent,call,sample.packet,sample.resolve,physical,index,buffer.Get(),
-        present_queue.Get(),sample.physical_fence.f.Get(),sample.physical_fence.value,qpc());
+        read_queue,writer_batch,sample.physical_fence.f.Get(),sample.physical_fence.value,qpc());
 }
 
-void copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
-                       const azfg::Transfer &game_copy,uint64_t call){
-    if(output_failed||armed||enabled||p.owned_output||!game_copy.record||!game_copy.lifetime||
+bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
+                       const azfg::Transfer &game_copy,uint64_t call,bool fg){
+    if(output_failed||(armed&&!fg)||enabled||p.owned_output||!game_copy.record||!game_copy.lifetime||
        !game_copy.execute||game_copy.src==p.owned_source||
-       game_copy.queue!=probe_queue_identity(present_queue.Get()))return;
-    auto free=std::find_if(output_checks.begin(),output_checks.end(),
+       game_copy.queue!=probe_queue_identity(present_queue.Get()))return false;
+    const auto first=fg?output_checks.begin()+output_preflight_count:output_checks.begin();
+    const auto last=fg?output_checks.end():output_checks.begin()+output_preflight_count;
+    auto free=std::find_if(first,last,
                            [](const OwnedOutputCheck &entry){return !entry.call;});
-    if(free==output_checks.end())return;
+    if(free==last)return false;
     // Execute takes submit_lock before the metadata lock. Never block here
     // while holding the metadata lock, and skip if another submission owns it.
     std::unique_lock<std::recursive_mutex> serial_submit(submit_lock,std::try_to_lock);
-    if(!serial_submit)return;
+    if(!serial_submit)return false;
     ComPtr<ID3D12Resource> wrapped;
-    if(FAILED(swapchain->GetBuffer(index,IID_PPV_ARGS(&wrapped))))return;
+    if(FAILED(swapchain->GetBuffer(index,IID_PPV_ARGS(&wrapped))))return false;
     auto backbuffer=native<ID3D12Resource>(wrapped.Get());
     if(!backbuffer||!observed_uav_shape(backbuffer.Get())||
-       observed_cookie(backbuffer.Get())!=game_copy.dst||backbuffer.Get()==p.owned_color.Get())return;
+       observed_cookie(backbuffer.Get())!=game_copy.dst||backbuffer.Get()==p.owned_color.Get())return false;
     auto &copy=*free;
     auto forward=original<decltype(&execute)>(present_queue.Get(),10);
     if(!forward||FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&copy.allocator)))||
        FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,copy.allocator.Get(),nullptr,IID_PPV_ARGS(&copy.list)))||
-       !d13_readback(copy.expected,d13_planes[0].bytes)||!d13_readback(copy.actual,d13_planes[0].bytes)||
-       !d13_readback(copy.game_color,d13_planes[0].bytes)){
+       (!fg&&(!d13_readback(copy.expected,d13_planes[0].bytes)||!d13_readback(copy.actual,d13_planes[0].bytes)||
+       !d13_readback(copy.game_color,d13_planes[0].bytes)))){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=allocation qpc=%lld",call,qpc());
-        return;
+        return false;
     }
     auto *list=copy.list.Get();
     // The exact game list leaves this managed buffer in COPY_DEST. Use the
     // same queue and leave its final state unchanged for the SDK's Present.
     const auto color_state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    if(!d13_read(list,backbuffer.Get(),copy.game_color.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)){
+    if(!fg&&!d13_read(list,backbuffer.Get(),copy.game_color.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=game_readback_recording qpc=%lld",call,qpc());
-        return;
+        return false;
     }
     transition(list,p.owned_color.Get(),color_state,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyResource(backbuffer.Get(),p.owned_color.Get());
     transition(list,p.owned_color.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,color_state);
-    if(!d13_read(list,p.owned_color.Get(),copy.expected.Get(),d13_planes[0],color_state)||
-       !d13_read(list,backbuffer.Get(),copy.actual.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)||
+    if((!fg&&(!d13_read(list,p.owned_color.Get(),copy.expected.Get(),d13_planes[0],color_state)||
+       !d13_read(list,backbuffer.Get(),copy.actual.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)))||
        FAILED(list->Close())){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=recording qpc=%lld",call,qpc());
-        return;
+        return false;
     }
-    copy.call=call;copy.gen=p.gen;copy.packet=p.id;copy.resolve=p.resolve;copy.destination=game_copy.dst;
+    copy.call=call;copy.gen=p.gen;copy.packet=p.id;copy.resolve=p.resolve;copy.destination=game_copy.dst;copy.fg=fg;
     ID3D12CommandList *submitted[]={list};
     forward(present_queue.Get(),1,submitted);
     copy.fence=signal(present_queue.Get());
+    copy.managed_submit_qpc=qpc();copy.managed_resource=backbuffer.Get();
     p.owned_output=copy.fence;
     if(!copy.fence){p.quarantined=true;output_failed=true;}
-    log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu queue=%p fence=%p value=%llu qpc=%lld",
+    log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu queue=%p fence=%p value=%llu fg=%d qpc=%lld",
         p.gen,call,p.id,p.resolve,game_copy.dst,index,game_copy.execute,game_copy.submit,
-        present_queue.Get(),copy.fence.f.Get(),copy.fence.value,qpc());
+        present_queue.Get(),copy.fence.f.Get(),copy.fence.value,fg,qpc());
+    return bool(copy.fence);
 }
