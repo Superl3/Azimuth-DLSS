@@ -142,9 +142,14 @@ static HRESULT STDMETHODCALLTYPE azdx_color(IDXGISwapChain3 *sc,DXGI_COLOR_SPACE
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain3 *,DXGI_COLOR_SPACE_TYPE);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain3Vtbl,SetColorSpace1));
     if(!original)return E_UNEXPECTED;
+    int managed=(void *)sc==(void *)azsl_managed_chain&&azsl_change;
+    if(managed){
+        azsl_change(azsl_managed_chain,3,(unsigned)color,E_PENDING);
+        azsl_update_ready();
+    }
     HRESULT hr=original(sc,color);
-    if(azsl_managed_chain){if((void *)sc==(void *)azsl_managed_chain&&azsl_change){azsl_change(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}}
-    else if(SUCCEEDED(hr)&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("colorspace_change");}
+    if(managed){azsl_change(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}
+    else if(!azsl_managed_chain&&SUCCEEDED(hr)&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("colorspace_change");}
     log_msg("DXGI COLORSPACE chain=%p value=%u hr=%08lx trialDisabled=%d qpc=%lld",(void *)sc,(unsigned)color,(unsigned long)hr,SUCCEEDED(hr)&&azvis_observing(),azvis_qpc());
     return hr;
 }

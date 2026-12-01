@@ -14,9 +14,9 @@ struct OwnedOutputCheck {
     ComPtr<ID3D12GraphicsCommandList> physical_list;
     ComPtr<ID3D12Resource> physical_readback;
 };
-constexpr unsigned output_preflight_count=3,owned_fg_copy_slots=8;
+constexpr unsigned output_preflight_required=3,output_preflight_slots=8,owned_fg_copy_slots=8;
 constexpr unsigned default_fg_burst_count=120,extended_fg_burst_count=1800;
-std::array<OwnedOutputCheck,output_preflight_count+owned_fg_copy_slots> output_checks{};
+std::array<OwnedOutputCheck,output_preflight_slots+owned_fg_copy_slots> output_checks{};
 unsigned owned_fg_burst_count=default_fg_burst_count;
 bool output_failed=false;
 bool burst_requested=false,burst_cancelled=false,burst_reserve=false;
@@ -24,11 +24,13 @@ unsigned burst_frames=0;
 
 bool owned_output_preflight(){
     if(output_failed)return false;
-    for(unsigned i=0;i<output_preflight_count;++i){
+    unsigned verified=0;
+    for(unsigned i=0;i<output_preflight_slots;++i){
         const auto &entry=output_checks[i];
-        if(!entry.physical_verified||!entry.writer_matches||entry.gen!=generation||entry.present_hr!=S_OK)return false;
+        if(entry.physical_verified&&entry.writer_matches&&entry.gen==generation&&entry.present_hr==S_OK)
+            ++verified;
     }
-    return true;
+    return verified>=output_preflight_required;
 }
 
 struct PackedColorMatch {
@@ -107,7 +109,10 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
                            [parent](const OwnedOutputCheck &entry){return entry.call==parent;});
     if(match==output_checks.end()||match->fg||match->returned||match->physical_call||match->gen!=generation)return;
     std::unique_lock<std::recursive_mutex> serial_submit(submit_lock,std::try_to_lock);
-    if(!serial_submit)return;
+    if(!serial_submit){
+        log("FG OWNED_PHYSICAL_BUSY parent=%llu call=%llu qpc=%lld",parent,call,qpc());
+        return;
+    }
     ComPtr<IUnknown> native_chain;
     ComPtr<IDXGISwapChain1> exact_chain;
     ComPtr<IDXGISwapChain3> chain3;
@@ -164,8 +169,9 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     // The baseline comparison needs a different game source. After that
     // preflight, the FG copy reads the completed private snapshot, even if
     // FH2 has since reused the snapshot's original source texture.
-    const auto first=fg?output_checks.begin()+output_preflight_count:output_checks.begin();
-    const auto last=fg?output_checks.end():output_checks.begin()+output_preflight_count;
+    if(!fg&&owned_output_preflight())return false;
+    const auto first=fg?output_checks.begin()+output_preflight_slots:output_checks.begin();
+    const auto last=fg?output_checks.end():output_checks.begin()+output_preflight_slots;
     auto free=std::find_if(first,last,[fg](const OwnedOutputCheck &entry){
         return !entry.call||(fg&&entry.returned&&entry.fence.done());
     });

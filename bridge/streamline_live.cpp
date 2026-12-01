@@ -75,9 +75,11 @@ PFun_slReflexSetOptions *reflex_options=nullptr;
 sl::DLSSGOptions options;
 bool initialized=false, enabled=false, armed=false, hdr=false, shape=false, fatal=false;
 bool owned_sdr_trial=false;
+bool chain_resizing=false,chain_color_changing=false;
 unsigned chain_color_space=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 bool managed_color_ready(){
-    return owned_sdr_trial?chain_color_space==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:hdr;
+    return !chain_resizing&&!chain_color_changing&&
+        (owned_sdr_trial?chain_color_space==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:hdr);
 }
 // Exact observed FH2 UAV chain: producer diagnostics only, never FG-ready.
 bool uav_probe=false;
@@ -630,6 +632,12 @@ bool clone(ID3D12GraphicsCommandList *cl,ID3D12Resource *src,ComPtr<ID3D12Resour
 }
 #include "streamline_owned_probe.inl"
 #include "streamline_owned_output.inl"
+void discard_deferred_pending(){
+    if(!observe_deferred_output||deferred_generation!=generation)return;
+    for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i)
+        if(ring[i].gen==generation)
+            deferred_observed_resolve=(std::max)(deferred_observed_resolve,ring[i].resolve);
+}
 Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination){
     if(!observe_deferred_output||!destination)return nullptr;
     if(deferred_generation!=generation){
@@ -839,7 +847,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     deferred_slots=burst_reserve?reserved_deferred_slots:default_deferred_slots;
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
     log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output&&!burst_requested);
-    log("FG OWNED_OUTPUT_CONFIG verify=%d physical=%d maxCopies=%u mode=0",verify_owned_output,verify_physical_output,output_preflight_count);
+    log("FG OWNED_OUTPUT_CONFIG verify=%d physical=%d maxCopies=%u required=%u mode=0",verify_owned_output,verify_physical_output,output_preflight_slots,output_preflight_required);
     log("FG OWNED_FG_CONFIG requested=%d maximum=%u reserve=%d sdr=%d colorSpace=%u",burst_requested,owned_fg_burst_count,burst_reserve,owned_sdr_trial,chain_color_space);
     log("FG D13_CONFIG requested=%d forceOff=%d maxSamples=%u regularSlots=%u sampledTiles=3 tileSize=32 ui=NOT_PROVIDED",probe_owned_enabled,probe_owned_enabled,d13_max_samples,slots);
     log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
@@ -867,14 +875,24 @@ AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
 }
 AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned color,HRESULT hr){
     std::lock_guard<std::recursive_mutex> g(lock);if(sc!=managed)return;
-    if(action==0){off("resize");++generation;lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;}
-    else if(action==1){if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);}
-    else if(action==2&&SUCCEEDED(hr)){
-        if(color!=chain_color_space){off("colorspace");++generation;lineage.clear();}
-        chain_color_space=color;hdr=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-        if(!probe_managed_only)chain_info(sc);
+    if(action==0){
+        chain_resizing=true;off("resize");++generation;lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
+    }else if(action==1){
+        chain_resizing=false;
+        if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);
+    }else if(action==3&&color!=chain_color_space){
+        chain_color_changing=true;
+        off("colorspace");discard_deferred_pending();
+    }else if(action==2){
+        chain_color_changing=false;
+        if(SUCCEEDED(hr)){
+            if(color!=chain_color_space){off("colorspace");++generation;lineage.clear();}
+            chain_color_space=color;hdr=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            if(!probe_managed_only)chain_info(sc);
+        }
     }
-    log("FG CHAIN action=%d hr=%08lx generation=%llu pq=%d shape=%d colorSpace=%u",action,(unsigned long)hr,generation,hdr,shape,chain_color_space);
+    log("FG CHAIN action=%d hr=%08lx generation=%llu pq=%d shape=%d colorSpace=%u requestedColorSpace=%u qpc=%lld",
+        action,(unsigned long)hr,generation,hdr,shape,chain_color_space,color,qpc());
 }
 AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCommandList *cl,uint64_t resolve,uint64_t recording,uint64_t seq,D3D12_CPU_DESCRIPTOR_HANDLE *rt){
     std::lock_guard<std::recursive_mutex> g(lock);
@@ -1012,13 +1030,8 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         }else {
             if(armed)off("owned_fg_gameplay_gate");
             d9_window(false);
-            if(observe_deferred_output&&deferred_generation==generation){
-                // Drain the SDK normally and retire pre-menu snapshots via
-                // their fences. Restart with inputs created after the gate.
-                for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i)
-                    if(ring[i].gen==generation)
-                        deferred_observed_resolve=(std::max)(deferred_observed_resolve,ring[i].resolve);
-            }
+            // Retire pre-menu snapshots via their existing fences.
+            discard_deferred_pending();
         }
         if(armed)off(burst_frames>=owned_fg_burst_count?"owned_fg_burst_limit":"owned_fg_history_gap");
         return 1;
