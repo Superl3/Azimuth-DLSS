@@ -294,20 +294,23 @@ uint64_t probe_log_record(ID3D12CommandQueue *q,ID3D12CommandList *cl,const Reco
 bool submitted_input_ready(ID3D12CommandQueue *q,const Fence &f,ID3D12CommandQueue *producer);
 azfg::FrameContract d9_contract;
 bool d9_running=false;
+bool d9_unknown_final_gap=false;
 uint64_t d9_generation=0;
 struct D9CopyFence {uint64_t execute=0,submit=0,gen=0;Fence fence;};
 std::array<D9CopyFence,8> d9_copy_fences{};
 unsigned d9_copy_cursor=0;
+void d9_begin_epoch(){
+    d9_contract.reset();d9_contract.generation(generation);
+    d9_copy_fences={};d9_copy_cursor=0;d9_generation=generation;d9_running=true;
+    d9_unknown_final_gap=false;
+}
 bool d9_window(bool observe){
     if(!probe_contract_enabled)return false;
     if(!observe){
-        if(d9_running){d9_contract.reset();d9_copy_fences={};d9_running=false;}
+        if(d9_running){d9_contract.reset();d9_copy_fences={};d9_running=false;d9_unknown_final_gap=false;}
         return false;
     }
-    if(!d9_running||d9_generation!=generation){
-        d9_contract.reset();d9_contract.generation(generation);
-        d9_copy_fences={};d9_copy_cursor=0;d9_generation=generation;d9_running=true;
-    }
+    if(!d9_running||d9_generation!=generation)d9_begin_epoch();
     if(!owned_play_mode&&(probe_record_capped||probe_sync_capped||probe_execute_capped))d9_contract.gap();
     return true;
 }
@@ -324,7 +327,10 @@ bool d9_record(const Record &r,uint64_t live,ID3D12CommandQueue *q,uint64_t qid,
     const bool lifetime=live&&live==r.probe_lifetime&&r.probe_open_seen&&r.probe_close_seen&&
         r.probe_closed_ops==r.ops.size()&&r.probe_closed_writes==r.final_writes.size()&&!r.probe_final_overflow;
     for(auto &m:r.final_writes){
-        if(!m.cookie){d9_contract.gap();continue;}
+        if(!m.cookie){
+            if(!d9_contract.capped())d9_unknown_final_gap=true;
+            d9_contract.gap();continue;
+        }
         if(is_bb(m.cookie)){d9_contract.invalidate_destination(m.cookie);continue;}
         d9_contract.write(m.cookie,{});
         if(!lifetime||repeat||!m.packet||m.gen!=generation||!m.routed||m.missing||!m.ordinal||m.ordinal>r.ops.size())continue;
