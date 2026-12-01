@@ -1,0 +1,76 @@
+name: D12.1 standalone Streamline resize isolation
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - 'experiment/**'
+    paths:
+      - 'tests/test_d12_owned_gpu.cpp'
+      - 'tests/d12_streamline_mode_off.inl'
+      - 'tests/d121_device_diagnostics.inl'
+      - 'tools/verify_d12_owned_log.py'
+      - 'docs/FG_D12_STREAMLINE_MODE_OFF.md'
+      - '.github/workflows/d12-streamline-mode-off.yml'
+permissions:
+  contents: read
+jobs:
+  d12-build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned Streamline SDK headers
+        shell: bash
+        run: |
+          mkdir -p third_party/Streamline
+          git -C third_party/Streamline init
+          git -C third_party/Streamline remote add origin https://github.com/NVIDIA-RTX/Streamline.git
+          git -C third_party/Streamline sparse-checkout init --cone
+          git -C third_party/Streamline sparse-checkout set include
+          git -C third_party/Streamline fetch --depth 1 --filter=blob:none origin 2122257e0fce486f91b385aa63b9a09b0a34b363
+          git -C third_party/Streamline checkout --detach FETCH_HEAD
+          test "$(git -C third_party/Streamline rev-parse HEAD)" = 2122257e0fce486f91b385aa63b9a09b0a34b363
+          test -f third_party/Streamline/include/sl_dlss_g.h
+      - name: Build isolated D12 and verify native WARP payload regression
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path d12-build/source/bridge,d12-build/source/tests,d12-build/source/tools -Force | Out-Null
+          Copy-Item bridge/owned_gpu_policy.h d12-build/source/bridge/
+          Copy-Item tests/test_d11_owned_gpu.cpp,tests/test_d12_owned_gpu.cpp,tests/d12_streamline_mode_off.inl,tests/d121_device_diagnostics.inl d12-build/source/tests/
+          Copy-Item tools/verify_d11_owned_log.py,tools/verify_d12_owned_log.py d12-build/source/tools/
+          Copy-Item tools/verify_d11_owned_log.py,tools/verify_d12_owned_log.py,docs/FG_D12_STREAMLINE_MODE_OFF.md -Destination d12-build
+          git rev-parse HEAD | Set-Content -Encoding ascii d12-build/commit.txt
+          git -C third_party/Streamline rev-parse HEAD | Set-Content -Encoding ascii d12-build/sdk-commit.txt
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio x64 C++ tools missing' }
+          @"
+          @echo off
+          call "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge /Ithird_party\Streamline\include tests\test_d12_owned_gpu.cpp /Fo"d12-build\d12_owned_gpu.obj" /Fe"d12-build\d12_owned_gpu.exe" /link d3d12.lib dxgi.lib user32.lib
+          if errorlevel 1 exit /b 1
+          d12-build\d12_owned_gpu.exe --backend native --warp --frames 1024 --mode both > d12-build\warp-native.log 2>&1
+          exit /b %errorlevel%
+          "@ | Set-Content -Encoding ascii d12-ci.cmd
+          cmd /d /c d12-ci.cmd
+          $exitCode = $LASTEXITCODE
+          $exitCode | Set-Content -Encoding ascii d12-build/warp-exit.txt
+          if (Test-Path d12-build/warp-native.log) { Get-Content d12-build/warp-native.log -Tail 20 }
+          if ($exitCode -ne 0) { exit $exitCode }
+          python tools/verify_d12_owned_log.py d12-build/warp-native.log --backend native --mode both --warp --headless | Set-Content -Encoding utf8 d12-build/warp-verified.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content d12-build/warp-verified.json
+      - name: Hash standalone artifact
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path d12-build) { Get-ChildItem d12-build -Recurse -File | Get-FileHash -Algorithm SHA256 | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 d12-build/sha256.json }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: azimuth-d121-streamline-resize-isolation-windows-x64
+          path: d12-build/
+          if-no-files-found: error
