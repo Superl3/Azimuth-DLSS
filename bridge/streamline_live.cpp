@@ -977,6 +977,17 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
         log("FG D6_FINAL_GAP resolve=%llu gameRecording=%llu cookie=%llu reason=native_list routed=%d missing=%u generation=%llu qpc=%lld",resolve,game_record,id,routed,missing,generation,qpc());return;
     }
     auto &r=record(n.Get());uint64_t packet=0;unsigned matches=0;
+    if(observe_deferred_output&&id&&r.known&&game_record){
+        for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i){
+            auto &pending=ring[i];
+            if(!pending.id||pending.bad||pending.gen!=generation||pending.resolve>=resolve||pending.final.record)continue;
+            // A newer native Final has already been reached. This older
+            // packet cannot fill the gap without a matching owned Final.
+            pending.bad=true;
+            log("FG DEFERRED_DROP generation=%llu packet=%llu resolve=%llu newerFinal=%llu reason=final_not_produced qpc=%lld",
+                generation,pending.id,pending.resolve,resolve,qpc());
+        }
+    }
     // Only the Stage 4 op in this exact recording is a packet candidate.
     if(id)for(auto &o:r.ops)if(o.kind==final&&o.dst==id){
         auto *p=find_packet(o.packet);
