@@ -75,8 +75,8 @@ bool uav_probe=false;
 // D6.1 independent diagnostic opt-ins; never influence strict eligibility.
 bool probe_final_write_enabled=false,probe_live_list_read_enabled=false;
 bool probe_managed_only=false,probe_light_observe=false,probe_timeline_enabled=false;
-bool probe_contract_enabled=false,probe_owned_enabled=false;
-bool producer_ready(){return probe_owned_enabled?uav_probe:((shape&&!probe_light_observe)||uav_probe);}
+bool probe_contract_enabled=false,probe_owned_enabled=false,observe_deferred_output=false;
+bool producer_ready(){return (probe_owned_enabled||observe_deferred_output)?uav_probe:((shape&&!probe_light_observe)||uav_probe);}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
@@ -94,13 +94,19 @@ struct Packet {
     uint64_t id=0,resolve=0,seq=0,gen=0;
     bool reset=false,bad=false,presented=false,tagged=false,quarantined=false,probe_only=false;
     bool guide_initialized=false,core_initialized=false,hud_initialized=false,d13_pinned=false;
+    bool owned_color_initialized=false;
+    uint64_t owned_source=0;
     Stage camera,core,final;
     Fence consumption;
-    ComPtr<ID3D12Resource> camera_tex,camera_rb,depth,mv,hud;
+    ComPtr<ID3D12Resource> camera_tex,camera_rb,depth,mv,hud,owned_color;
     ComPtr<ID3D12DescriptorHeap> camera_heap;
     sl::FrameToken *token=nullptr;
 };
-std::array<Packet,slots+d13_max_samples> ring{};
+constexpr unsigned deferred_slots=4;
+constexpr unsigned deferred_begin=slots+d13_max_samples;
+std::array<Packet,deferred_begin+deferred_slots> ring{};
+uint64_t deferred_generation=0,deferred_observed_resolve=0;
+bool is_deferred_slot(const Packet &p){return &p>=&ring[deferred_begin]&&&p<=&ring.back();}
 bool d13_wants_sample(uint64_t resolve);
 void d13_reserve(Packet &p);
 void d13_retire(uint64_t record_id);
@@ -119,6 +125,7 @@ void off(const char *reason){
 }
 void reset_metadata(Packet &p){
     p.id=p.resolve=p.seq=p.gen=0;p.reset=p.bad=p.presented=p.tagged=p.quarantined=p.probe_only=false;
+    p.owned_source=0;
     p.camera={};p.core={};p.final={};p.consumption={};p.token=nullptr;
 }
 // Probe packets never acquire an SDK token. Keep all existing stage
@@ -128,10 +135,23 @@ constexpr bool probe_window_elapsed(uint64_t resolve,uint64_t previous){
 }
 static_assert(!probe_window_elapsed(111,100)&&probe_window_elapsed(112,100)&&!probe_window_elapsed(99,100));
 Packet *allocate(uint64_t resolve,uint64_t seq){
-    if(d13_wants_sample(resolve))for(unsigned i=slots;i<ring.size();++i){
+    if(d13_wants_sample(resolve))for(unsigned i=slots;i<deferred_begin;++i){
         auto &p=ring[i];if(p.id)continue;
         p.id=++serial;p.resolve=resolve;p.seq=seq;p.gen=generation;p.probe_only=true;p.d13_pinned=true;
         d13_reserve(p);return &p;
+    }
+    if(observe_deferred_output&&uav_probe)for(unsigned i=deferred_begin;i<ring.size();++i){
+        auto &p=ring[i];
+        if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
+           (p.bad||p.gen!=generation||(p.gen==deferred_generation&&p.resolve<=deferred_observed_resolve))){
+            log("FG DEFERRED_REUSE generation=%llu packet=%llu resolve=%llu slot=%u qpc=%lld",
+                p.gen,p.id,p.resolve,i-deferred_begin,qpc());
+            reset_metadata(p);
+        }
+        if(!p.id){
+            p.id=++serial;p.resolve=resolve;p.seq=seq;p.gen=generation;p.probe_only=true;
+            return &p;
+        }
     }
     for(unsigned i=0;i<slots;++i){auto &p=ring[i];
         if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
@@ -577,6 +597,33 @@ bool clone(ID3D12GraphicsCommandList *cl,ID3D12Resource *src,ComPtr<ID3D12Resour
     transition(cl,dst.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);return true;
 }
 #include "streamline_owned_probe.inl"
+void observe_owned_present(uint64_t call,unsigned index,uint64_t destination){
+    if(!observe_deferred_output||!destination)return;
+    if(deferred_generation!=generation){
+        deferred_generation=generation;deferred_observed_resolve=0;
+    }
+    Packet *next=nullptr;
+    uint64_t oldest=UINT64_MAX;
+    unsigned pending=0;
+    for(unsigned i=deferred_begin;i<ring.size();++i){
+        auto &p=ring[i];
+        if(!p.id||p.gen!=generation||p.bad||p.quarantined||p.resolve<=deferred_observed_resolve)continue;
+        oldest=(std::min)(oldest,p.resolve);++pending;
+        if(!p.owned_source||!p.owned_color||!d13_inputs_done(p))continue;
+        if(!next||p.resolve<next->resolve)next=&p;
+    }
+    if(!next||next->resolve!=oldest){
+        log("FG DEFERRED_PENDING generation=%llu call=%llu index=%u destination=%llu pending=%u qpc=%lld",
+            generation,call,index,destination,pending,qpc());
+        return;
+    }
+    const uint64_t prior=deferred_observed_resolve;
+    deferred_observed_resolve=next->resolve;
+    log("FG DEFERRED_READY generation=%llu call=%llu index=%u destination=%llu packet=%llu resolve=%llu priorResolve=%llu slot=%zu source=%llu final=%p cameraFence=%llu coreFence=%llu finalFence=%llu qpc=%lld",
+        generation,call,index,destination,next->id,next->resolve,prior,
+        static_cast<size_t>(next-&ring[deferred_begin]),next->owned_source,next->owned_color.Get(),
+        next->camera.fence.value,next->core.fence.value,next->final.fence.value,qpc());
+}
 bool chain_info(IDXGISwapChain1 *sc){
     if(sc!=managed)return false;ComPtr<IDXGISwapChain3> s;
     // Called under lock. Limit detailed logging to the first eight checks
@@ -679,7 +726,9 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     probe_timeline_enabled=env(L"FH2_D8_TIMELINE");
     probe_contract_enabled=env(L"FH2_D9_FRAME_CONTRACT")&&probe_final_write_enabled&&probe_live_list_read_enabled&&!probe_managed_only;
     probe_owned_enabled=env(L"FH2_D13_OWNED_SNAPSHOT");
-    if(probe_owned_enabled)enabled=false; // hard OFF in snapshot-only mode
+    observe_deferred_output=env(L"FH2_DEFERRED_OUTPUT_OBSERVE")&&!probe_owned_enabled&&!probe_managed_only;
+    if(probe_owned_enabled||observe_deferred_output)enabled=false;
+    log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output);
     log("FG D13_CONFIG requested=%d forceOff=%d maxSamples=%u regularSlots=%u sampledTiles=3 tileSize=32 ui=NOT_PROVIDED",probe_owned_enabled,probe_owned_enabled,d13_max_samples,slots);
     log("FG D9_CONFIG requested=%d enabled=%d observedOnly=1 strictReady=0",env(L"FH2_D9_FRAME_CONTRACT"),probe_contract_enabled);
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
@@ -771,6 +820,15 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
     bool ok=clone(n.Get(),h.Get(),p->hud,ow,oh,DXGI_FORMAT_R10G10B10A2_UNORM,D3D12_RESOURCE_STATE_RENDER_TARGET,p->hud_initialized);
     p->hud_initialized=ok;if(!ok){p->bad=true;p->quarantined=true;}
     if(probe_owned_enabled&&!p->bad)d13_final(*p,n.Get(),t.Get(),id);
+    if(observe_deferred_output&&is_deferred_slot(*p)&&!p->bad){
+        const bool copied=id&&!is_bb(id)&&rgb10_geometry(t->GetDesc())&&
+            clone(n.Get(),t.Get(),p->owned_color,ow,oh,DXGI_FORMAT_R10G10B10A2_UNORM,
+                  D3D12_RESOURCE_STATE_RENDER_TARGET,p->owned_color_initialized);
+        if(copied){p->owned_color_initialized=true;p->owned_source=id;}
+        else {p->bad=true;if(p->owned_color)p->quarantined=true;}
+        log("FG DEFERRED_SNAPSHOT generation=%llu packet=%llu resolve=%llu source=%llu recording=%llu slot=%zu copied=%d qpc=%lld",
+            generation,p->id,p->resolve,id,r.id,static_cast<size_t>(p-&ring[deferred_begin]),copied,qpc());
+    }
     add(n.Get(),{final,id,0,p->id,"NativeHDRFinal"});
     if(p->probe_only){probe_note_final(id,probe_light_observe?0:probe_view_identity(t.Get()),p->resolve,p->id);}
     log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
@@ -818,6 +876,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     auto qid=probe_queue_identity(present_queue.Get());
                     log("FG D5_PRESENT call=%llu generation=%llu index=%u cookie=%llu queueId=%llu tid=%lu qpc=%lld",call,generation,i,probe_bb[i],qid,(unsigned long)GetCurrentThreadId(),qpc());
                     if(d9_window(true))d9_present(call,i,probe_bb[i],qid);
+                    observe_owned_present(call,i,probe_bb[i]);
                 }
             }
         }else d9_window(false);
