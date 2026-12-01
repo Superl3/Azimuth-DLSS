@@ -19,6 +19,7 @@ static void (__cdecl *azsl_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,I
 static void (__cdecl *azsl_observe_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,uint64_t,uint64_t,int,unsigned);
 static int (__cdecl *azsl_before)(IDXGISwapChain1 *,UINT,uint64_t);
 static void (__cdecl *azsl_after)(HRESULT);
+static void (__cdecl *azsl_owned_physical)(IDXGISwapChain1 *,UINT,uint64_t,uint64_t);
 static int azsl_d61_env(const wchar_t *name){
     wchar_t value[2];return GetEnvironmentVariableW(name,value,2)==1&&value[0]==L'1';
 }
@@ -48,6 +49,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_camera_begin,"azslCameraBegin");AZSL_LOAD(azsl_camera_end,"azslCameraEnd");
     AZSL_LOAD(azsl_core,"azslCore");AZSL_LOAD(azsl_wants_final,"azslWantsFinal");AZSL_LOAD(azsl_final,"azslFinal");
     AZSL_LOAD(azsl_before,"azslBeforePresent");AZSL_LOAD(azsl_after,"azslAfterPresent");AZSL_LOAD(azsl_observe_final,"azslObserveFinal");
+    AZSL_LOAD(azsl_owned_physical,"azslObserveOwnedPhysical");
 #undef AZSL_LOAD
     if(!azsl_ready||!azsl_register_queue||!azsl_native_chain||!azsl_change||!azsl_camera_begin||!azsl_camera_end||
        !azsl_core||!azsl_wants_final||!azsl_final||!azsl_before||!azsl_after||!azsl_observe_final){log_msg("STREAMLINE CHAIN_PREPARE missing_exports");return 0;}

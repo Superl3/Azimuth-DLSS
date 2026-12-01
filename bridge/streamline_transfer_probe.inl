@@ -353,7 +353,7 @@ bool d9_record(const Record &r,uint64_t live,ID3D12CommandQueue *q,uint64_t qid,
     }
     return exact;
 }
-void d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid){
+azfg::Transfer d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid){
     const auto cut=qpc();
     auto d=d9_contract.take(dst,qid,cut);
     Fence f;
@@ -378,6 +378,9 @@ void d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid){
         call,generation,index,dst,d.copy.src,d.source.version,d.source.packet,d.source.resolve,d.source.record,d.source.submit,d.source.execute,
         d.copy.record,d.copy.lifetime,d.copy.submit,d.copy.execute,d.source.queue,qid,d.wait.fence,d.wait.value,d.wait.end,d.signal.end,d.source.end,d.copy.end,
         d.candidate,candidate,reason,cameraDone,coreDone,finalDone,copyDone,retired,resources,policyReady,cut);
+    // Destination ordering is independent of readiness of the game's source.
+    return !d9_contract.capped()&&f&&d.copy.dst==dst&&d.copy.queue==qid&&d.copy.end&&d.copy.end<=uint64_t(cut)
+        ?d.copy:azfg::Transfer{};
 }
 // D6.1 deliberately does not hook ID3D12Fence::Signal. CPU fence
 // workers must not enter the sidecar shared lock/PrivateData path.

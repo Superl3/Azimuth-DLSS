@@ -81,6 +81,7 @@ static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT
     int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
     if(diagnostic)azdx_d61_phase(id,"before_enter",E_PENDING);
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
+    if(azsl_owned_physical&&parent&&sc!=azsl_managed_chain)azsl_owned_physical(sc,flags,parent,id);
     if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
     HRESULT hr=original(sc,sync,flags);
     if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
@@ -100,6 +101,7 @@ static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UIN
     int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
     if(diagnostic)azdx_d61_phase(id,"before_enter",E_PENDING);
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
+    if(azsl_owned_physical&&parent&&sc!=azsl_managed_chain)azsl_owned_physical(sc,flags,parent,id);
     if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
     HRESULT hr=original(sc,sync,flags,params);
     if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
