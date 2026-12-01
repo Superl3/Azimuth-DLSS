@@ -493,7 +493,8 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                native tail so an earlier gate cannot hide the next gap. */
             s->trace_watch_resolve=resolve;s->trace_watch_count=0;s->trace_watch_active=1;
             azvis_tail_begin(&s->trace_tail,s->trace_work_seq,(uintptr_t)target);
-            log_msg("VISIBLE WORK_WATCH resolve=%llu list=%p recording=%llu work=%llu composite=%p privateComposite=%d",resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,(void *)target,g->visible.composite_ready);
+            if(!azsl_owned_play_compact)
+                log_msg("VISIBLE WORK_WATCH resolve=%llu list=%p recording=%llu work=%llu composite=%p privateComposite=%d",resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,(void *)target,g->visible.composite_ready);
         }
         int copy_match=g->hdr_copy_full&&!g->hdr_copy_ambiguous&&hdr.scene&&g->hdr_copy==hdr.scene&&g->hdr_copy_list==(uintptr_t)cl&&g->hdr_copy_recording==s->trace_recording_id;
         if(capture&&hash==0x577d52ef&&(azrp_profile.wide||azvis_hdr)&&azrp_sr_enabled){

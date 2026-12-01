@@ -32,6 +32,7 @@ static unsigned azvis_candidates,azvis_routed,azvis_submitted_routed;
 static uintptr_t azvis_hud_target;
 static unsigned long long azvis_hud_resolve;
 static long long azvis_qpc(void){LARGE_INTEGER t;QueryPerformanceCounter(&t);return (long long)t.QuadPart;}
+static int visible_work_detail_enabled(void){return !azsl_owned_play_compact&&!dlss_sr_play_mode();}
 /* The work counter is unchanged for the previously intercepted methods.
    Record the actual method and identities only in the short watched
    tail, never infer shader access from a bound descriptor. */
@@ -47,7 +48,7 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
         }
         azvis_tail_work(&s->trace_tail,s->trace_work_seq,kind,target);
     }
-    if(dlss_sr_play_mode()||!s->trace_watch_active||s->trace_watch_count>=64)return;
+    if(!visible_work_detail_enabled()||!s->trace_watch_active||s->trace_watch_count>=64)return;
     ++s->trace_watch_count;
     AcquireSRWLockShared(&azt_lock);
     const ViewEntry *rt=s->num_rtv?view_find(s->rtv[0].ptr):NULL,*ds=s->has_dsv?view_find(s->dsv.ptr):NULL;
@@ -83,7 +84,7 @@ static void visible_work_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UIN
         int full=transition&&x->Flags==D3D12_RESOURCE_BARRIER_FLAG_NONE&&x->Transition.Subresource==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         azvis_tail_barrier(&s->trace_tail,s->trace_work_seq,transition,full,transition?(uintptr_t)x->Transition.pResource:0,transition?(unsigned)x->Transition.StateBefore:0,transition?(unsigned)x->Transition.StateAfter:0);
     }
-    if(dlss_sr_play_mode()||s->trace_watch_count>=64)return;
+    if(!visible_work_detail_enabled()||s->trace_watch_count>=64)return;
     for(UINT i=0;i<n&&s->trace_watch_count<64;++i){
         const D3D12_RESOURCE_BARRIER *x=&b[i];++s->trace_watch_count;
         uintptr_t a=0,c=0;UINT before=0,after=0,sub=0;
@@ -95,7 +96,7 @@ static void visible_work_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UIN
     if(s->trace_watch_count==64)log_msg("VISIBLE WORK_LIMIT resolve=%llu recording=%llu",s->trace_watch_resolve,s->trace_recording_id);
 }
 static void visible_work_submit(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists){
-    if(dlss_sr_play_mode()||!azvis_observing())return;
+    if(!visible_work_detail_enabled()||!azvis_observing())return;
     for(UINT i=0;lists&&i<n;++i){
         ListState *s=state_for((ID3D12GraphicsCommandList *)lists[i]);
         if(s&&s->trace_watch_resolve)log_msg("VISIBLE WORK_SUBMIT resolve=%llu list=%p recording=%llu lastWork=%llu queue=%p index=%u count=%u qpc=%lld",s->trace_watch_resolve,(void *)lists[i],s->trace_recording_id,s->trace_work_seq,(void *)q,i,n,azvis_qpc());
