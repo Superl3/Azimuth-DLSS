@@ -82,8 +82,11 @@ class NonblockingContract(unittest.TestCase):
         self.assertIn("descriptorWork=0",probe)
         self.assertIn('burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST")',bridge)
         self.assertIn("const bool burst=burst_requested&&!burst_cancelled&&continuity&&qualified&&",bridge)
-        self.assertIn('if(observe_deferred_output){menu_suspend("managed_shape_changed");off("owned_fg_shape_changed");return 1;}',bridge)
+        self.assertIn('if(observe_deferred_output){menu_suspend("managed_shape_changed",true);off("owned_fg_shape_changed");return 1;}',bridge)
         self.assertIn("if(!probe_final_write_enabled||!menu_gate.frequency)burst_cancelled=true",bridge)
+        self.assertIn('if(!menu_permit()){',bridge)
+        self.assertIn('off("owned_fg_transition_inhibit")',bridge)
+        self.assertIn('menu_gate.invalidate_transition(generation,serial)',bridge)
 
 class OwnedSnapshotContract(unittest.TestCase):
     def test_d13_opt_in_and_off_guards(self):

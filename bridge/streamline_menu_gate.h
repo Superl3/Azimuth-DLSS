@@ -4,6 +4,9 @@ namespace azmenu {
 using Id=std::uint64_t;
 // Measured A250/B250/C250, SDR250 and NR250 control configuration.
 constexpr unsigned default_gap_ms=250;
+// Experimental: the observed garage bridge lasted about 994 ms.
+// A longer post-transition qualification is not a semantic loading detector.
+constexpr unsigned default_recovery_span_ms=1250;
 struct Run {
     Id first=0,last=0,first_resolve=0,resolve=0,packet=0;
     unsigned count=0;
@@ -18,28 +21,43 @@ struct Run {
 };
 struct Gate {
     Id generation=0,cut=0,frequency=0;
-    unsigned frames=8,span_ms=200,gap_ms=default_gap_ms;
+    unsigned frames=8,span_ms=200,gap_ms=default_gap_ms,recovery_span_ms=default_recovery_span_ms;
     Run final,ready;
-    bool active=false;
+    bool active=false,ever_tagged=false,transition_pending=false,external_blocked=false;
+    unsigned required_span_ms()const{return transition_pending&&recovery_span_ms>span_ms?recovery_span_ms:span_ms;}
     Id ticks(unsigned ms)const{return frequency/1000*ms+(frequency%1000)*ms/1000;}
-    void configure(Id f,unsigned n=8,unsigned span=200,unsigned gap=default_gap_ms){
-        frequency=f;frames=n;span_ms=span;gap_ms=gap;
+    void configure(Id f,unsigned n=8,unsigned span=200,unsigned gap=default_gap_ms,unsigned recovery=default_recovery_span_ms){
+        frequency=f;frames=n;span_ms=span;gap_ms=gap;recovery_span_ms=recovery;
     }
     void suspend(Id gen,Id serial){
         generation=gen;if(serial>cut)cut=serial;final={};ready={};active=false;
     }
+    void invalidate_transition(Id gen,Id serial){
+        // Startup and an ordinary GPU-ready miss keep the short policy.
+        // Once a real FG history existed, explicit transition invalidation
+        // stays latched through subsequent generic gaps until a fresh tag.
+        if(ever_tagged)transition_pending=true;
+        suspend(gen,serial);
+    }
+    bool observe_permit(Id gen,Id serial,bool allowed){
+        const bool changed=external_blocked!=!allowed;
+        if(!allowed||external_blocked)invalidate_transition(gen,serial);
+        external_blocked=!allowed;
+        return changed;
+    }
     bool native_final(Id gen,Id r,Id p,Id t,Id serial,bool valid){
-        if(gen!=generation){suspend(gen,serial);return false;}
-        if(!frequency||!valid||!r||!p||!t){suspend(gen,serial);return false;}
+        if(gen!=generation||external_blocked||!frequency||!valid||!r||!p||!t){
+            invalidate_transition(gen,serial);return false;
+        }
         if(p<=cut)return false; // already excluded, never use it to requalify
         if(!final.follows(r,p,t,ticks(gap_ms))){suspend(gen,serial);return false;}
         final.add(r,p,t);return true;
     }
     bool recent(Id gen,Id t)const{
-        return frequency&&gen==generation&&final.count&&t>=final.last&&t-final.last<=ticks(gap_ms);
+        return !external_blocked&&frequency&&gen==generation&&final.count&&t>=final.last&&t-final.last<=ticks(gap_ms);
     }
     bool candidate(Id gen,Id r,Id p,Id t,bool reset,Id serial){
-        if(gen!=generation)return false;
+        if(gen!=generation||external_blocked)return false;
         if(!recent(gen,t)){suspend(gen,serial);return false;}
         if(p<=cut||!r||!p||r<final.first_resolve||r>final.resolve){
             if(active)suspend(gen,serial);
@@ -51,8 +69,9 @@ struct Gate {
             suspend(gen,serial);return false;
         }
         ready.add(r,p,t);
-        return active||(final.qualified(frames,ticks(span_ms))&&ready.qualified(frames,ticks(span_ms)));
+        const Id span=ticks(required_span_ms());
+        return active||(final.qualified(frames,span)&&ready.qualified(frames,span));
     }
-    void tagged(){active=true;}
+    void tagged(){active=true;ever_tagged=true;transition_pending=false;}
 };
 }

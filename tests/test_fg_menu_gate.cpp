@@ -6,7 +6,7 @@ using azmenu::Id;using azmenu::Gate;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);return 1;}}while(false)
 int main(){
     // Keep the original 100 ms policy regression as an explicit control.
-    Gate g;g.configure(10000,8,200,100);g.suspend(3,100);
+    Gate g;g.configure(10000,8,200,100,200);g.suspend(3,100);
     // 30 ms producer cadence, candidates lag behind two frames.
     for(Id i=0;i<12;++i){
         Id now=10000+i*300;
@@ -69,7 +69,7 @@ int main(){
     CHECK(azmenu::default_gap_ms==250);
     for(Id gap : {Id(1839189),Id(1791637),Id(1812879),Id(1756023),Id(2121000),Id(2500000)}){
         for(unsigned limit : {100u,250u}){
-            Gate r;r.configure(10000000,8,200,limit);r.suspend(7,100);
+            Gate r;r.configure(10000000,8,200,limit,200);r.suspend(7,100);
             for(Id i=0;i<8;++i){
                 Id now=10000000+i*300000;
                 CHECK(r.native_final(7,1000+i,101+i,now,101+i,true));
@@ -129,6 +129,65 @@ int main(){
     PreflightLease no_physical{true,3,true,true,true,true,false,false,false,false};
     CHECK(reclaim_preflight(no_physical,4));
     CHECK(!reclaim_preflight(no_physical,3));
+    // Explicit transition gets a separate sticky qualification window.
+    // Preserve short startup and routine completed-input failure recovery.
+    Gate transition;transition.configure(10000000);
+    CHECK(transition.required_span_ms()==200);
+    transition.suspend(3,100);
+    for(Id i=0;i<8;++i){
+        Id now=10000000+i*300000;
+        CHECK(transition.native_final(3,100+i,101+i,now,101+i,true));
+        bool can=transition.candidate(3,100+i,101+i,now+1,false,101+i);
+        CHECK(can==(i==7));if(can)transition.tagged();
+    }
+    CHECK(transition.ever_tagged&&transition.active&&!transition.transition_pending);
+    transition.suspend(3,110);CHECK(transition.required_span_ms()==200);
+    CHECK(!transition.native_final(3,200,0,20000000,111,false));
+    CHECK(transition.transition_pending&&transition.required_span_ms()==1250);
+    // Conservative full 994ms transient, including the six historical
+    // tags and the following short second qualification run.
+    for(Id i=0;i<35;++i){
+        Id now=30000000+i*292173;
+        CHECK(transition.native_final(3,1865+i,112+i,now,112+i,true));
+        CHECK(!transition.candidate(3,1865+i,112+i,now+1,false,112+i));
+    }
+    CHECK(!transition.active&&transition.transition_pending);
+    CHECK(!transition.native_final(3,1900,0,40000000,147,false));
+    // A further safety gap must not shorten the pending transition window.
+    transition.suspend(3,150);CHECK(transition.required_span_ms()==1250);
+    for(Id i=0;i<43;++i){
+        Id now=50000000+i*300000;
+        CHECK(transition.native_final(3,2173+i,151+i,now,151+i,true));
+        bool can=transition.candidate(3,2173+i,151+i,now+1,false,151+i);
+        CHECK(can==(i==42));if(can)transition.tagged();
+    }
+    CHECK(transition.active&&!transition.transition_pending&&transition.required_span_ms()==200);
+    // Explicit lifecycle permit blocks even an arbitrarily long valid run.
+    CHECK(transition.observe_permit(3,200,false));
+    CHECK(transition.external_blocked&&!transition.active);
+    for(Id i=0;i<100;++i){
+        Id now=70000000+i*300000;
+        CHECK(!transition.native_final(3,3000+i,201+i,now,201+i,true));
+        CHECK(!transition.candidate(3,3000+i,201+i,now+1,false,201+i));
+    }
+    CHECK(transition.observe_permit(3,305,true));
+    CHECK(!transition.external_blocked&&transition.cut==305&&transition.transition_pending);
+    CHECK(!transition.native_final(3,3100,305,110000000,305,true));
+    CHECK(!transition.candidate(3,3100,305,110000001,false,305));
+    for(Id i=0;i<43;++i){
+        Id now=120000000+i*300000;
+        CHECK(transition.native_final(3,3200+i,306+i,now,306+i,true));
+        bool can=transition.candidate(3,3200+i,306+i,now+1,false,306+i);
+        CHECK(can==(i==42));if(can)transition.tagged();
+    }
+    CHECK(transition.active);
+    transition.invalidate_transition(4,350);
+    CHECK(transition.transition_pending&&!transition.active&&transition.generation==4);
+    CHECK(!transition.candidate(3,3242,348,140000000,false,350));
+    // An explicitly configured smaller recovery span cannot weaken base span.
+    Gate low;low.configure(10000000,8,500,250,100);low.tagged();low.invalidate_transition(1,0);
+    CHECK(low.required_span_ms()==500);
+    std::puts("PASS FH2 loading gate: post-transition span, long external inhibit, fresh cut and generation");
     std::puts("PASS owned preflight: no same-generation or unfinished lease reclamation");
     std::puts("PASS FH2 menu 250ms default: measured gap controls, explicit invalidation and bounded continuity");
     std::puts("PASS FH2 menu continuity gate: qualified fresh runs, gaps, reset, stale cut, generation, duplicate, clock and minimum duration");

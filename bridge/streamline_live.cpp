@@ -98,11 +98,30 @@ uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
 bool menu_gate_enabled=false;
 azmenu::Gate menu_gate;
-void menu_suspend(const char *reason){
+wchar_t menu_permit_path[1024]{};
+bool menu_permit_configured=false,menu_permit_logged=false;
+void menu_suspend(const char *reason,bool transition=false){
     if(!menu_gate_enabled)return;
-    menu_gate.suspend(generation,serial);
-    log("FG MENU_GATE_SUSPEND reason=%s generation=%llu cutPacket=%llu qpc=%lld",
-        reason,generation,menu_gate.cut,qpc());
+    if(transition)menu_gate.invalidate_transition(generation,serial);
+    else menu_gate.suspend(generation,serial);
+    log("FG MENU_GATE_SUSPEND reason=%s generation=%llu cutPacket=%llu transitionPending=%d spanRequiredMs=%u qpc=%lld",
+        reason,generation,menu_gate.cut,menu_gate.transition_pending,menu_gate.required_span_ms(),qpc());
+}
+bool menu_permit(){
+    if(!menu_gate_enabled||!menu_permit_configured)return true;
+    // Single level observation at the existing managed Present boundary.
+    // Missing/unreadable path or directory => inhibited. No wait loop,
+    // no game file changes, no input-key heuristic and no native Present.
+    const DWORD attrs=GetFileAttributesW(menu_permit_path);
+    const DWORD error=attrs==INVALID_FILE_ATTRIBUTES?GetLastError():0;
+    const bool allowed=attrs!=INVALID_FILE_ATTRIBUTES&&!(attrs&FILE_ATTRIBUTE_DIRECTORY);
+    const bool changed=menu_gate.observe_permit(generation,serial,allowed);
+    if(changed||!menu_permit_logged){
+        menu_permit_logged=true;
+        log("FG MENU_TRANSITION_PERMIT allowed=%d generation=%llu cutPacket=%llu transitionPending=%d spanRequiredMs=%u error=%lu qpc=%lld",
+            allowed,generation,menu_gate.cut,menu_gate.transition_pending,menu_gate.required_span_ms(),(unsigned long)error,qpc());
+    }
+    return allowed;
 }
 unsigned menu_env_uint(const wchar_t *key,unsigned fallback,unsigned lo,unsigned hi){
     wchar_t buf[24]{};DWORD n=GetEnvironmentVariableW(key,buf,_countof(buf));
@@ -878,17 +897,33 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     // Default ON only for the existing explicit experimental owned-FG burst.
     // Legacy comparison needs a separate deliberate opt-out, never arms FG.
     menu_gate_enabled=burst_requested&&!env(L"FH2_OWNED_MENU_GATE_DISABLE");
+    if(burst_requested&&!menu_gate_enabled&&GetEnvironmentVariableW(L"FH2_OWNED_GAMEPLAY_PERMIT_FILE",nullptr,0)){
+        // A configured lifecycle owner must not be ignored by a legacy
+        // comparison opt-out.
+        burst_cancelled=true;
+        log("FG MENU_TRANSITION_CONFIG permitConfigured=1 permitConfigError=1 reason=gate_disabled qpc=%lld",qpc());
+    }
     if(menu_gate_enabled){
         LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
         menu_gate.configure(freq.QuadPart>0?static_cast<uint64_t>(freq.QuadPart):0,
             menu_env_uint(L"FH2_OWNED_MENU_GATE_FRAMES",8,4,60),
             menu_env_uint(L"FH2_OWNED_MENU_GATE_SPAN_MS",200,100,2000),
-            menu_env_uint(L"FH2_OWNED_MENU_GATE_GAP_MS",azmenu::default_gap_ms,30,250));
+            menu_env_uint(L"FH2_OWNED_MENU_GATE_GAP_MS",azmenu::default_gap_ms,30,250),
+            menu_env_uint(L"FH2_OWNED_MENU_GATE_RECOVERY_MS",azmenu::default_recovery_span_ms,100,5000));
         menu_gate.suspend(generation,serial);
         if(!probe_final_write_enabled||!menu_gate.frequency)burst_cancelled=true;
+        SetLastError(ERROR_SUCCESS);
+        DWORD permit_n=GetEnvironmentVariableW(L"FH2_OWNED_GAMEPLAY_PERMIT_FILE",menu_permit_path,_countof(menu_permit_path));
+        DWORD permit_error=permit_n?ERROR_SUCCESS:GetLastError();
+        menu_permit_configured=permit_n!=0;
+        if(permit_n>=_countof(menu_permit_path)||(!permit_n&&permit_error!=ERROR_ENVVAR_NOT_FOUND)){
+            burst_cancelled=true;menu_permit_configured=false;
+        }
+        log("FG MENU_TRANSITION_CONFIG recoveryMs=%u permitConfigured=%d permitConfigError=%d qpc=%lld",
+            menu_gate.recovery_span_ms,menu_permit_configured,permit_n>=_countof(menu_permit_path)||(!permit_n&&permit_error!=ERROR_ENVVAR_NOT_FOUND),qpc());
     }
-    log("FG MENU_GATE_CONFIG enabled=%d frames=%u spanMs=%u gapMs=%u frequency=%llu generation=%llu observer=%d cancelled=%d qpc=%lld",
-        menu_gate_enabled,menu_gate.frames,menu_gate.span_ms,menu_gate.gap_ms,menu_gate.frequency,generation,probe_final_write_enabled,burst_cancelled,qpc());
+    log("FG MENU_GATE_CONFIG enabled=%d frames=%u spanMs=%u gapMs=%u frequency=%llu generation=%llu observer=%d cancelled=%d recoveryMs=%u qpc=%lld",
+        menu_gate_enabled,menu_gate.frames,menu_gate.span_ms,menu_gate.gap_ms,menu_gate.frequency,generation,probe_final_write_enabled,burst_cancelled,menu_gate.recovery_span_ms,qpc());
     owned_fg_burst_count=burst_reserve&&env(L"FH2_DEFERRED_FG_EXTENDED")?extended_fg_burst_count:default_fg_burst_count;
     deferred_slots=burst_reserve?reserved_deferred_slots:default_deferred_slots;
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
@@ -922,17 +957,17 @@ AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
 AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned color,HRESULT hr){
     std::lock_guard<std::recursive_mutex> g(lock);if(sc!=managed)return;
     if(action==0){
-        chain_resizing=true;off("resize");++generation;menu_suspend("resize_generation");lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
+        chain_resizing=true;off("resize");++generation;menu_suspend("resize_generation",true);lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
     }else if(action==1){
         chain_resizing=false;
         if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);
     }else if(action==3&&color!=chain_color_space){
         chain_color_changing=true;
-        off("colorspace");menu_suspend("colorspace_begin");discard_deferred_pending();
+        off("colorspace");menu_suspend("colorspace_begin",true);discard_deferred_pending();
     }else if(action==2){
         chain_color_changing=false;
         if(SUCCEEDED(hr)){
-            if(color!=chain_color_space){off("colorspace");++generation;menu_suspend("colorspace_generation");lineage.clear();}
+            if(color!=chain_color_space){off("colorspace");++generation;menu_suspend("colorspace_generation",true);lineage.clear();}
             chain_color_space=color;hdr=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
             if(!probe_managed_only)chain_info(sc);
         }
@@ -1020,7 +1055,7 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
     auto id=t?cookie(t.Get()):0;
     if(!id&&t)id=observed_cookie(t.Get());
     if(!n||n.Get()==cl||n->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT){
-        menu_suspend("native_final_list");
+        menu_suspend("native_final_list",true);
         log("FG D6_FINAL_GAP resolve=%llu gameRecording=%llu cookie=%llu reason=native_list routed=%d missing=%u generation=%llu qpc=%lld",resolve,game_record,id,routed,missing,generation,qpc());return;
     }
     auto &r=record(n.Get());uint64_t packet=0;unsigned matches=0;
@@ -1048,8 +1083,8 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
             p->owned_source==id&&p->owned_color&&p->owned_color_initialized&&p->hud_initialized&&
             p->core_initialized&&p->camera.record&&p->core.record;
         const bool accepted=menu_gate.native_final(generation,resolve,packet,qpc(),serial,valid);
-        log("FG MENU_GATE_FINAL generation=%llu resolve=%llu packet=%llu valid=%d accepted=%d routed=%d missing=%u nativeRun=%u readyRun=%u active=%d cutPacket=%llu qpc=%lld",
-            generation,resolve,packet,valid,accepted,routed,missing,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,qpc());
+        log("FG MENU_GATE_FINAL generation=%llu resolve=%llu packet=%llu valid=%d accepted=%d routed=%d missing=%u nativeRun=%u readyRun=%u active=%d cutPacket=%llu transitionPending=%d externalBlocked=%d spanRequiredMs=%u qpc=%lld",
+            generation,resolve,packet,valid,accepted,routed,missing,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,menu_gate.transition_pending,menu_gate.external_blocked,menu_gate.required_span_ms(),qpc());
     }
     if(r.final_writes.size()>=64){
         if(!r.probe_final_overflow)log("FG D6_LIMIT kind=final_markers max=64 recording=%llu generation=%llu qpc=%lld",r.id,generation,qpc());
@@ -1067,6 +1102,16 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
     if(!initialized||fatal||!managed_color_ready()){
         menu_suspend("chain_not_ready");off("chain_or_hooks_or_gameplay_gate");return 1;
+    }
+    if(!menu_permit()){
+        if(armed)off("owned_fg_transition_inhibit");
+        // Refresh observed geometry even while inhibited so later native
+        // Final observation can continue across a genuine generation change.
+        chain_info(sc);
+        if(uav_probe)probe_poll_fences();
+        d9_window(false);
+        discard_deferred_pending();
+        return 1; // forward the original managed Present with FG OFF
     }
     // The native producer callback only records invalidation. SDK mode
     // changes remain at the existing managed Present / DXGI boundaries.
@@ -1096,8 +1141,9 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                             if(!continuity){menu_suspend("owned_history_gap");off("owned_fg_history_gap");}
                             qualified=continuity&&menu_gate.candidate(owned->gen,owned->resolve,owned->id,qpc(),owned->reset,serial);
                             if(!qualified&&armed)off("owned_fg_menu_requalify");
-                            log("FG MENU_GATE_READY call=%llu generation=%llu packet=%llu resolve=%llu qualified=%d nativeRun=%u readyRun=%u active=%d cutPacket=%llu qpc=%lld",
-                                call,generation,owned->id,owned->resolve,qualified,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,qpc());
+                            log("FG MENU_GATE_READY call=%llu generation=%llu packet=%llu resolve=%llu qualified=%d nativeRun=%u readyRun=%u active=%d cutPacket=%llu transitionPending=%d spanRequiredMs=%u nativeSpanTicks=%llu readySpanTicks=%llu qpc=%lld",
+                                call,generation,owned->id,owned->resolve,qualified,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,menu_gate.transition_pending,menu_gate.required_span_ms(),
+                                menu_gate.final.last-menu_gate.final.first,menu_gate.ready.last-menu_gate.ready.first,qpc());
                         }
                         const bool burst=burst_requested&&!burst_cancelled&&continuity&&qualified&&
                             burst_frames<owned_fg_burst_count&&owned_output_preflight();
@@ -1117,7 +1163,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                 }
             }
         }else {
-            menu_suspend("gameplay_gate_closed");
+            menu_suspend("gameplay_gate_closed",true);
             if(armed)off("owned_fg_gameplay_gate");
             d9_window(false);
             // Retire pre-menu snapshots via their existing fences.
@@ -1126,7 +1172,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         if(armed)off(burst_frames>=owned_fg_burst_count?"owned_fg_burst_limit":"owned_fg_history_gap");
         return 1;
     }
-    if(observe_deferred_output){menu_suspend("managed_shape_changed");off("owned_fg_shape_changed");return 1;}
+    if(observe_deferred_output){menu_suspend("managed_shape_changed",true);off("owned_fg_shape_changed");return 1;}
     if(probe_owned_enabled){off("d13_snapshot_only");return 1;}
     if(probe_light_observe){off("light_probe_only");return 1;}
     if(!gameplay_gate()){off("chain_or_hooks_or_gameplay_gate");return 1;}
