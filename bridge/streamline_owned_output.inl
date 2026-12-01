@@ -14,8 +14,10 @@ struct OwnedOutputCheck {
     ComPtr<ID3D12GraphicsCommandList> physical_list;
     ComPtr<ID3D12Resource> physical_readback;
 };
-constexpr unsigned output_preflight_count=3,owned_fg_burst_count=120;
-std::array<OwnedOutputCheck,output_preflight_count+owned_fg_burst_count> output_checks{};
+constexpr unsigned output_preflight_count=3,owned_fg_copy_slots=8;
+constexpr unsigned default_fg_burst_count=120,extended_fg_burst_count=600;
+std::array<OwnedOutputCheck,output_preflight_count+owned_fg_copy_slots> output_checks{};
+unsigned owned_fg_burst_count=default_fg_burst_count;
 bool output_failed=false;
 bool burst_requested=false,burst_cancelled=false,burst_reserve=false;
 unsigned burst_frames=0;
@@ -164,8 +166,9 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     // FH2 has since reused the snapshot's original source texture.
     const auto first=fg?output_checks.begin()+output_preflight_count:output_checks.begin();
     const auto last=fg?output_checks.end():output_checks.begin()+output_preflight_count;
-    auto free=std::find_if(first,last,
-                           [](const OwnedOutputCheck &entry){return !entry.call;});
+    auto free=std::find_if(first,last,[fg](const OwnedOutputCheck &entry){
+        return !entry.call||(fg&&entry.returned&&entry.fence.done());
+    });
     if(free==last)return reject("output_slots");
     // Take only the submitting queue's lock. Another queue recording or
     // forwarding work must not prevent a copy from a GPU-complete snapshot.
@@ -179,8 +182,12 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
        observed_cookie(backbuffer.Get())!=game_copy.dst||backbuffer.Get()==p.owned_color.Get())return reject("destination_identity");
     auto &copy=*free;
     auto forward=original<decltype(&execute)>(present_queue.Get(),10);
-    if(!forward||FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&copy.allocator)))||
-       FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,copy.allocator.Get(),nullptr,IID_PPV_ARGS(&copy.list)))||
+    const bool reused=copy.call!=0;
+    const bool commands_ready=reused?
+        SUCCEEDED(copy.allocator->Reset())&&SUCCEEDED(copy.list->Reset(copy.allocator.Get(),nullptr)):
+        SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&copy.allocator)))&&
+        SUCCEEDED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,copy.allocator.Get(),nullptr,IID_PPV_ARGS(&copy.list)));
+    if(!forward||!commands_ready||
        (!fg&&(!d13_readback(copy.expected,d13_planes[0].bytes)||!d13_readback(copy.actual,d13_planes[0].bytes)||
        !d13_readback(copy.game_color,d13_planes[0].bytes)))){
         output_failed=true;
@@ -207,14 +214,15 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
         return false;
     }
     copy.call=call;copy.gen=p.gen;copy.packet=p.id;copy.resolve=p.resolve;copy.destination=game_copy.dst;copy.fg=fg;
+    copy.returned=false;copy.reported=false;copy.present_hr=E_PENDING;
     ID3D12CommandList *submitted[]={list};
     forward(present_queue.Get(),1,submitted);
     copy.fence=signal(present_queue.Get());
     copy.managed_submit_qpc=qpc();copy.managed_resource=backbuffer.Get();
     p.owned_output=copy.fence;
     if(!copy.fence){p.quarantined=true;output_failed=true;}
-    log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu gameSource=%llu originalSource=%llu ownedColor=%p queue=%p fence=%p value=%llu fg=%d qpc=%lld",
+    log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu gameSource=%llu originalSource=%llu ownedColor=%p queue=%p fence=%p value=%llu fg=%d reused=%d qpc=%lld",
         p.gen,call,p.id,p.resolve,game_copy.dst,index,game_copy.execute,game_copy.submit,
-        game_copy.src,p.owned_source,p.owned_color.Get(),present_queue.Get(),copy.fence.f.Get(),copy.fence.value,fg,qpc());
+        game_copy.src,p.owned_source,p.owned_color.Get(),present_queue.Get(),copy.fence.f.Get(),copy.fence.value,fg,reused,qpc());
     return bool(copy.fence);
 }

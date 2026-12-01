@@ -829,6 +829,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
     burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
     burst_reserve=burst_requested&&env(L"FH2_DEFERRED_FG_RESERVE");
+    owned_fg_burst_count=burst_reserve&&env(L"FH2_DEFERRED_FG_EXTENDED")?extended_fg_burst_count:default_fg_burst_count;
     deferred_slots=burst_reserve?reserved_deferred_slots:default_deferred_slots;
     if(probe_owned_enabled||observe_deferred_output)enabled=false;
     log("FG DEFERRED_CONFIG enabled=%d slots=%u forcedOff=%d",observe_deferred_output,deferred_slots,observe_deferred_output&&!burst_requested);
