@@ -46,6 +46,10 @@ template<class T> T *feature(PFun_slGetFeatureFunction *f,sl::Feature id,const c
 }
 std::recursive_mutex lock;
 std::recursive_mutex submit_lock;
+std::array<std::recursive_mutex,32> queue_submit_locks;
+std::recursive_mutex &queue_submit_lock(ID3D12CommandQueue *queue){
+    return queue_submit_locks[(reinterpret_cast<uintptr_t>(queue)>>6)%queue_submit_locks.size()];
+}
 // Only patch publication/original lookup. Never acquired across a native call.
 std::mutex patch_lock;
 FILE *logfile=nullptr;
@@ -470,6 +474,7 @@ bool submitted_input_ready(ID3D12CommandQueue *q,const Fence &f,ID3D12CommandQue
 void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *ls){
     auto fn=original<decltype(&execute)>(q,10);
     std::lock_guard<std::recursive_mutex> order(submit_lock);
+    std::lock_guard<std::recursive_mutex> queue_order(queue_submit_lock(q));
     std::unique_lock<std::recursive_mutex> guard(lock);
     if(q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT){guard.unlock();fn(q,n,ls);return;}
     std::vector<Record*> used;

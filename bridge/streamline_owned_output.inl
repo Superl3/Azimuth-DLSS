@@ -152,9 +152,13 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
 
 bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
                        const azfg::Transfer &game_copy,uint64_t call,bool fg){
+    auto reject=[&](const char *reason){
+        if(fg)log("FG OWNED_COPY_REJECT call=%llu resolve=%llu reason=%s qpc=%lld",call,p.resolve,reason,qpc());
+        return false;
+    };
     if(output_failed||(armed&&!fg)||enabled||p.owned_output||!game_copy.record||!game_copy.lifetime||
        !game_copy.execute||(!fg&&game_copy.src==p.owned_source)||
-       game_copy.queue!=probe_queue_identity(present_queue.Get()))return false;
+       game_copy.queue!=probe_queue_identity(present_queue.Get()))return reject("game_transfer");
     // The baseline comparison needs a different game source. After that
     // preflight, the FG copy reads the completed private snapshot, even if
     // FH2 has since reused the snapshot's original source texture.
@@ -162,16 +166,17 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     const auto last=fg?output_checks.end():output_checks.begin()+output_preflight_count;
     auto free=std::find_if(first,last,
                            [](const OwnedOutputCheck &entry){return !entry.call;});
-    if(free==last)return false;
-    // Execute takes submit_lock before the metadata lock. Never block here
-    // while holding the metadata lock, and skip if another submission owns it.
-    std::unique_lock<std::recursive_mutex> serial_submit(submit_lock,std::try_to_lock);
-    if(!serial_submit)return false;
+    if(free==last)return reject("output_slots");
+    // Take only the submitting queue's lock. Another queue recording or
+    // forwarding work must not prevent a copy from a GPU-complete snapshot.
+    // Execute acquires this lock before metadata, so Present may only try it.
+    std::unique_lock<std::recursive_mutex> serial_submit(queue_submit_lock(present_queue.Get()),std::try_to_lock);
+    if(!serial_submit)return reject("queue_busy");
     ComPtr<ID3D12Resource> wrapped;
-    if(FAILED(swapchain->GetBuffer(index,IID_PPV_ARGS(&wrapped))))return false;
+    if(FAILED(swapchain->GetBuffer(index,IID_PPV_ARGS(&wrapped))))return reject("game_buffer");
     auto backbuffer=native<ID3D12Resource>(wrapped.Get());
     if(!backbuffer||!observed_uav_shape(backbuffer.Get())||
-       observed_cookie(backbuffer.Get())!=game_copy.dst||backbuffer.Get()==p.owned_color.Get())return false;
+       observed_cookie(backbuffer.Get())!=game_copy.dst||backbuffer.Get()==p.owned_color.Get())return reject("destination_identity");
     auto &copy=*free;
     auto forward=original<decltype(&execute)>(present_queue.Get(),10);
     if(!forward||FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&copy.allocator)))||
