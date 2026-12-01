@@ -153,8 +153,11 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
 bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
                        const azfg::Transfer &game_copy,uint64_t call,bool fg){
     if(output_failed||(armed&&!fg)||enabled||p.owned_output||!game_copy.record||!game_copy.lifetime||
-       !game_copy.execute||game_copy.src==p.owned_source||
+       !game_copy.execute||(!fg&&game_copy.src==p.owned_source)||
        game_copy.queue!=probe_queue_identity(present_queue.Get()))return false;
+    // The baseline comparison needs a different game source. After that
+    // preflight, the FG copy reads the completed private snapshot, even if
+    // FH2 has since reused the snapshot's original source texture.
     const auto first=fg?output_checks.begin()+output_preflight_count:output_checks.begin();
     const auto last=fg?output_checks.end():output_checks.begin()+output_preflight_count;
     auto free=std::find_if(first,last,
@@ -205,8 +208,8 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     copy.managed_submit_qpc=qpc();copy.managed_resource=backbuffer.Get();
     p.owned_output=copy.fence;
     if(!copy.fence){p.quarantined=true;output_failed=true;}
-    log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu queue=%p fence=%p value=%llu fg=%d qpc=%lld",
+    log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu gameSource=%llu originalSource=%llu ownedColor=%p queue=%p fence=%p value=%llu fg=%d qpc=%lld",
         p.gen,call,p.id,p.resolve,game_copy.dst,index,game_copy.execute,game_copy.submit,
-        present_queue.Get(),copy.fence.f.Get(),copy.fence.value,fg,qpc());
+        game_copy.src,p.owned_source,p.owned_color.Get(),present_queue.Get(),copy.fence.f.Get(),copy.fence.value,fg,qpc());
     return bool(copy.fence);
 }
