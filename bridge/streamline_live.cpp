@@ -1009,7 +1009,17 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     }
                 }
             }
-        }else d9_window(false);
+        }else {
+            if(armed)off("owned_fg_gameplay_gate");
+            d9_window(false);
+            if(observe_deferred_output&&deferred_generation==generation){
+                // Drain the SDK normally and retire pre-menu snapshots via
+                // their fences. Restart with inputs created after the gate.
+                for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i)
+                    if(ring[i].gen==generation)
+                        deferred_observed_resolve=(std::max)(deferred_observed_resolve,ring[i].resolve);
+            }
+        }
         if(armed)off(burst_frames>=owned_fg_burst_count?"owned_fg_burst_limit":"owned_fg_history_gap");
         return 1;
     }
