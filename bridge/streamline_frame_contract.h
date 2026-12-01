@@ -38,7 +38,13 @@ class FrameContract {
     }
     Version *source(Id cookie){for(auto &x:sources_)if(x.cookie==cookie)return &x;return nullptr;}
 public:
-    void reset(){*this=FrameContract{};}
+    void reset(){
+        // Do not materialize a second large FrameContract on a render thread's stack.
+        generation_=serial_=last_copy_cut_=last_packet_=0;
+        capped_=false;next_signal_=0;
+        sources_.fill(Version{});copies_.fill(Transfer{});waits_.fill(Edge{});
+        owners_.fill(Owner{});signals_.fill(Signal{});
+    }
     void generation(Id g){if(generation_!=g){reset();generation_=g;}}
     void gap(){capped_=true;copies_={};}
     bool capped()const{return capped_;}
