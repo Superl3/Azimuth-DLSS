@@ -1,6 +1,7 @@
 // Pointer identities are scoped to a swapchain generation. Do not retain COM
 // references to the physical buffers or alter their private data.
-std::array<ID3D12Resource *,4> physical_buffers{};
+constexpr unsigned physical_buffer_capacity=DXGI_MAX_SWAP_CHAIN_BUFFERS;
+std::array<ID3D12Resource *,physical_buffer_capacity> physical_buffers{};
 uint64_t physical_generation=0,physical_executions=0;
 struct PhysicalWriter {
     ComPtr<ID3D12CommandQueue> queue;
@@ -8,7 +9,7 @@ struct PhysicalWriter {
     uint64_t batch=0;
     long long begin=0,end=0;
 };
-std::array<PhysicalWriter,4> physical_writers{};
+std::array<PhysicalWriter,physical_buffer_capacity> physical_writers{};
 
 void observe_physical_buffers(IDXGISwapChain1 *managed_chain){
     if(!trace_physical_transfer||physical_generation==generation)return;
@@ -17,11 +18,13 @@ void observe_physical_buffers(IDXGISwapChain1 *managed_chain){
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if(get_native(managed_chain,reinterpret_cast<void**>(native_chain.GetAddressOf()))!=sl::Result::eOk||
        !native_chain||FAILED(native_chain.As(&sc))||FAILED(sc->GetDesc1(&desc))||
-       desc.BufferCount>physical_buffers.size()||desc.Width!=ow||desc.Height!=oh)return;
-    std::array<ID3D12Resource *,4> observed{};
+       !desc.BufferCount||desc.BufferCount>physical_buffers.size()||desc.Width!=ow||desc.Height!=oh||
+       desc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)return;
+    decltype(physical_buffers) observed{};
     for(unsigned i=0;i<desc.BufferCount;++i){
         ComPtr<ID3D12Resource> buffer;
-        if(FAILED(sc->GetBuffer(i,IID_PPV_ARGS(&buffer))))return;
+        if(FAILED(sc->GetBuffer(i,IID_PPV_ARGS(&buffer)))||!buffer||!rgb10_geometry(buffer->GetDesc())||
+           std::find(observed.begin(),observed.begin()+i,buffer.Get())!=observed.begin()+i)return;
         observed[i]=buffer.Get();
     }
     physical_buffers=observed;
