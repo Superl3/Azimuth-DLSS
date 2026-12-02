@@ -6,6 +6,7 @@
 #include "debug_shader_dump.inl"
 #include "postfx_replay.inl"
 #include "preview_batch_policy.h"
+#include "fh2_lifecycle_policy.h"
 #include "visible_sr.inl"
 #include "visible_trace.inl"
 #include "hdr_contract.inl"
@@ -22,10 +23,11 @@ static wchar_t azdbg_gate_path[MAX_PATH];
 static int azdbg_gate_required,azdbg_gate_open;
 static uint64_t azdbg_gate_poll_ms;
 static wchar_t azdbg_native_log[MAX_PATH];
-static BY_HANDLE_FILE_INFORMATION azdbg_native_previous;
 static FILETIME azdbg_process_start;
-static uint64_t azdbg_native_offset;
-static int azdbg_native_gate;
+static Azfh2LogCursor azdbg_native_cursor;
+static Azfh2Lifecycle azdbg_native_lifecycle;
+static uint64_t azdbg_native_epoch;
+static int azdbg_native_gate,azdbg_native_observe;
 static RENDERDOC_API_1_4_1 *azdbg_rdc_api;
 static uint32_t azdbg_rdc_seen;
 static int azdbg_rdc_pending;
@@ -39,6 +41,24 @@ static HANDLE debug_native_log_open(void){
 static uint64_t debug_log_size(const BY_HANDLE_FILE_INFORMATION *file){
     return ((uint64_t)file->nFileSizeHigh<<32)|file->nFileSizeLow;
 }
+static uint64_t debug_log_id(const BY_HANDLE_FILE_INFORMATION *file){
+    return ((uint64_t)file->nFileIndexHigh<<32)|file->nFileIndexLow;
+}
+static uint64_t debug_filetime(FILETIME time){
+    return ((uint64_t)time.dwHighDateTime<<32)|time.dwLowDateTime;
+}
+static unsigned debug_native_partial_tail(HANDLE file,uint64_t size){
+    if(!size)return 0;
+    LARGE_INTEGER pos;pos.QuadPart=(LONGLONG)(size-1);
+    char last=0;DWORD got=0;
+    return !SetFilePointerEx(file,pos,NULL,FILE_BEGIN)||!ReadFile(file,&last,1,&got,NULL)||got!=1||last!='\n';
+}
+static void debug_native_baseline(HANDLE file,const BY_HANDLE_FILE_INFORMATION *info){
+    uint64_t size=debug_log_size(info);
+    azfh2_log_baseline(&azdbg_native_cursor,info->dwVolumeSerialNumber,debug_log_id(info),size);
+    azfh2_lifecycle_reset(&azdbg_native_lifecycle,size,1,debug_native_partial_tail(file,size));
+    ++azdbg_native_epoch;
+}
 static void debug_native_gate_init(void){
     FILETIME exit_time,kernel_time,user_time;
     if(!GetProcessTimes(GetCurrentProcess(),&azdbg_process_start,&exit_time,&kernel_time,&user_time))return;
@@ -50,41 +70,79 @@ static void debug_native_gate_init(void){
     memcpy(azdbg_native_log+n,name,sizeof(name));
     HANDLE file=debug_native_log_open();
     if(file!=INVALID_HANDLE_VALUE){
-        if(GetFileInformationByHandle(file,&azdbg_native_previous))
-            azdbg_native_offset=debug_log_size(&azdbg_native_previous);
+        BY_HANDLE_FILE_INFORMATION info;
+        if(GetFileInformationByHandle(file,&info))debug_native_baseline(file,&info);
         CloseHandle(file);
     }
 }
-static int debug_native_gate_ready(void){
+typedef struct AzdbgLifecycleRead {LONGLONG begin,end;uint64_t poll_ms,backlog;} AzdbgLifecycleRead;
+static void debug_native_lifecycle_event(void *context,Azfh2LifecycleEvent event,const char *line,uint64_t offset){
+    if(!azsl_transition_trace)return;
+    const AzdbgLifecycleRead *read=(const AzdbgLifecycleRead *)context;
+    const char *phase="unknown";
+    switch(event){
+    case AZFH2_LIFE_FREE_ROAM_ENTER:phase="free_roam_loading_enter";break;
+    case AZFH2_LIFE_RACE_ENTER:phase="race_loading_enter";break;
+    case AZFH2_LIFE_FREE_ROAM_COMPLETE:phase="free_roam_loading_complete";break;
+    case AZFH2_LIFE_RACE_COMPLETE:phase="race_loading_complete";break;
+    case AZFH2_LIFE_UNPAIRED_COMPLETE:phase="loading_complete_unpaired";break;
+    case AZFH2_LIFE_GARAGE_REQUEST:phase="garage_exit_request";break;
+    case AZFH2_LIFE_GARAGE_ACCEPTED:phase="garage_location_accepted";break;
+    case AZFH2_LIFE_DROPPED_LINE:phase="line_dropped";break;
+    default:break;
+    }
+    /* The source log has no event clock. These are read-time observations,
+       not the exact engine transition, cutscene or displayed-pixel time. */
+    log_msg("PREVIEW NATIVE_LIFECYCLE phase=%s qpc=%lld observedQpc=%lld readBeginQpc=%lld readEndQpc=%lld pollIntervalMs=%llu backlogBytes=%llu epoch=%llu byteOffset=%llu observation=log_poll sourceEventQpc=unknown startupReady=%u sourceLine=%s",
+        phase,read->end,read->end,read->begin,read->end,(unsigned long long)read->poll_ms,
+        (unsigned long long)read->backlog,(unsigned long long)azdbg_native_epoch,
+        (unsigned long long)offset,azdbg_native_lifecycle.ready,line);
+}
+static int debug_native_gate_ready(uint64_t poll_ms){
+    AzdbgLifecycleRead read={0};read.begin=azvis_qpc();read.poll_ms=poll_ms;
     HANDLE file=debug_native_log_open();
-    if(file==INVALID_HANDLE_VALUE)return 0;
-    int ready=0;
+    if(file==INVALID_HANDLE_VALUE)return (int)azdbg_native_lifecycle.ready;
+    char text[8192];DWORD got=0;
     BY_HANDLE_FILE_INFORMATION current;
-    if(GetFileInformationByHandle(file,&current)&&CompareFileTime(&current.ftLastWriteTime,&azdbg_process_start)>=0){
-        const uint64_t size=debug_log_size(&current);
-        if(current.nFileIndexHigh!=azdbg_native_previous.nFileIndexHigh||
-           current.nFileIndexLow!=azdbg_native_previous.nFileIndexLow||
-           current.dwVolumeSerialNumber!=azdbg_native_previous.dwVolumeSerialNumber||
-           size<debug_log_size(&azdbg_native_previous))azdbg_native_offset=0;
-        azdbg_native_previous=current;
-        char text[8192];
-        if(size>azdbg_native_offset&&size-azdbg_native_offset<sizeof(text)){
-            LARGE_INTEGER pos;pos.QuadPart=(LONGLONG)azdbg_native_offset;
-            DWORD got;
-            if(SetFilePointerEx(file,pos,NULL,FILE_BEGIN)&&ReadFile(file,text,(DWORD)(size-azdbg_native_offset),&got,NULL)){
-                text[got]=0;
-                const char *enter=strstr(text,"LOCAL DESIGNS: final free-roam loading gate entered.");
-                const char *complete=enter?strstr(enter,"LOCAL DESIGNS: loading complete; ready designs="):NULL;
-                ready=complete&&strchr(complete,'\n');
+    if(GetFileInformationByHandle(file,&current)){
+        if(CompareFileTime(&current.ftLastWriteTime,&azdbg_process_start)<0){
+            /* Never interpret a log from an earlier process as startup ready. */
+            debug_native_baseline(file,&current);
+        }else{
+            Azfh2LogChange change=azfh2_log_refresh(&azdbg_native_cursor,current.dwVolumeSerialNumber,
+                debug_log_id(&current),debug_log_size(&current));
+            if(change!=AZFH2_LOG_SAME){
+                azfh2_lifecycle_reset(&azdbg_native_lifecycle,0,1,0);++azdbg_native_epoch;
+                if(azsl_transition_trace)log_msg("PREVIEW NATIVE_LIFECYCLE_SOURCE change=%u epoch=%llu qpc=%lld observation=log_poll",(unsigned)change,(unsigned long long)azdbg_native_epoch,azvis_qpc());
+            }
+            const size_t wanted=azfh2_log_read_size(&azdbg_native_cursor,sizeof(text));
+            if(wanted){
+                LARGE_INTEGER pos;pos.QuadPart=(LONGLONG)azdbg_native_cursor.offset;
+                if(!SetFilePointerEx(file,pos,NULL,FILE_BEGIN)||!ReadFile(file,text,(DWORD)wanted,&got,NULL))got=0;
+                azdbg_native_cursor.offset+=got;
+                read.backlog=azdbg_native_cursor.size-azdbg_native_cursor.offset;
             }
         }
     }
     CloseHandle(file);
-    return ready;
+    read.end=azvis_qpc();
+    if(got)azfh2_lifecycle_feed(&azdbg_native_lifecycle,text,got,debug_native_lifecycle_event,&read);
+    return (int)azdbg_native_lifecycle.ready;
+}
+static void debug_transition_clock(void){
+    FILETIME created,exit_time,kernel,user,utc;LARGE_INTEGER frequency;
+    if(!GetProcessTimes(GetCurrentProcess(),&created,&exit_time,&kernel,&user)||!QueryPerformanceFrequency(&frequency))return;
+    LONGLONG begin=azvis_qpc();GetSystemTimeAsFileTime(&utc);LONGLONG end=azvis_qpc();
+    log_msg("PREVIEW TRANSITION_CLOCK pid=%lu processStartFileTime=%llu session=%lu_%llu qpcFrequency=%lld qpc=%lld utcFileTime=%llu qpcBegin=%lld qpcEnd=%lld",
+        GetCurrentProcessId(),(unsigned long long)debug_filetime(created),GetCurrentProcessId(),
+        (unsigned long long)debug_filetime(created),frequency.QuadPart,end,
+        (unsigned long long)debug_filetime(utc),begin,end);
 }
 
 static void debug_trace_init(void) {
     if(!dlss_sr_debug_mode())return;
+    azsl_transition_trace=azsl_d61_env(L"FH2_TRANSITION_TRACE");
+    if(azsl_transition_trace)debug_transition_clock();
     debug_shader_dump_init();
     preview_init();
     UINT n=dlss_debug_ini_uint(L"Resolves",8);
@@ -100,8 +158,9 @@ static void debug_trace_init(void) {
     if(azpv_auto_test){
         DWORD gate=GetEnvironmentVariableW(L"AZIMUTH_DEBUG_AUTO_READY_FILE",azdbg_gate_path,MAX_PATH);
         azdbg_native_gate=azvis_owned_session&&azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!gate;
+        azdbg_native_observe=azvis_owned_session&&(azdbg_native_gate||azsl_transition_trace);
         azdbg_gate_required=gate!=0||azdbg_native_gate;azdbg_gate_open=!azdbg_gate_required;
-        if(azdbg_native_gate)debug_native_gate_init();
+        if(azdbg_native_observe)debug_native_gate_init();
         if(gate>=MAX_PATH){azdbg_gate_path[0]=0;log_msg("PREVIEW AUTO_GATE_INVALID reason=path_too_long");}
         log_msg("PREVIEW AUTO_CONFIG minimumResolve=%u warmupMs=%u gateRequired=%d keys=disabled profile=%ux%u",azdbg_auto_resolve,azdbg_auto_warmup,azdbg_gate_required,azrp_profile.ow,azrp_profile.oh);
     }
@@ -143,14 +202,18 @@ static int debug_trace_begin_locked(uint64_t now) {
    it has navigated the game menu. No synthetic hotkey, no file writes,
    no process lifetime changes from the DLL. Poll outside trace locks. */
 static void debug_auto_gate_poll(uint64_t now){
-    if(!azpv_auto_test||azdbg_gate_open||!azdbg_gate_required||now-azdbg_gate_poll_ms<250)return;
+    if(!azpv_auto_test||now-azdbg_gate_poll_ms<250)return;
+    if(azdbg_gate_open&&!(azdbg_native_observe&&azsl_transition_trace))return;
+    if(!azdbg_gate_required&&!azdbg_native_observe)return;
+    uint64_t poll_ms=azdbg_gate_poll_ms?now-azdbg_gate_poll_ms:0;
     azdbg_gate_poll_ms=now;
-    if(azdbg_native_gate){
-        if(debug_native_gate_ready()){
+    if(azdbg_native_observe){
+        int ready=debug_native_gate_ready(poll_ms);
+        if(azdbg_native_gate&&!azdbg_gate_open&&ready){
             azdbg_gate_open=1;log_msg("PREVIEW NATIVE_GAMEPLAY_GATE_OPEN qpc=%lld",azvis_qpc());
         }
-        return;
     }
+    if(azdbg_gate_open||azdbg_native_gate||!azdbg_gate_required)return;
     if(!azdbg_gate_path[0])return;
     DWORD attr=GetFileAttributesW(azdbg_gate_path);
     if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){

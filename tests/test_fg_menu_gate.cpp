@@ -1,8 +1,10 @@
 #include "streamline_menu_gate.h"
 #include "streamline_play_policy.h"
 #include "streamline_owned_preflight_policy.h"
+#include "owned_tag_policy.h"
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 using azmenu::Id;using azmenu::Gate;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);return 1;}}while(false)
 int main(){
@@ -228,6 +230,62 @@ int main(){
         CHECK(!azplay::observe(false,limit,limit)&&azplay::observe(true,limit,limit));
         CHECK(!azplay::detail(true,0,limit)&&!azplay::detail(false,limit,limit));
     }
+    {
+        CHECK(azowned::camera_view_determinant_valid(1.0f));
+        CHECK(azowned::camera_view_determinant_valid(1.0005f));
+        CHECK(!azowned::camera_view_determinant_valid(1.002f));
+        CHECK(azowned::camera_prior_determinant_valid(.0001f));
+        CHECK(azowned::camera_prior_determinant_valid(-.0001f));
+        CHECK(!azowned::camera_prior_determinant_valid(0.0f));
+        CHECK(!azowned::camera_prior_determinant_valid(.00009f));
+        for(float invalid:{std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()}){
+            CHECK(!azowned::camera_view_determinant_valid(invalid));
+            CHECK(!azowned::camera_prior_determinant_valid(invalid));
+        }
+        // Exercise the same prepare -> copy -> SDK ordering used by the
+        // Present path. A camera rejected before SDK contact must neither
+        // overwrite the native output nor cancel future valid histories.
+        Gate camera;camera.configure(1000);camera.suspend(3,100);
+        for(Id i=0;i<8;++i){
+            CHECK(camera.native_final(3,200+i,101+i,1000+i*30,101+i,true));
+            CHECK(camera.candidate(3,200+i,101+i,1001+i*30,false,101+i)==(i==7));
+        }
+        camera.tagged();
+        CHECK(camera.native_final(3,208,109,1240,110,true));
+        CHECK(camera.candidate(3,208,109,1241,false,110));
+        unsigned preparations=0,copies=0,sdk_calls=0;
+        auto rejected=azowned::attempt_tag(
+            [&]{++preparations;camera.invalidate_transition(3,110);return false;},
+            [&]{++copies;return true;},[&]{++sdk_calls;return true;});
+        CHECK(rejected==azowned::TagAttempt::input_rejected);
+        CHECK(!azowned::cancels_session(rejected)&&preparations==1&&!copies&&!sdk_calls);
+        CHECK(!camera.active&&camera.cut==110&&!camera.transfer_recovery);
+        CHECK(!camera.candidate(3,208,109,1242,false,110));
+        CHECK(!camera.native_final(3,209,110,1270,110,true));
+        CHECK(!camera.candidate(3,209,110,1271,false,110));
+        // All pre-rejection packets remain excluded, and an unrelated
+        // generation cannot satisfy the same-generation recovery.
+        CHECK(!camera.candidate(4,210,111,1300,false,111));
+        for(Id i=0;i<8;++i){
+            CHECK(camera.native_final(3,210+i,111+i,1300+i*30,111+i,true));
+            bool qualified=camera.candidate(3,210+i,111+i,1301+i*30,false,111+i);
+            CHECK(qualified==(i==7));
+            if(!qualified)continue;
+            unsigned order=0;
+            auto resumed=azowned::attempt_tag(
+                [&]{order=order*10+1;return !camera.active&&camera.ready.packet>camera.cut;},
+                [&]{order=order*10+2;++copies;return true;},
+                [&]{order=order*10+3;++sdk_calls;camera.tagged();return true;});
+            CHECK(resumed==azowned::TagAttempt::tagged&&order==123);
+            CHECK(!azowned::cancels_session(resumed)&&camera.active);
+        }
+        CHECK(copies==1&&sdk_calls==1);
+        auto copy_miss=azowned::attempt_tag([]{return true;},[]{return false;},[&]{++sdk_calls;return true;});
+        CHECK(copy_miss==azowned::TagAttempt::copy_rejected&&!azowned::cancels_session(copy_miss)&&sdk_calls==1);
+        auto sdk_failure=azowned::attempt_tag([]{return true;},[]{return true;},[&]{++sdk_calls;return false;});
+        CHECK(sdk_failure==azowned::TagAttempt::sdk_rejected&&azowned::cancels_session(sdk_failure)&&sdk_calls==2);
+    }
+    std::puts("PASS owned camera recovery: reject before copy/SDK, fresh cutoff qualification, SDK failure stays cancelled");
     std::puts("PASS FH2 Play Alpha: multiplier/capability, continuous budget and diagnostic quota isolation");
     std::puts("PASS FH2 loading gate: post-transition span, long external inhibit, fresh cut and generation");
     std::puts("PASS owned preflight: no same-generation or unfinished lease reclamation");

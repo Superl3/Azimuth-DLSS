@@ -3,7 +3,31 @@
 #include "../src/preview_batch_policy.h"
 #include "../src/visible_tail_policy.h"
 #include "../src/hdr_replay_policy.h"
+#include "../src/postfx_candidate_policy.h"
 int main(void) {
+    /* A different scene's fullscreen pass must not poison this resolve.
+       The selected chain still gets exactly one attempt per stage. */
+    unsigned seen=0;
+    assert(!azpv_claim_postfx(&seen,1,0,1,1)&&seen==0);
+    assert(!azpv_claim_postfx(&seen,2,0,1,1)&&seen==0);
+    assert(!azpv_claim_postfx(&seen,4,0,1,1)&&seen==0);
+    assert(azpv_claim_postfx(&seen,1,1,1,1)&&seen==1);
+    assert(!azpv_claim_postfx(&seen,1,1,1,1)&&seen==1);
+    assert(azpv_claim_postfx(&seen,2,1,1,1)&&seen==3);
+    assert(!azpv_claim_postfx(&seen,4,1,0,1)&&seen==3);
+    assert(azpv_claim_postfx(&seen,4,1,1,1)&&seen==7);
+    assert(!azpv_claim_postfx(&seen,4,1,1,1)&&seen==7);
+    assert(!azpv_claim_postfx(&seen,8,1,1,1)&&seen==7);
+    /* A related draw that fails a later safety gate is not retried with
+       stale replay state. Claim is deliberately independent of that gate. */
+    seen=0;assert(azpv_claim_postfx(&seen,1,1,1,1));
+    assert(!azpv_claim_postfx(&seen,1,1,1,1));
+    /* An unrelated draw overwriting the expected composite input (or an
+       untracked target) invalidates the group, never reusing old SR bytes. */
+    seen=1;assert(azpv_claim_postfx(&seen,2,0,1,0)==-1&&seen==7);
+    assert(!azpv_claim_postfx(&seen,2,1,1,1));
+    assert(!azpv_claim_postfx(&seen,4,1,1,1));
+    seen=3;assert(azpv_claim_postfx(&seen,4,1,0,0)==-1&&seen==7);
     unsigned roots[]={1,1,2,2}, offsets[]={0,1,0,1};
     assert(azhdr_distinct_slots(roots,offsets,3));
     assert(azhdr_distinct_slots(roots,offsets,4));

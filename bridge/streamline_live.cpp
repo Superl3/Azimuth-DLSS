@@ -30,6 +30,7 @@
 #include "streamline_menu_gate.h"
 #include "streamline_play_policy.h"
 #include "streamline_owned_preflight_policy.h"
+#include "owned_tag_policy.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -57,7 +58,7 @@ std::recursive_mutex &queue_submit_lock(ID3D12CommandQueue *queue){
 // Only patch publication/original lookup. Never acquired across a native call.
 std::mutex patch_lock;
 FILE *logfile=nullptr;
-bool owned_play_mode=false,owned_play_compact=false;
+bool owned_play_mode=false,owned_play_compact=false,transition_trace=false;
 unsigned owned_multiplier=2,owned_max_generated=0;
 uint64_t owned_caps_generation=0;
 bool owned_caps_known=false;
@@ -73,6 +74,21 @@ void log(const char *fmt,...){
     std::fputc('\n',logfile);std::fflush(logfile);
 }
 bool env(const wchar_t *n){wchar_t s[2];return GetEnvironmentVariableW(n,s,2)==1&&s[0]==L'1';}
+void transition_clock(){
+    if(!transition_trace)return;
+    FILETIME created{},exited{},kernel{},user{},utc{};
+    LARGE_INTEGER frequency{},begin{},end{};
+    if(!GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user)||
+       !QueryPerformanceFrequency(&frequency)||frequency.QuadPart<=0||!QueryPerformanceCounter(&begin))return;
+    GetSystemTimeAsFileTime(&utc);
+    if(!QueryPerformanceCounter(&end)||end.QuadPart<begin.QuadPart)return;
+    const auto start=(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+    const auto wall=(uint64_t(utc.dwHighDateTime)<<32)|utc.dwLowDateTime;
+    if(!start)return;
+    const auto pid=GetCurrentProcessId();
+    log("FG TRANSITION_CLOCK session=%lu_%llu pid=%lu processStartFileTime=%llu qpcFrequency=%lld qpc=%lld qpcBegin=%lld qpcEnd=%lld utcFileTime=%llu",
+        (unsigned long)pid,start,(unsigned long)pid,start,frequency.QuadPart,end.QuadPart,begin.QuadPart,end.QuadPart,wall);
+}
 bool native_gameplay_gate=false,native_gameplay_ready=false;
 bool gameplay_gate(){
     if(native_gameplay_gate)return native_gameplay_ready;
@@ -567,7 +583,15 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     };
     for(UINT i=0;ls&&i<n;++i){
         auto it=records.find(reinterpret_cast<ID3D12GraphicsCommandList*>(ls[i]));
-        if(it==records.end()){++unknown_lists;if(contract)d9_contract.gap();continue;}
+        if(it==records.end()){
+            ++unknown_lists;
+            if(contract){
+                if(transition_trace&&!d9_contract.capped())log("FG TRANSITION_COVERAGE generation=%llu reason=unknown_list execute=%llu queueId=%llu list=%p listIndex=%u qpc=%lld",
+                    generation,observe_execute,observed_qid,ls[i],i,qpc());
+                d9_contract.gap();
+            }
+            continue;
+        }
         auto &r=it->second;
         if(r.ops.empty()){
             if(r.work.empty()&&r.final_writes.empty())++empty_lists;
@@ -802,18 +826,58 @@ bool chain_info(IDXGISwapChain1 *sc){
 #include "streamline_camera.inl"
 struct Active {uint64_t packet=0,call=0,gen=0;uint32_t index=0;bool reset=false;};
 thread_local Active active;
+struct OwnedCameraObservation {
+    sl::Constants constants;
+    const char *reason="none";
+    bool checked=false,valid=false;
+};
 
-bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call){
-    if(armed&&(last_generation!=p.gen||p.resolve!=last_resolve+1||p.reset))return false;
+void transition_input(const char *event,const char *reason,const Packet &p,
+                      const azfg::Transfer &transfer,uint64_t call,bool reset,bool camera_valid,
+                      const char *phase,bool menu_evaluated,long long observed=0){
+    if(!transition_trace)return;
+    log("FG %s call=%llu generation=%llu packet=%llu resolve=%llu reason=%s phase=%s menuEvaluated=%d menuQualified=%d cameraDone=%d coreDone=%d finalDone=%d transferValid=%d outputPreflight=%d outputCopied=0 generationCurrent=%d cutPacket=%llu reset=%d cameraValid=%d sdkReferenced=%d sdkSafe=%d consumptionFence=%p consumptionValue=%llu consumptionDone=%d qpc=%lld",
+        event,call,p.gen,p.id,p.resolve,reason,phase,menu_evaluated,menu_evaluated,
+        d13_stage_done(p.camera),d13_stage_done(p.core),d13_stage_done(p.final),
+        transfer.dst!=0,owned_output_preflight(),p.gen==generation,menu_gate.cut,reset,camera_valid,p.tagged,!p.tagged,
+        p.consumption.f.Get(),p.consumption.value,bool(p.consumption)&&p.consumption.done(),observed?observed:qpc());
+}
+bool prepare_owned_frame(Packet &p,const azfg::Transfer &transfer,uint64_t call,OwnedCameraObservation &observation){
+    const bool reset=!armed;
+    auto reject=[&](const char *reason){
+        const auto observed=qpc();
+        // No SDK reference or output copy has been made for this attempt.
+        // Exclude all already-recorded inputs, then require the ordinary
+        // fresh-run qualification. Existing fences still govern retirement.
+        p.bad=true;menu_suspend(reason,true);
+        log("FG OWNED_FG_REJECT call=%llu generation=%llu packet=%llu resolve=%llu reason=%s retryable=1 sdkAttempted=0 cutPacket=%llu qpc=%lld",
+            call,p.gen,p.id,p.resolve,reason,menu_gate.cut,observed);
+        transition_input("OWNED_INPUT_REJECT",reason,p,transfer,call,reset,observation.checked&&observation.valid,"tag_preparation",true,observed);
+        off("owned_fg_input_rejected");
+        return false;
+    };
+    if(armed&&(last_generation!=p.gen||p.resolve!=last_resolve+1||p.reset))return reject("input_history");
+    if(p.gen!=generation||p.tagged||p.presented)return reject("input_consumed_or_generation");
     // The Present path has just qualified this very packet. No old token
     // may cross a suspension, even if the slot still contains valid bytes.
     if(menu_gate_enabled&&(p.gen!=menu_gate.generation||p.id<=menu_gate.cut||
-        menu_gate.ready.packet!=p.id||menu_gate.ready.resolve!=p.resolve))return false;
+        menu_gate.ready.packet!=p.id||menu_gate.ready.resolve!=p.resolve))return reject("input_cutoff");
+    if(!d13_inputs_done(p))return reject("input_completion");
+    if(!observation.checked){
+        observation.checked=true;
+        observation.valid=camera_constants(p,observation.constants,reset,&observation.reason);
+    }
+    if(!observation.valid)return reject(observation.reason);
+    // Qualification may have disabled an old history after the early
+    // diagnostic read. Its reset bit is a current SDK decision.
+    observation.constants.reset=reset?sl::Boolean::eTrue:sl::Boolean::eFalse;
+    return true;
+}
+bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call,sl::Constants &camera){
     const bool reset=!armed;
-    sl::Constants camera;
-    if(!camera_constants(p,camera,reset)||
-       new_token(p.token,&(++token_serial))!=sl::Result::eOk||!p.token){
-        log("FG OWNED_FG_REJECT call=%llu resolve=%llu reason=camera_or_token qpc=%lld",call,p.resolve,qpc());
+    if(new_token(p.token,&(++token_serial))!=sl::Result::eOk||!p.token){
+        log("FG OWNED_FG_REJECT call=%llu generation=%llu packet=%llu resolve=%llu reason=sdk_token retryable=0 sdkAttempted=1 qpc=%lld",
+            call,p.gen,p.id,p.resolve,qpc());
         return false;
     }
     const sl::ViewportHandle vp(0);
@@ -874,9 +938,11 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
     owned_play_mode=env(L"FH2_OWNED_PLAY");
+    transition_trace=env(L"FH2_TRANSITION_TRACE");
     native_gameplay_gate=owned_play_mode&&env(L"FH2_OWNED_SESSION")&&env(L"FH2_OWNED_NATIVE_READY");
     owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
     if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)logfile=_wfsopen(path,L"wt",_SH_DENYWR);
+    transition_clock();
     auto init=entry<PFun_slInit>(m,"slInit");auto supported=entry<PFun_slIsFeatureSupported>(m,"slIsFeatureSupported");
     auto set_device=entry<PFun_slSetD3DDevice>(m,"slSetD3DDevice");auto get_fn=entry<PFun_slGetFeatureFunction>(m,"slGetFeatureFunction");
     auto upgrade=entry<PFun_slUpgradeInterface>(m,"slUpgradeInterface");get_native=entry<PFun_slGetNativeInterface>(m,"slGetNativeInterface");
@@ -1131,6 +1197,10 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
             p->owned_source==id&&p->owned_color&&p->owned_color_initialized&&p->hud_initialized&&
             p->core_initialized&&p->camera.record&&p->core.record;
         const bool accepted=menu_gate.native_final(generation,resolve,packet,qpc(),serial,valid);
+        if(transition_trace)log("FG TRANSITION_FINAL generation=%llu resolve=%llu packet=%llu nativeRecording=%llu gameRecording=%llu routed=%d missing=%u packetMatches=%u known=%d submitted=%d finalCapacity=%d sourceMatch=%d colorReady=%d hudReady=%d coreReady=%d cameraRecord=%llu coreRecord=%llu valid=%d accepted=%d cutPacket=%llu nativeRun=%u readyRun=%u qpc=%lld",
+            generation,resolve,packet,r.id,game_record,routed,missing,matches,r.known,r.submitted,r.final_writes.size()<64,
+            p&&p->owned_source==id,p&&p->owned_color&&p->owned_color_initialized,p&&p->hud_initialized,p&&p->core_initialized,
+            p?p->camera.record:0,p?p->core.record:0,valid,accepted,menu_gate.cut,menu_gate.final.count,menu_gate.ready.count,qpc());
         // A menu Final without a destination closes the prior D9 observation
         // epoch. Collect fresh lineage from the first accepted Final so
         // native and completed-input qualification can run concurrently.
@@ -1196,6 +1266,19 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     }
                     uint64_t pending_final=0;
                     auto *owned=observe_owned_present(call,i,probe_bb[i],pending_final);
+                    OwnedCameraObservation camera_observation;
+                    if(transition_trace&&owned){
+                        // Observe the first completed input before menu,
+                        // output preflight or MFG qualification. This read
+                        // cannot authorize any work; preparation below
+                        // reuses it so trace mode does not map twice.
+                        camera_observation.checked=true;
+                        camera_observation.valid=camera_constants(*owned,camera_observation.constants,!armed,&camera_observation.reason);
+                        transition_input(camera_observation.valid?"OWNED_INPUT_READY":"OWNED_INPUT_CANDIDATE",
+                            camera_observation.reason,*owned,transfer,call,!armed,camera_observation.valid,"candidate",false);
+                    }
+                    if(transition_trace)log("FG TRANSITION_CANDIDATE call=%llu generation=%llu packet=%llu resolve=%llu selected=%d transferValid=%d pendingFinalResolve=%llu cutPacket=%llu cancelled=%d mode=%d qpc=%lld",
+                        call,generation,owned?owned->id:0,owned?owned->resolve:0,owned!=nullptr,transfer.dst!=0,pending_final,menu_gate.cut,burst_cancelled,armed,qpc());
                     if(owned_play_mode&&armed&&burst_budget()&&menu_gate_enabled&&transfer.dst&&
                        pending_final&&menu_gate.miss_input(generation,qpc(),serial)){
                         log("FG MENU_GATE_INPUT_RECOVERY call=%llu generation=%llu pendingFinalResolve=%llu cutPacket=%llu qpc=%lld",
@@ -1210,6 +1293,8 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                             // d13_inputs_done in observe_owned_present.
                             if(!continuity){menu_suspend("owned_history_gap");off("owned_fg_history_gap");}
                             qualified=continuity&&menu_gate.candidate(owned->gen,owned->resolve,owned->id,qpc(),owned->reset,serial);
+                            if(transition_trace&&!qualified)log("FG TRANSITION_BLOCK call=%llu generation=%llu packet=%llu resolve=%llu reason=menu_qualification continuity=%d cutPacket=%llu nativeRun=%u readyRun=%u transitionPending=%d qpc=%lld",
+                                call,generation,owned->id,owned->resolve,continuity,menu_gate.cut,menu_gate.final.count,menu_gate.ready.count,menu_gate.transition_pending,qpc());
                             if(!qualified&&armed)off("owned_fg_menu_requalify");
                             log("FG MENU_GATE_READY call=%llu generation=%llu packet=%llu resolve=%llu qualified=%d nativeRun=%u readyRun=%u active=%d cutPacket=%llu transitionPending=%d spanRequiredMs=%u nativeSpanTicks=%llu readySpanTicks=%llu transferRecovery=%d qpc=%lld",
                                 call,generation,owned->id,owned->resolve,qualified,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,menu_gate.transition_pending,menu_gate.required_span_ms(),
@@ -1220,15 +1305,19 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                         // Qualification uses completed candidates without
                         // substituting their color into the game's output.
                         // Even OFF preflight copies wait for qualification.
-                        const bool copied=qualified&&copy_owned_output(*owned,s.Get(),i,transfer,call,burst);
                         if(burst){
-                            if(copied&&tag_owned_frame(*owned,transfer,i,call))return 1;
-                            // Retry from a new history after a missed copy. A
-                            // rejected SDK operation ends the experiment.
-                            if(copied)burst_cancelled=true;
-                            log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%llu qpc=%lld",
-                                call,owned->resolve,copied,burst_cancelled,burst_frames,qpc());
-                        }
+                            const auto attempt=azowned::attempt_tag(
+                                [&]{return prepare_owned_frame(*owned,transfer,call,camera_observation);},
+                                [&]{return copy_owned_output(*owned,s.Get(),i,transfer,call,true);},
+                                [&]{return tag_owned_frame(*owned,transfer,i,call,camera_observation.constants);});
+                            if(attempt==azowned::TagAttempt::tagged)return 1;
+                            // Bad input can recover through a fresh history;
+                            // a failed SDK call still ends this experiment.
+                            if(azowned::cancels_session(attempt))burst_cancelled=true;
+                            const bool copied=attempt==azowned::TagAttempt::sdk_rejected;
+                            log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%llu attempt=%u qpc=%lld",
+                                call,owned->resolve,copied,burst_cancelled,burst_frames,unsigned(attempt),qpc());
+                        }else if(qualified)copy_owned_output(*owned,s.Get(),i,transfer,call,false);
                     }
                 }
             }
@@ -1293,11 +1382,14 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     return 1;
 }
 AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
+    const auto after_enter=transition_trace?qpc():0;
     std::lock_guard<std::recursive_mutex> g(lock);
     if(!active.call)return;auto a=active;active={};auto *p=find_packet(a.packet);
     if(p&&p->token)marker(sl::PCLMarker::ePresentEnd,*p->token);
     sl::DLSSGState state;
+    const auto query_begin=transition_trace?qpc():0;
     auto r=get_state?get_state(sl::ViewportHandle(0),state,nullptr):static_cast<sl::Result>(-1);
+    const auto query_end=transition_trace?qpc():0;
     if(r==sl::Result::eOk){
         if(!owned_caps_known||owned_caps_generation!=generation||owned_max_generated!=state.numFramesToGenerateMax)
             log("FG MFG_CAPS generation=%llu sdkMaxGenerated=%u requestedMultiplier=%u qpc=%lld",generation,state.numFramesToGenerateMax,owned_multiplier,qpc());
@@ -1316,9 +1408,10 @@ AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
         }
         if(!p->consumption)p->quarantined=true;
     }
-    log("FG PRESENT_RESULT call=%llu resolve=%llu token=%u reset=%d mode=%d hr=%08lx sdkResult=%u sdkStatus=%u framesSinceQuery=%u consumptionFence=%p consumptionValue=%llu sdkFence=%d requestedMultiplier=%u sdkMaxGenerated=%u qpc=%lld",
+    log("FG PRESENT_RESULT call=%llu resolve=%llu token=%u reset=%d mode=%d hr=%08lx sdkResult=%u sdkStatus=%u framesSinceQuery=%u consumptionFence=%p consumptionValue=%llu sdkFence=%d requestedMultiplier=%u sdkMaxGenerated=%u generation=%llu packet=%llu afterEnterQpc=%lld sdkQueryBeginQpc=%lld sdkQueryEndQpc=%lld qpc=%lld",
        a.call,p?p->resolve:0,p&&p->token?(uint32_t)*p->token:0,a.reset,armed,(unsigned long)hr,(unsigned)r,(unsigned)state.status,state.numFramesActuallyPresented,
-       p?p->consumption.f.Get():nullptr,p?p->consumption.value:0,state.inputsProcessingCompletionFence!=nullptr,owned_multiplier,r==sl::Result::eOk?state.numFramesToGenerateMax:0,qpc());
+       p?p->consumption.f.Get():nullptr,p?p->consumption.value:0,state.inputsProcessingCompletionFence!=nullptr,owned_multiplier,r==sl::Result::eOk?state.numFramesToGenerateMax:0,
+       a.gen,a.packet,after_enter,query_begin,query_end,qpc());
     if(owned_play_mode){
         static uint64_t reported=0,queries=0,tagged_queries=0,next_stats=0;
         if(hr==S_OK&&r==sl::Result::eOk){++queries;reported+=state.numFramesActuallyPresented;if(p&&p->tagged)++tagged_queries;}

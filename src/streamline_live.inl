@@ -6,7 +6,7 @@ typedef HRESULT (__cdecl *AzslCreate)(IDXGIFactory2 *,IUnknown *,HWND,const DXGI
 static _Thread_local int azsl_in_factory;
 static volatile LONG azsl_selected,azsl_profile_ready;
 static IDXGISwapChain1 *azsl_managed_chain;
-static int azsl_d61_final_write,azsl_d61_trace,azsl_owned_play_compact;
+static int azsl_d61_final_write,azsl_d61_trace,azsl_owned_play_compact,azsl_transition_trace;
 static int (__cdecl *azsl_ready)(void);
 static void (__cdecl *azsl_set_gameplay_ready)(void);
 static volatile LONG azsl_gameplay_ready;
@@ -64,6 +64,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     if(!azsl_ready||!azsl_register_queue||!azsl_native_chain||!azsl_change||!azsl_camera_begin||!azsl_camera_end||
        !azsl_core||!azsl_wants_final||!azsl_final||!azsl_before||!azsl_after||!azsl_observe_final){log_msg("STREAMLINE CHAIN_PREPARE missing_exports");return 0;}
     azsl_d61_final_write=azsl_d61_env(L"FH2_D61_FINAL_WRITE");
+    azsl_transition_trace=azsl_d61_env(L"FH2_TRANSITION_TRACE");
     azsl_owned_play_compact=azsl_d61_env(L"FH2_OWNED_PLAY")&&!azsl_d61_env(L"FH2_OWNED_PLAY_TRACE");
     azsl_d61_trace=azsl_d61_env(L"FH2_D61_PRESENT_TRACE")&&!azsl_owned_play_compact;
     log_msg("STREAMLINE D61_CONFIG finalWrite=%d trace=%d",azsl_d61_final_write,azsl_d61_trace);

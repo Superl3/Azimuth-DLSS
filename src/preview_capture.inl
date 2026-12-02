@@ -2,6 +2,7 @@
    recording has its own batch and completion fence. A reused COM pointer
    is not a recording identity. Readback never guesses queue/state. */
 #include "preview_batch_policy.h"
+#include "postfx_candidate_policy.h"
 #define AZPV_GROUPS AZPV_CAPTURE_COUNT
 #define AZPV_SHOTS 18
 #define AZPV_LIVE 4
@@ -36,7 +37,7 @@ typedef struct {
     uintptr_t postfx,composite,hdr_copy,hdr_copy_list;
     unsigned long long hdr_copy_recording;
     int hdr_copy_full,hdr_copy_ambiguous;
-    unsigned postfx_seen,requested_mask,closed;
+    unsigned postfx_seen,requested_mask,closed,postfx_candidate_rows;
     AzvisFrame visible;
 } AzpvGroup;
 static SRWLOCK azpv_lock=SRWLOCK_INIT;
@@ -433,19 +434,34 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
         AzpvGroup *g=&azpv_groups[i];int fg_capture=i<AZPV_GROUPS&&azvis_fg_probe&&!azpv_done;int capture=i<AZPV_GROUPS&&!azpv_temporal_probe&&!azvis_fg_probe;
         if(!g->resolve||g->resolve!=resolve||(capture&&azpv_done))continue;
         unsigned bit=hash==0x479be24a?1u:hash==0xa7840ad0?2u:4u;
-        if(g->postfx_seen&bit)continue;
-        g->postfx_seen|=bit;if(capture)g->requested_mask|=bit<<4;
         const char *name=bit==1?"preoverlay":bit==2?"composite":"final";
         uintptr_t expected=bit==1?(uintptr_t)g->scene:bit==2?g->postfx:g->composite;
         int chain=identity&&expected&&found==1&&(uintptr_t)input==expected;
+        int final_mode=bit!=4||!g->visible.enabled||hash==(azvis_hdr?0x577d52ef:0xa93721c4);
+        int disjoint=identity&&identity!=(uintptr_t)g->scene&&identity!=g->postfx&&
+            identity!=g->composite&&identity!=g->hdr_copy&&identity!=(uintptr_t)g->sr_snapshot;
+        unsigned seen_before=g->postfx_seen;
+        int decision=azpv_claim_postfx(&g->postfx_seen,bit,chain,final_mode,disjoint);
+        int claimed=decision==1;
+        if(azsl_transition_trace&&g->postfx_candidate_rows<16u){
+            ++g->postfx_candidate_rows;
+            const char *reason=decision<0?(identity?"chain_write_hazard":"target_identity_unknown"):
+                (seen_before&bit)?"already_claimed":!chain?"unrelated_input":!final_mode?"final_mode":"claimed";
+            log_msg("PREVIEW POSTFX_CANDIDATE resolve=%llu stage=%s candidate=%u claimed=%d reason=%s invalidated=%d disjoint=%d seenBefore=%u seenAfter=%u expected=%p input=%p target=%p chain=%d missing=0x%02x list=%p recording=%llu ps=%08lx qpc=%lld",
+                resolve,name,g->postfx_candidate_rows,claimed,reason,decision<0,disjoint,seen_before,g->postfx_seen,(void *)expected,(void *)input,(void *)identity,chain,missing,(void *)cl,s->trace_recording_id,(unsigned long)hash,azvis_qpc());
+            if(g->postfx_candidate_rows==16u)
+                log_msg("PREVIEW POSTFX_CANDIDATE_LIMIT resolve=%llu limit=16 functionalSelectionContinues=1 qpc=%lld",resolve,azvis_qpc());
+        }
+        if(!claimed)continue;
+        if(capture)g->requested_mask|=bit<<4;
         /* Identity correlation must not depend on the upstream readback
            succeeding. This does not establish a resource lifetime or state. */
         if(chain&&!(missing&(1u|4u|8u|64u))){
             if(bit==1){g->postfx=identity;if(capture)visible_note_hud(identity,resolve);}
             if(bit==2)g->composite=identity;
         }
-        log_msg("PREVIEW POSTFX_GATE resolve=%llu stage=%s missing=0x%02x chain=%d rtv=%u vp=%u sc=%u topology=%u state=%d known=%d recording=%d t0matches=%u startZero=%d",
-            resolve,name,missing,chain,nr,nv,ns,(unsigned)s->trace_topology,state_value,known,recording_match,found,start_zero);
+        log_msg("PREVIEW POSTFX_GATE resolve=%llu stage=%s missing=0x%02x chain=%d rtv=%u vp=%u sc=%u topology=%u state=%d known=%d recording=%d t0matches=%u startZero=%d qpc=%lld",
+            resolve,name,missing,chain,nr,nv,ns,(unsigned)s->trace_topology,state_value,known,recording_match,found,start_zero,azvis_qpc());
         if(capture&&chain&&!missing&&target){
             AzpvBatch *batch=preview_batch(i,cl,s->trace_recording_id);
             if(!batch||!preview_add(batch,target,D3D12_RESOURCE_STATE_RENDER_TARGET,name))

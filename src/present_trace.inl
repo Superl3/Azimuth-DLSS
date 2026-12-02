@@ -85,13 +85,20 @@ static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
     if(azsl_owned_physical&&parent&&sc!=azsl_managed_chain)azsl_owned_physical(sc,flags,parent,id);
     if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
+    int transition=id&&azsl_transition_trace&&sc==azsl_managed_chain;
+    long long forward_begin=transition?azvis_qpc():0;
     HRESULT hr=original(sc,sync,flags);
+    long long forward_end=transition?azvis_qpc():0;
     if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
     if(tagged&&azsl_after){
         if(diagnostic)azdx_d61_phase(id,"after_enter",hr);
         azsl_after(hr);
         if(diagnostic)azdx_d61_phase(id,"after_return",hr);
     }
+    /* Captured around the forwarded call only. Emit after SDK processing
+       so logging cannot move the timestamp or delay its PresentEnd marker. */
+    if(transition)log_msg("DXGI PRESENT_FORWARD call=%llu parentCall=%llu chain=%p method=Present pid=%lu flags=%u hr=%08lx qpcBegin=%lld qpcEnd=%lld",
+        id,parent,(void *)sc,(unsigned long)GetCurrentProcessId(),flags,(unsigned long)hr,forward_begin,forward_end);
     azdx_end(id,hr);azdx_parent_call=parent;return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UINT flags,const DXGI_PRESENT_PARAMETERS *params){
@@ -105,13 +112,18 @@ static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UIN
     int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
     if(azsl_owned_physical&&parent&&sc!=azsl_managed_chain)azsl_owned_physical(sc,flags,parent,id);
     if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
+    int transition=id&&azsl_transition_trace&&sc==azsl_managed_chain;
+    long long forward_begin=transition?azvis_qpc():0;
     HRESULT hr=original(sc,sync,flags,params);
+    long long forward_end=transition?azvis_qpc():0;
     if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
     if(tagged&&azsl_after){
         if(diagnostic)azdx_d61_phase(id,"after_enter",hr);
         azsl_after(hr);
         if(diagnostic)azdx_d61_phase(id,"after_return",hr);
     }
+    if(transition)log_msg("DXGI PRESENT_FORWARD call=%llu parentCall=%llu chain=%p method=Present1 pid=%lu flags=%u hr=%08lx qpcBegin=%lld qpcEnd=%lld",
+        id,parent,(void *)sc,(unsigned long)GetCurrentProcessId(),flags,(unsigned long)hr,forward_begin,forward_end);
     azdx_end(id,hr);azdx_parent_call=parent;return hr;
 }
 static void azdx_resize_guard(const char *method,void *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt){
