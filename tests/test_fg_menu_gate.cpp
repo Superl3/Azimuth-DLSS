@@ -197,8 +197,8 @@ int main(){
         CHECK(transfer.candidate(3,200+i,101+i,1001+i*30,false,101+i)==(i==7));
     }
     transfer.tagged();
-    CHECK(transfer.miss_transfer(3,1215,109));
-    CHECK(!transfer.miss_transfer(3,1216,109));
+    CHECK(transfer.miss_input(3,1215,109));
+    CHECK(!transfer.miss_input(3,1216,109));
     CHECK(!transfer.candidate(3,207,108,1217,false,109));
     CHECK(!transfer.native_final(3,208,109,1240,109,true));
     CHECK(!transfer.candidate(3,208,109,1241,true,109));
@@ -207,7 +207,7 @@ int main(){
     CHECK(transfer.native_final(3,210,111,1300,111,true));
     CHECK(transfer.candidate(3,210,111,1301,false,111));
     transfer.tagged();
-    CHECK(transfer.miss_transfer(3,1302,111));
+    CHECK(transfer.miss_input(3,1302,111));
     CHECK(!transfer.native_final(3,211,0,1310,111,false));
     CHECK(!transfer.transfer_recovery&&transfer.transition_pending);
     CHECK(transfer.native_final(3,212,112,1330,112,true));

@@ -687,7 +687,7 @@ void discard_deferred_pending(){
         if(ring[i].gen==generation)
             deferred_observed_resolve=(std::max)(deferred_observed_resolve,ring[i].resolve);
 }
-Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination){
+Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination,uint64_t &pending_final){
     if(!observe_deferred_output||!destination)return nullptr;
     if(deferred_generation!=generation){
         deferred_generation=generation;deferred_observed_resolve=0;
@@ -711,6 +711,15 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination)
         if(!next||p.resolve<next->resolve)next=&p;
     }
     if(!next||next!=oldest){
+        // A submitted fence that is behind its target is a transient miss.
+        // Missing input, an incomplete recording, or device removal are not.
+        if(armed&&oldest&&oldest->resolve==last_resolve+1&&oldest->gen==last_generation&&
+           !oldest->reset&&oldest->owned_source&&oldest->owned_color&&
+           d13_stage_done(oldest->camera)&&d13_stage_done(oldest->core)&&
+           oldest->final.record&&oldest->final.submitted&&oldest->final.fence&&
+           oldest->final.fence.f->GetCompletedValue()<oldest->final.fence.value){
+            pending_final=oldest->resolve;
+        }
         log("FG DEFERRED_PENDING generation=%llu call=%llu index=%u destination=%llu pending=%u oldestResolve=%llu cameraDone=%d coreDone=%d finalDone=%d qpc=%lld",
             generation,call,index,destination,pending,oldest?oldest->resolve:0,
             oldest&&oldest->camera.fence.done(),oldest&&oldest->core.fence.done(),
@@ -1167,12 +1176,19 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     azfg::Transfer transfer;
                     if(d9_window(true))transfer=d9_present(call,i,probe_bb[i],qid);
                     if(owned_play_mode&&armed&&burst_budget()&&menu_gate_enabled&&
-                       !transfer.dst&&menu_gate.miss_transfer(generation,qpc(),serial)){
+                       !transfer.dst&&menu_gate.miss_input(generation,qpc(),serial)){
                         log("FG MENU_GATE_TRANSFER_RECOVERY call=%llu generation=%llu cutPacket=%llu qpc=%lld",
                             call,generation,menu_gate.cut,qpc());
                         off("owned_fg_history_gap");
                     }
-                    auto *owned=observe_owned_present(call,i,probe_bb[i]);
+                    uint64_t pending_final=0;
+                    auto *owned=observe_owned_present(call,i,probe_bb[i],pending_final);
+                    if(owned_play_mode&&armed&&burst_budget()&&menu_gate_enabled&&transfer.dst&&
+                       pending_final&&menu_gate.miss_input(generation,qpc(),serial)){
+                        log("FG MENU_GATE_INPUT_RECOVERY call=%llu generation=%llu pendingFinalResolve=%llu cutPacket=%llu qpc=%lld",
+                            call,generation,pending_final,menu_gate.cut,qpc());
+                        off("owned_fg_history_gap");
+                    }
                     if(verify_owned_output&&owned&&!flags&&call&&transfer.dst){
                         const bool continuity=!armed||(last_generation==owned->gen&&owned->resolve==last_resolve+1&&!owned->reset);
                         bool qualified=true;

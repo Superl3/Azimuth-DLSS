@@ -33,7 +33,7 @@ struct Gate {
     void suspend(Id gen,Id serial){
         generation=gen;if(serial>cut)cut=serial;final={};ready={};active=false;transfer_recovery=false;
     }
-    bool miss_transfer(Id gen,Id t,Id serial){
+    bool miss_input(Id gen,Id t,Id serial){
         if(!active||transition_pending||recovery_span_ms>span_ms||!recent(gen,t)||
            !final.qualified(frames,ticks(span_ms)))return false;
         // Keep the continuous native Final run. Only fresh packets past the
