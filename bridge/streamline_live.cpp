@@ -73,7 +73,12 @@ void log(const char *fmt,...){
     std::fputc('\n',logfile);std::fflush(logfile);
 }
 bool env(const wchar_t *n){wchar_t s[2];return GetEnvironmentVariableW(n,s,2)==1&&s[0]==L'1';}
-bool gameplay_gate(){wchar_t p[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_ACTIVE_FILE",p,1024);return n&&n<1024&&GetFileAttributesW(p)!=INVALID_FILE_ATTRIBUTES;}
+bool native_gameplay_gate=false,native_gameplay_ready=false;
+bool gameplay_gate(){
+    if(native_gameplay_gate)return native_gameplay_ready;
+    wchar_t p[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_ACTIVE_FILE",p,1024);
+    return n&&n<1024&&GetFileAttributesW(p)!=INVALID_FILE_ATTRIBUTES;
+}
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12CommandQueue> present_queue;
 IDXGISwapChain1 *managed=nullptr; // borrowed identity only, no permanent chain/buffer ref
@@ -869,6 +874,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
     owned_play_mode=env(L"FH2_OWNED_PLAY");
+    native_gameplay_gate=owned_play_mode&&env(L"FH2_OWNED_SESSION")&&env(L"FH2_OWNED_NATIVE_READY");
     owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
     if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)logfile=_wfsopen(path,L"wt",_SH_DENYWR);
     auto init=entry<PFun_slInit>(m,"slInit");auto supported=entry<PFun_slIsFeatureSupported>(m,"slIsFeatureSupported");
@@ -984,6 +990,13 @@ AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
     else probe_queue_hooks(q.Get());
 }
 AZEXPORT int __cdecl azslReady(){std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
+AZEXPORT void __cdecl azslSetGameplayReady(){
+    std::lock_guard<std::recursive_mutex> g(lock);
+    if(native_gameplay_gate&&!native_gameplay_ready){
+        native_gameplay_ready=true;
+        log("FG NATIVE_GAMEPLAY_READY generation=%llu qpc=%lld",generation,qpc());
+    }
+}
 AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
     std::lock_guard<std::recursive_mutex> g(lock);if(!out||!get_native||sc!=managed)return 0;*out=nullptr;
     ComPtr<IUnknown> base;if(get_native(sc,reinterpret_cast<void**>(base.GetAddressOf()))!=sl::Result::eOk||!base)return 0;

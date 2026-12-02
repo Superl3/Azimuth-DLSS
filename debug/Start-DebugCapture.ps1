@@ -13,6 +13,7 @@ param(
     [switch]$StreamlineControl,
     [switch]$OwnedPlay,
     [switch]$OwnedSession,
+    [switch]$NativeGameplayGate,
     [switch]$OwnedPlayTrace,
     [ValidateRange(2,6)][int]$FGMultiplier=2,
     [string]$StreamlineRuntime='',
@@ -66,6 +67,9 @@ if($OwnedSession -and (!$OwnedPlay -or !$AutoTest -or $CollectOnly -or $ExitAfte
     $OwnedPlayTrace -or $ShaderDisasm -or $PSBoundParameters.ContainsKey('VisibleSeconds'))){
     throw '-OwnedSession requires a new compact -OwnedPlay -AutoTest launch without timed capture options.'
 }
+if($NativeGameplayGate -and (!$OwnedSession -or $ReadyFile)){
+    throw '-NativeGameplayGate requires -OwnedSession and excludes -ReadyFile.'
+}
 if($OwnedPlay){
     if($StreamlineFG){throw '-OwnedPlay uses the owned-output StreamlineControl path, not StreamlineFG.'}
     $StreamlineControl=$true
@@ -112,7 +116,7 @@ $streamlineTrial=[bool]($StreamlineFG -or $StreamlineControl)
 if($StreamlineFG -and $StreamlineControl){throw 'Choose either StreamlineFG or StreamlineControl.'}
 if($streamlineTrial){
     $streamlineColorSupported=($VisibleHDR -and $HDRLive) -or ($VisibleSR -and !$VisibleHDR -and $StreamlineControl)
-    if(!$AutoTest -or !$InstallProxy -or $ProxyMode -ne 'ReShade' -or !$streamlineColorSupported -or !$NoJitter -or $HUD -ne 'delta' -or $Quality -ne 'quality' -or $Output -ne '3840x1600' -or ($RenderSize -and $RenderSize -ne '2592x1080') -or !$ReadyFile -or !$ConfirmSmoothMotionOff -or $FGInputProbe -or $NRTemporalProbe -or $NRGuideProbe -or $VisibleMarker -or $DepthInverted -or $MVJittered -or $MVScaleX -ne 1 -or $MVScaleY -ne 1){throw 'Streamline trial requires fixed FH2 Quality, live HDR or SDR StreamlineControl, HUD delta, NoJitter, ReShade, AutoTest, ReadyFile and ConfirmSmoothMotionOff. Disable other probes and guide overrides.'}
+    if(!$AutoTest -or !$InstallProxy -or $ProxyMode -ne 'ReShade' -or !$streamlineColorSupported -or !$NoJitter -or $HUD -ne 'delta' -or $Quality -ne 'quality' -or $Output -ne '3840x1600' -or ($RenderSize -and $RenderSize -ne '2592x1080') -or (!$ReadyFile -and !$NativeGameplayGate) -or !$ConfirmSmoothMotionOff -or $FGInputProbe -or $NRTemporalProbe -or $NRGuideProbe -or $VisibleMarker -or $DepthInverted -or $MVJittered -or $MVScaleX -ne 1 -or $MVScaleY -ne 1){throw 'Streamline trial requires fixed FH2 Quality, live HDR or SDR StreamlineControl, HUD delta, NoJitter, ReShade, AutoTest, a gameplay gate and ConfirmSmoothMotionOff. Disable other probes and guide overrides.'}
     $RenderSize='2592x1080'
     $PresentTrace=$true
     if(!$StreamlineRuntime){throw 'Specify a separate official Streamline 2.14.1 runtime folder.'}
@@ -374,6 +378,8 @@ try {
         }
         $oldEnv['FH2_OWNED_SESSION']=[Environment]::GetEnvironmentVariable('FH2_OWNED_SESSION','Process')
         [Environment]::SetEnvironmentVariable('FH2_OWNED_SESSION',$(if($OwnedSession){'1'}else{$null}),'Process')
+        $oldEnv['FH2_OWNED_NATIVE_READY']=[Environment]::GetEnvironmentVariable('FH2_OWNED_NATIVE_READY','Process')
+        [Environment]::SetEnvironmentVariable('FH2_OWNED_NATIVE_READY',$(if($NativeGameplayGate){'1'}else{$null}),'Process')
         if($OwnedPlay){
             $playOn=@('FH2_OWNED_PLAY','FH2_D61_FINAL_WRITE','FH2_D61_LIVE_LIST_READ','FH2_D8_LIGHT_OBSERVE','FH2_D8_TIMELINE','FH2_D9_FRAME_CONTRACT','FH2_DEFERRED_OUTPUT_OBSERVE','FH2_DEFERRED_OUTPUT_VERIFY','FH2_DEFERRED_PHYSICAL_VERIFY','FH2_DEFERRED_PHYSICAL_TRACE','FH2_DEFERRED_WRITER_READBACK','FH2_DEFERRED_FG_BURST','FH2_DEFERRED_FG_RESERVE')
             $playOff=@('FH2_D8_MANAGED_ONLY','FH2_D13_OWNED_SNAPSHOT','FH2_OWNED_MENU_GATE_DISABLE')

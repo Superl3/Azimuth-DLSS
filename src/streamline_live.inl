@@ -8,6 +8,8 @@ static volatile LONG azsl_selected,azsl_profile_ready;
 static IDXGISwapChain1 *azsl_managed_chain;
 static int azsl_d61_final_write,azsl_d61_trace,azsl_owned_play_compact;
 static int (__cdecl *azsl_ready)(void);
+static void (__cdecl *azsl_set_gameplay_ready)(void);
+static volatile LONG azsl_gameplay_ready;
 static void (__cdecl *azsl_register_queue)(ID3D12CommandQueue *);
 static int (__cdecl *azsl_native_chain)(IDXGISwapChain1 *,IDXGISwapChain1 **);
 static void (__cdecl *azsl_change)(IDXGISwapChain1 *,int,unsigned,HRESULT);
@@ -34,6 +36,10 @@ static int azsl_requested(void){
 }
 static int azsl_live_available(void){return azsl_managed_chain&&InterlockedCompareExchange(&azsl_profile_ready,0,0);}
 static void azsl_update_ready(void){InterlockedExchange(&azsl_profile_ready,azsl_ready&&azsl_ready());}
+static void azsl_note_gameplay_ready(void){
+    InterlockedExchange(&azsl_gameplay_ready,1);
+    if(azsl_set_gameplay_ready)azsl_set_gameplay_ready();
+}
 static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,const DXGI_SWAP_CHAIN_DESC1 *desc,
                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen,IDXGIOutput *output,IDXGISwapChain1 **chain,HRESULT *result){
     if(!desc||!queue||!hwnd||!chain||desc->Width!=2592||desc->Height!=1080||desc->BufferCount!=3||
@@ -50,7 +56,11 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_core,"azslCore");AZSL_LOAD(azsl_wants_final,"azslWantsFinal");AZSL_LOAD(azsl_final,"azslFinal");
     AZSL_LOAD(azsl_before,"azslBeforePresent");AZSL_LOAD(azsl_after,"azslAfterPresent");AZSL_LOAD(azsl_observe_final,"azslObserveFinal");
     AZSL_LOAD(azsl_owned_physical,"azslObserveOwnedPhysical");
+    AZSL_LOAD(azsl_set_gameplay_ready,"azslSetGameplayReady");
 #undef AZSL_LOAD
+    if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){
+        log_msg("STREAMLINE CHAIN_PREPARE missing_native_gameplay_export");return 0;
+    }
     if(!azsl_ready||!azsl_register_queue||!azsl_native_chain||!azsl_change||!azsl_camera_begin||!azsl_camera_end||
        !azsl_core||!azsl_wants_final||!azsl_final||!azsl_before||!azsl_after||!azsl_observe_final){log_msg("STREAMLINE CHAIN_PREPARE missing_exports");return 0;}
     azsl_d61_final_write=azsl_d61_env(L"FH2_D61_FINAL_WRITE");
@@ -61,6 +71,10 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     *result=create(factory,queue,hwnd,desc,fullscreen,output,chain);
     azsl_in_factory=0;
     log_msg("STREAMLINE CHAIN_PREPARE chain=%p queue=%p hr=%08lx",(void *)*chain,(void *)queue,(unsigned long)*result);
-    if(SUCCEEDED(*result)&&*chain){azsl_managed_chain=*chain;azsl_update_ready();return 1;}
+    if(SUCCEEDED(*result)&&*chain){
+        azsl_managed_chain=*chain;azsl_update_ready();
+        if(azsl_set_gameplay_ready&&InterlockedCompareExchange(&azsl_gameplay_ready,0,0))azsl_set_gameplay_ready();
+        return 1;
+    }
     if(*chain){IDXGISwapChain1_Release(*chain);*chain=NULL;}return 0;
 }

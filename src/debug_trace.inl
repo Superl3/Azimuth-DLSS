@@ -21,10 +21,67 @@ static unsigned azdbg_auto_resolve,azdbg_auto_warmup=2000;
 static wchar_t azdbg_gate_path[MAX_PATH];
 static int azdbg_gate_required,azdbg_gate_open;
 static uint64_t azdbg_gate_poll_ms;
+static wchar_t azdbg_native_log[MAX_PATH];
+static BY_HANDLE_FILE_INFORMATION azdbg_native_previous;
+static FILETIME azdbg_process_start;
+static uint64_t azdbg_native_offset;
+static int azdbg_native_gate;
 static RENDERDOC_API_1_4_1 *azdbg_rdc_api;
 static uint32_t azdbg_rdc_seen;
 static int azdbg_rdc_pending;
 static uint64_t azdbg_rdc_started;
+
+static HANDLE debug_native_log_open(void){
+    if(!azdbg_native_log[0])return INVALID_HANDLE_VALUE;
+    return CreateFileW(azdbg_native_log,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+}
+static uint64_t debug_log_size(const BY_HANDLE_FILE_INFORMATION *file){
+    return ((uint64_t)file->nFileSizeHigh<<32)|file->nFileSizeLow;
+}
+static void debug_native_gate_init(void){
+    FILETIME exit_time,kernel_time,user_time;
+    if(!GetProcessTimes(GetCurrentProcess(),&azdbg_process_start,&exit_time,&kernel_time,&user_time))return;
+    DWORD n=GetModuleFileNameW(NULL,azdbg_native_log,ARRAYSIZE(azdbg_native_log));
+    static const wchar_t name[]=L"FH2_ExtraOptions.log";
+    if(!n||n>=ARRAYSIZE(azdbg_native_log)){azdbg_native_log[0]=0;return;}
+    while(n&&azdbg_native_log[n-1]!=L'\\')--n;
+    if(!n||n+ARRAYSIZE(name)>ARRAYSIZE(azdbg_native_log)){azdbg_native_log[0]=0;return;}
+    memcpy(azdbg_native_log+n,name,sizeof(name));
+    HANDLE file=debug_native_log_open();
+    if(file!=INVALID_HANDLE_VALUE){
+        if(GetFileInformationByHandle(file,&azdbg_native_previous))
+            azdbg_native_offset=debug_log_size(&azdbg_native_previous);
+        CloseHandle(file);
+    }
+}
+static int debug_native_gate_ready(void){
+    HANDLE file=debug_native_log_open();
+    if(file==INVALID_HANDLE_VALUE)return 0;
+    int ready=0;
+    BY_HANDLE_FILE_INFORMATION current;
+    if(GetFileInformationByHandle(file,&current)&&CompareFileTime(&current.ftLastWriteTime,&azdbg_process_start)>=0){
+        const uint64_t size=debug_log_size(&current);
+        if(current.nFileIndexHigh!=azdbg_native_previous.nFileIndexHigh||
+           current.nFileIndexLow!=azdbg_native_previous.nFileIndexLow||
+           current.dwVolumeSerialNumber!=azdbg_native_previous.dwVolumeSerialNumber||
+           size<debug_log_size(&azdbg_native_previous))azdbg_native_offset=0;
+        azdbg_native_previous=current;
+        char text[8192];
+        if(size>azdbg_native_offset&&size-azdbg_native_offset<sizeof(text)){
+            LARGE_INTEGER pos;pos.QuadPart=(LONGLONG)azdbg_native_offset;
+            DWORD got;
+            if(SetFilePointerEx(file,pos,NULL,FILE_BEGIN)&&ReadFile(file,text,(DWORD)(size-azdbg_native_offset),&got,NULL)){
+                text[got]=0;
+                const char *enter=strstr(text,"LOCAL DESIGNS: final free-roam loading gate entered.");
+                const char *complete=enter?strstr(enter,"LOCAL DESIGNS: loading complete; ready designs="):NULL;
+                ready=complete&&strchr(complete,'\n');
+            }
+        }
+    }
+    CloseHandle(file);
+    return ready;
+}
 
 static void debug_trace_init(void) {
     if(!dlss_sr_debug_mode())return;
@@ -42,7 +99,9 @@ static void debug_trace_init(void) {
     if(azt_env_uint("AZIMUTH_DEBUG_AUTO_WARMUP_MS",&n)&&n>=500&&n<=15000)azdbg_auto_warmup=n;
     if(azpv_auto_test){
         DWORD gate=GetEnvironmentVariableW(L"AZIMUTH_DEBUG_AUTO_READY_FILE",azdbg_gate_path,MAX_PATH);
-        azdbg_gate_required=gate!=0;azdbg_gate_open=!azdbg_gate_required;
+        azdbg_native_gate=azvis_owned_session&&azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!gate;
+        azdbg_gate_required=gate!=0||azdbg_native_gate;azdbg_gate_open=!azdbg_gate_required;
+        if(azdbg_native_gate)debug_native_gate_init();
         if(gate>=MAX_PATH){azdbg_gate_path[0]=0;log_msg("PREVIEW AUTO_GATE_INVALID reason=path_too_long");}
         log_msg("PREVIEW AUTO_CONFIG minimumResolve=%u warmupMs=%u gateRequired=%d keys=disabled profile=%ux%u",azdbg_auto_resolve,azdbg_auto_warmup,azdbg_gate_required,azrp_profile.ow,azrp_profile.oh);
     }
@@ -84,8 +143,15 @@ static int debug_trace_begin_locked(uint64_t now) {
    it has navigated the game menu. No synthetic hotkey, no file writes,
    no process lifetime changes from the DLL. Poll outside trace locks. */
 static void debug_auto_gate_poll(uint64_t now){
-    if(!azpv_auto_test||azdbg_gate_open||!azdbg_gate_path[0]||now-azdbg_gate_poll_ms<250)return;
+    if(!azpv_auto_test||azdbg_gate_open||!azdbg_gate_required||now-azdbg_gate_poll_ms<250)return;
     azdbg_gate_poll_ms=now;
+    if(azdbg_native_gate){
+        if(debug_native_gate_ready()){
+            azdbg_gate_open=1;log_msg("PREVIEW NATIVE_GAMEPLAY_GATE_OPEN qpc=%lld",azvis_qpc());
+        }
+        return;
+    }
+    if(!azdbg_gate_path[0])return;
     DWORD attr=GetFileAttributesW(azdbg_gate_path);
     if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){
         azdbg_gate_open=1;log_msg("PREVIEW AUTO_GATE_OPEN qpc=%lld",azvis_qpc());
@@ -94,7 +160,7 @@ static void debug_auto_gate_poll(uint64_t now){
 static void debug_trace_poll(void) {
     if(!dlss_sr_debug_mode())return;
     const uint64_t now=(uint64_t)GetTickCount64();
-    int started=0;
+    int started=0,notify_gameplay=0;
     debug_auto_gate_poll(now);
     AcquireSRWLockExclusive(&azt_lock);
     if(azdebug_expired(&azdbg,now))azdbg_finish_locked("timeout");
@@ -109,6 +175,7 @@ static void debug_trace_poll(void) {
         int trigger=azdebug_auto_trigger(&azdbg,&azpv_auto_scene,&azpv_auto_sr,&azpv_ready,azt_frame,now,azdbg_auto_resolve,azdbg_auto_warmup,azdbg_gate_required,azdbg_gate_open);
         if(trigger&&azvis_owned_session){
             azdbg.id=1;azdbg.started_ms=now;
+            notify_gameplay=azdbg_native_gate;
             InterlockedExchange(&azvis_trace_active,1);
             log_msg("VISIBLE OWNED_SESSION_BEGIN firstResolveAfter=%llu trigger=%s qpc=%lld",
                 azt_frame,trigger==1?"scene_chain":"fresh_sr_fallback",azvis_qpc());
@@ -124,6 +191,7 @@ static void debug_trace_poll(void) {
         if(started)log_msg("DEBUG AUTO_BEGIN id=%u requestedResolve=%u",azdbg.id,azdbg_auto_resolve);
     }
     ReleaseSRWLockExclusive(&azt_lock);
+    if(notify_gameplay)azsl_note_gameplay_ready();
     /* RenderDoc API is only called on the existing hotkey thread. */
     if(started)debug_rdc_trigger(now);
     preview_poll();
