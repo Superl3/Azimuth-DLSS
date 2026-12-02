@@ -19,7 +19,7 @@ static AztDesc *azhdr_table_desc(ListState *s,const AzvisReg *reg){
 }
 static int azhdr_read_state(ID3D12GraphicsCommandList *cl,ListState *s,AztDesc *d,D3D12_RESOURCE_STATES *state){
     if(!d||!d->res)return 0;
-    AztState *a=azt_state(d->res,0);
+    AztState *a=azt_state_for_desc(d);
     if(!a||!a->known||a->list!=cl||a->recording!=s->trace_recording_id)return 0;
     *state=a->state;
     /* Only the exact observed compatible read states; no guessed

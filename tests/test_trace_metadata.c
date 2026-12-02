@@ -5,7 +5,23 @@
 static void cpu_handle(ID3D12DescriptorHeap *h,D3D12_CPU_DESCRIPTOR_HANDLE *v){v->ptr=h->cpu;}
 static void gpu_handle(ID3D12DescriptorHeap *h,D3D12_GPU_DESCRIPTOR_HANDLE *v){v->ptr=h->gpu;}
 static void res_desc(ID3D12Resource *r,D3D12_RESOURCE_DESC *v){*v=r->desc;}
-static StubHeapVtbl hv={cpu_handle,gpu_handle};static StubResVtbl rv={res_desc};
+static HRESULT res_get_private(ID3D12Resource *r,const GUID *key,UINT *size,void *out){
+    (void)key;
+    if(!r->private_interface)return DXGI_ERROR_NOT_FOUND;
+    assert(*size==sizeof(r->private_interface));*size=(UINT)sizeof(r->private_interface);
+    r->private_interface->lpVtbl->AddRef(r->private_interface);
+    memcpy(out,&r->private_interface,*size);return S_OK;
+}
+static void res_destroy(ID3D12Resource *r){
+    IUnknown *u=r->private_interface;r->private_interface=NULL;
+    if(u)u->lpVtbl->Release(u);
+}
+static HRESULT res_set_private(ID3D12Resource *r,const GUID *key,const IUnknown *u){
+    (void)key;res_destroy(r);r->private_interface=(IUnknown *)u;
+    if(u)r->private_interface->lpVtbl->AddRef(r->private_interface);
+    return S_OK;
+}
+static StubHeapVtbl hv={cpu_handle,gpu_handle};static StubResVtbl rv={res_desc,res_get_private,res_set_private};
 static ID3D12Resource tex(unsigned w,unsigned h){ID3D12Resource r;memset(&r,0,sizeof(r));r.lpVtbl=&rv;r.desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;r.desc.Width=w;r.desc.Height=h;r.desc.MipLevels=r.desc.DepthOrArraySize=r.desc.SampleDesc.Count=1;r.desc.Format=DXGI_FORMAT_R11G11B10_FLOAT;return r;}
 int main(void){
     ID3D12Device dev={0};ID3D12GraphicsCommandList cl={0},other={0};ID3D12CommandQueue q={0},q2={0};
@@ -69,5 +85,50 @@ int main(void){
     for(unsigned i=0;i<160000;i+=97)assert(azt_slot(&churn,(SIZE_T)0x10000000u+(SIZE_T)i*32u,0));
     ++churn.generation;
     assert(!azt_slot(&churn,(SIZE_T)0x10000000u,0));
-    puts("PASS: metadata propagation, route gates, stale handles and 160000 aligned descriptor entries (host doubles)");return 0;
+    /* Destroy a resource with live descriptor and state metadata; reusing
+       its exact address must not revive old state or descriptors. */
+    AztHeap *rh=azt_heap_for_ptr(&rt);
+    AztDesc *old_desc=azt_slot(rh,target_cpu.ptr,0);assert(old_desc&&old_desc->life);
+    unsigned long long old_id=old_desc->life->identity;
+    assert(azt_state_for_desc(old_desc));
+    res_destroy(&target);
+    assert(!azt_slot(rh,target_cpu.ptr,0)&&!azt_state(&target,0));
+    target=tex(3840,1600);
+    AztState *fresh=azt_state(&target,1);
+    assert(fresh&&!fresh->known&&fresh->life->identity!=old_id);
+    assert(!azt_slot(rh,target_cpu.ptr,0));
+    sr_trace_rtv(&target,NULL,target_cpu);
+    assert(azt_state_for_desc(azt_slot(rh,target_cpu.ptr,0))==fresh);
+    res_destroy(&target);
+    for(unsigned i=0;i<20000u;++i){
+        target=tex(3840,1600);
+        fresh=azt_state(&target,1);assert(fresh&&!fresh->known);
+        res_destroy(&target);assert(!azt_state(&target,0));
+    }
+    assert(!azt_incomplete&&azt_state_reclaimed>=20000u);
+    /* Deterministic collision cluster: pigeonhole guarantees at least
+       AZT_PROBE+1 addresses in one bucket. No live entry is evicted. */
+    const unsigned count=AZT_STATES*AZT_PROBE+1u;
+    ID3D12Resource *many=(ID3D12Resource *)calloc(count,sizeof(*many));assert(many);
+    unsigned hits[AZT_STATES]={0},bucket=AZT_STATES;
+    for(unsigned i=0;i<count;++i){
+        unsigned k=azt_hashptr((UINT64)(uintptr_t)&many[i],AZT_STATES-1);
+        if(++hits[k]==AZT_PROBE+1u){bucket=k;break;}
+    }
+    assert(bucket<AZT_STATES);
+    ID3D12Resource *same[AZT_PROBE+1];unsigned n=0;
+    for(unsigned i=0;i<count&&n<AZT_PROBE+1u;++i)
+        if(azt_hashptr((UINT64)(uintptr_t)&many[i],AZT_STATES-1)==bucket){
+            same[n]=&many[i];*same[n++]=tex(1,1);
+        }
+    assert(n==AZT_PROBE+1u);
+    for(unsigned i=0;i<AZT_PROBE;++i){AztState *a=azt_state(same[i],1);assert(a);a->known=1;}
+    assert(!azt_state(same[AZT_PROBE],1)&&azt_incomplete);
+    res_destroy(same[3]);assert(!azt_state(same[3],0));
+    assert(azt_state(same[AZT_PROBE-1],0)->known);
+    assert(azt_state(same[AZT_PROBE],1));
+    assert(azt_state(same[AZT_PROBE-1],0)->known&&azt_incomplete);
+    for(unsigned i=0;i<n;++i)res_destroy(same[i]);
+    free(many);res_destroy(&scene);res_destroy(&output);
+    puts("PASS: metadata propagation, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision limit and tombstones (host doubles)");return 0;
 }

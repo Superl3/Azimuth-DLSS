@@ -12,7 +12,27 @@
 typedef unsigned UINT;typedef uint32_t DWORD;typedef uint64_t UINT64;typedef uintptr_t SIZE_T;typedef long LONG;typedef unsigned char BYTE;
 typedef int HRESULT;typedef int DXGI_FORMAT;typedef unsigned D3D12_DESCRIPTOR_HEAP_TYPE;typedef unsigned D3D12_RESOURCE_STATES;typedef const void *REFIID;typedef const void *LPCVOID;typedef void *HMODULE;
 #define WINAPI
+#define STDMETHODCALLTYPE
+typedef uint32_t ULONG;
+typedef int64_t LONG64;
+typedef struct {LONG64 QuadPart;} LARGE_INTEGER;
+typedef struct {uint32_t a;uint16_t b,c;unsigned char d[8];} GUID;
+typedef struct IUnknown IUnknown;
+typedef struct {HRESULT (*QueryInterface)(IUnknown *,REFIID,void **);ULONG (*AddRef)(IUnknown *);ULONG (*Release)(IUnknown *);} IUnknownVtbl;
+struct IUnknown{IUnknownVtbl *lpVtbl;};
+#define S_OK 0
+#define E_POINTER ((HRESULT)0x80004003u)
+#define E_NOINTERFACE ((HRESULT)0x80004002u)
+#define DXGI_ERROR_NOT_FOUND ((HRESULT)0x887a0002u)
 #define FAILED(hr) ((hr)<0)
+#define SUCCEEDED(hr) ((hr)>=0)
+static LONG InterlockedIncrement(volatile LONG *p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
+static LONG InterlockedDecrement(volatile LONG *p){return __atomic_sub_fetch(p,1,__ATOMIC_SEQ_CST);}
+static LONG InterlockedCompareExchange(volatile LONG *p,LONG desired,LONG expected){__atomic_compare_exchange_n(p,&expected,desired,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return expected;}
+static LONG InterlockedExchange(volatile LONG *p,LONG v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
+static LONG64 InterlockedIncrement64(volatile LONG64 *p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
+static LONG64 InterlockedCompareExchange64(volatile LONG64 *p,LONG64 desired,LONG64 expected){__atomic_compare_exchange_n(p,&expected,desired,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return expected;}
+static int QueryPerformanceCounter(LARGE_INTEGER *p){static volatile LONG64 seq;p->QuadPart=InterlockedIncrement64(&seq);return 1;}
 #define SRWLOCK_INIT 0
 #define SRWLOCK int
 #define AcquireSRWLockExclusive(x) ((void)(x))
@@ -67,8 +87,8 @@ typedef struct ID3D12DescriptorHeap ID3D12DescriptorHeap;
 typedef struct {void (*GetCPUDescriptorHandleForHeapStart)(ID3D12DescriptorHeap *,D3D12_CPU_DESCRIPTOR_HANDLE *);void (*GetGPUDescriptorHandleForHeapStart)(ID3D12DescriptorHeap *,D3D12_GPU_DESCRIPTOR_HANDLE *);} StubHeapVtbl;
 struct ID3D12DescriptorHeap{StubHeapVtbl *lpVtbl;SIZE_T cpu;UINT64 gpu;};
 typedef struct ID3D12Resource ID3D12Resource;
-typedef struct {void (*GetDesc)(ID3D12Resource *,D3D12_RESOURCE_DESC *);}StubResVtbl;
-struct ID3D12Resource{StubResVtbl *lpVtbl;D3D12_RESOURCE_DESC desc;};
+typedef struct {void (*GetDesc)(ID3D12Resource *,D3D12_RESOURCE_DESC *);HRESULT (*GetPrivateData)(ID3D12Resource *,const GUID *,UINT *,void *);HRESULT (*SetPrivateDataInterface)(ID3D12Resource *,const GUID *,const IUnknown *);}StubResVtbl;
+struct ID3D12Resource{StubResVtbl *lpVtbl;D3D12_RESOURCE_DESC desc;IUnknown *private_interface;};
 typedef struct{int dummy;}ID3D12RootSignature,ID3D12PipelineState,ID3D12GraphicsCommandList,ID3D12CommandQueue,ID3D12Device;
 #define ID3D12Device_GetDescriptorHandleIncrementSize(dev,type) ((void)(dev),(void)(type),32u)
 typedef struct {UINT RangeType,NumDescriptors,BaseShaderRegister,RegisterSpace,OffsetInDescriptorsFromTableStart;}D3D12_DESCRIPTOR_RANGE,D3D12_DESCRIPTOR_RANGE1;

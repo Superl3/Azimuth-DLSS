@@ -47,7 +47,7 @@ static void STDMETHODCALLTYPE trace_ClearRenderTargetView(ID3D12GraphicsCommandL
     AcquireSRWLockExclusive(&azt_lock);
     AztDesc *d=azt_slot(azt_heap_for_cpu(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),h.ptr,0);
     ID3D12Resource *res=d?d->res:NULL;const ViewEntry *live=view_find(h.ptr);
-    AztState *st=res?azt_state(res,0):NULL;
+    AztState *st=azt_state_for_desc(d);
     int verified=azvis_observing()&&s&&s->trace_watch_active&&!n&&rgba&&d&&d->simple&&
         d->format==DXGI_FORMAT_R10G10B10A2_UNORM&&azrp_match_output(azrp_profile,d->desc.Width,d->desc.Height)&&
         d->desc.DepthOrArraySize==1&&d->desc.MipLevels==1&&d->desc.SampleDesc.Count==1&&
