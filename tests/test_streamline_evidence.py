@@ -69,6 +69,24 @@ class NonblockingContract(unittest.TestCase):
         self.assertIn("submitted_input_ready(present_queue.Get(),p->core.fence,p->core.queue)",bridge)
         self.assertIn("submitted_input_ready(present_queue.Get(),p->final.fence,p->final.queue)",bridge)
         self.assertIn("if(!p->camera.fence.done())",bridge)
+    def test_swapchain_observation_lock_boundary(self):
+        root=Path(__file__).resolve().parents[1]
+        bridge=(root/"bridge/streamline_live.cpp").read_text()
+        output=(root/"bridge/streamline_owned_output.inl").read_text()
+        refresh=bridge.split("bool refresh_chain(",1)[1].split("\n}",1)[0]
+        self.assertIn("metadata_depth!=1",refresh)
+        self.assertIn("azchain::observe_unlocked(g,metadata_depth",refresh)
+        self.assertIn("chain_current(q.stamp)",refresh)
+        self.assertIn("q.chain.Get()!=chain_interface",refresh)
+        self.assertIn("q.physical_requested=verify_physical_output&&physical_generation!=generation",refresh)
+        self.assertNotIn("->GetBuffer(",output)
+        self.assertNotIn("->GetDesc1(",output)
+        self.assertNotIn("->QueryInterface(",output)
+        before=bridge.split("azslBeforePresent(",1)[1].split("azslAfterPresent(",1)[0]
+        self.assertLess(before.index("ChainQuery chain_query"),before.index("TraceGuard g"))
+        self.assertIn('off("chain_query_invalid")',before)
+        self.assertNotIn("->GetBuffer(",before)
+        self.assertNotIn("->GetDesc1(",before)
     def test_controls_do_not_arm_fg(self):
         root=Path(__file__).resolve().parents[1]
         bridge=(root/"bridge/streamline_live.cpp").read_text()

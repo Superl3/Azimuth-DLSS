@@ -934,7 +934,7 @@ bool refresh_chain(IDXGISwapChain1 *sc,TraceGuard &g,ChainQuery &q,bool current,
         lock_event("chain_query","reject_nested_or_transition",call);return false;
     }
     q.stamp=chain_stamp();q.full=!chain_cached;q.cached_uav=uav_probe;
-    q.physical_requested=trace_physical_transfer&&physical_generation!=generation;
+    q.physical_requested=verify_physical_output&&physical_generation!=generation;
     if(!azchain::observe_unlocked(g,metadata_depth,[&]{query_chain(sc,q,current,call);}))return false;
     if(!chain_current(q.stamp)){
         log("FG CHAIN_QUERY_REJECT call=%llu reason=stale_stamp capturedGeneration=%llu generation=%llu capturedRevision=%llu revision=%llu qpc=%lld",
