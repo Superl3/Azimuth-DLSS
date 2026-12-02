@@ -717,7 +717,7 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination,
            !oldest->reset&&oldest->owned_source&&oldest->owned_color&&
            d13_stage_done(oldest->camera)&&d13_stage_done(oldest->core)&&
            oldest->final.record&&oldest->final.submitted&&oldest->final.fence&&
-           oldest->final.fence.f->GetCompletedValue()<oldest->final.fence.value){
+           azfg::submitted_pending(true,oldest->final.fence.f->GetCompletedValue(),oldest->final.fence.value)){
             pending_final=oldest->resolve;
         }
         log("FG DEFERRED_PENDING generation=%llu call=%llu index=%u destination=%llu pending=%u oldestResolve=%llu cameraDone=%d coreDone=%d finalDone=%d qpc=%lld",
