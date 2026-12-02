@@ -5,6 +5,7 @@
 #include "postfx_candidate_policy.h"
 #define AZPV_GROUPS AZPV_CAPTURE_COUNT
 #define AZPV_SHOTS 18
+#include "fh2_aux_final_policy.h"
 #define AZPV_LIVE 4
 #define AZPV_TOTAL (AZPV_GROUPS+AZPV_LIVE)
 #define AZPV_BATCHES (AZPV_TOTAL * 4)
@@ -386,7 +387,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     ID3D12Resource *target=NULL,*input=NULL,*fg_observed_target=NULL;
     AzHdrContract hdr={0};
     uintptr_t identity=0;DWORD hash=0;unsigned long long resolve=0,generation=0,input_id=0,target_id=0;
-    unsigned missing=0,found=0;int known=0,recording_match=0,state_value=-1,observe_fg_final=0;
+    unsigned missing=0,found=0;int known=0,recording_match=0,state_value=-1,observe_fg_final=0,small_aux=0;
     UINT nr=s->num_rtv,nv=s->num_vp,ns=s->num_sc;
     /* Failure bits are diagnostic; no weaker resource-state inference. */
     AcquireSRWLockExclusive(&azt_lock);
@@ -416,6 +417,11 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                     fg_observed_target=t->res;ID3D12Resource_AddRef(fg_observed_target);
                 }
             }
+            small_aux=azvis_owned_session&&!azt_incomplete&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)&&
+                identity&&t&&t->simple&&t->life&&azt_life_live(t->life)&&
+                t->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&t->desc.DepthOrArraySize==1&&
+                t->desc.MipLevels==1&&t->desc.SampleDesc.Count==1&&!t->desc.SampleDesc.Quality&&
+                azfh2_small_final(t->desc.Width,t->desc.Height,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh);
             known=st&&st->known;
             if(st)state_value=(int)st->state;
             recording_match=st&&st->list==cl&&s->trace_recording_id&&st->recording==s->trace_recording_id;
@@ -430,11 +436,20 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                 }
             if(found!=1)missing|=64u;
             if(!missing){target=t->res;ID3D12Resource_AddRef(target);}
-            if(hash==0x577d52ef&&(azrp_profile.wide||azvis_hdr)&&azrp_sr_enabled)hdr=azhdr_inspect(cl,s,resolve,identity);
+            if(!small_aux&&hash==0x577d52ef&&(azrp_profile.wide||azvis_hdr)&&azrp_sr_enabled)hdr=azhdr_inspect(cl,s,resolve,identity);
         }
     }
     ReleaseSRWLockExclusive(&azt_lock);
     if(!hash)return;
+    if(small_aux){
+        /* Proven small offscreen target cannot consume the full scene Final.
+           Actual game draw/native write tracing already ran. */
+        static volatile LONG small_rows;
+        if(InterlockedIncrement(&small_rows)<=32)log_msg("SR AUX_FINAL_SKIP resolve=%llu target=%p identity=%llu recording=%llu missing=0x%x qpc=%lld",resolve,(void *)identity,target_id,s->trace_recording_id,missing,azvis_qpc());
+        if(fg_observed_target)ID3D12Resource_Release(fg_observed_target);
+        if(target)ID3D12Resource_Release(target);
+        return;
+    }
     int routed=0,matched_group=0;
     AcquireSRWLockExclusive(&azpv_lock);
     for(unsigned i=0;i<AZPV_TOTAL;++i){

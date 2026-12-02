@@ -29,6 +29,7 @@
 #include "streamline_queue_ready.h"
 #include "streamline_frame_contract.h"
 #include "streamline_menu_gate.h"
+#include "streamline_aux_final.h"
 #include "streamline_play_policy.h"
 #include "streamline_runtime_policy.h"
 #include "streamline_owned_preflight_policy.h"
@@ -183,10 +184,12 @@ uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
 bool menu_gate_enabled=false;
 azmenu::Gate menu_gate;
+azaux::Boundary aux_final;
 wchar_t menu_permit_path[1024]{};
 bool menu_permit_configured=false,menu_permit_logged=false;
 void menu_suspend(const char *reason,bool transition=false){
     if(!menu_gate_enabled)return;
+    aux_final.clear(generation);
     if(transition)menu_gate.invalidate_transition(generation,serial);
     else menu_gate.suspend(generation,serial);
     log("FG MENU_GATE_SUSPEND reason=%s generation=%llu cutPacket=%llu transitionPending=%d spanRequiredMs=%u qpc=%lld",
@@ -1382,7 +1385,7 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
         log("FG D6_FINAL_GAP resolve=%llu gameRecording=%llu cookie=%llu reason=native_list routed=%d missing=%u generation=%llu qpc=%lld",resolve,game_record,id,routed,missing,generation,qpc());return;
     }
     auto &r=record(n.Get());uint64_t packet=0;unsigned matches=0;
-    if(observe_deferred_output&&id&&r.known&&game_record){
+    if(observe_deferred_output&&id&&r.known&&game_record&&(!owned_play_mode||routed)){
         for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i){
             auto &pending=ring[i];
             if(!pending.id||pending.bad||pending.gen!=generation||pending.resolve>=resolve||pending.final.record)continue;
@@ -1405,7 +1408,14 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
             r.final_writes.size()<64&&p&&is_deferred_slot(*p)&&!p->bad&&!p->quarantined&&
             p->owned_source==id&&p->owned_color&&p->owned_color_initialized&&p->hud_initialized&&
             p->core_initialized&&p->camera.record&&p->core.record;
-        const bool accepted=menu_gate.native_final(generation,resolve,packet,qpc(),serial,valid);
+        // Known unrouted non-backbuffer Final candidates may be auxiliary.
+        // Keep all actual write markers below; D9 must still verify the
+        // real source transfer. Unknown identities fail immediately.
+        const bool deferred_aux=owned_play_mode&&!routed&&id&&!is_bb(id)&&r.known&&!r.submitted&&
+            game_record&&r.final_writes.size()<64&&aux_final.defer(generation,resolve,id);
+        const bool accepted=!deferred_aux&&menu_gate.native_final(generation,resolve,packet,qpc(),serial,valid);
+        if(owned_play_mode&&valid&&accepted)aux_final.accept(generation,resolve,id);
+        if(deferred_aux)log("FG AUX_FINAL_DEFER generation=%llu resolve=%llu cookie=%llu nativeRecording=%llu gameRecording=%llu missing=%u qpc=%lld",generation,resolve,id,r.id,game_record,missing,qpc());
         if(transition_trace)log("FG TRANSITION_FINAL generation=%llu resolve=%llu packet=%llu nativeRecording=%llu gameRecording=%llu routed=%d missing=%u packetMatches=%u known=%d submitted=%d finalCapacity=%d sourceMatch=%d colorReady=%d hudReady=%d coreReady=%d cameraRecord=%llu coreRecord=%llu valid=%d accepted=%d cutPacket=%llu nativeRun=%u readyRun=%u qpc=%lld",
             generation,resolve,packet,r.id,game_record,routed,missing,matches,r.known,r.submitted,r.final_writes.size()<64,
             p&&p->owned_source==id,p&&p->owned_color&&p->owned_color_initialized,p&&p->hud_initialized,p&&p->core_initialized,
@@ -1468,6 +1478,14 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         if(armed)off("user_runtime_paused");
         if(uav_probe)probe_poll_fences();
         d9_window(false);discard_deferred_pending();return 1;
+    }
+    // Before any owned output or SDK tag, resolve auxiliary observations.
+    // No accepted same-Resolve Final, same target or ambiguity => stop.
+    if(owned_play_mode&&menu_gate_enabled){
+        const auto aux=aux_final.consume(generation);
+        if(aux.auxiliary||aux.unresolved||aux.overflow)
+            log("FG AUX_FINAL_BOUNDARY generation=%llu call=%llu disjoint=%u unresolved=%u overflow=%d qpc=%lld",generation,call,aux.auxiliary,aux.unresolved,aux.overflow,qpc());
+        if(aux.unresolved||aux.overflow)menu_suspend("native_final_unresolved",true);
     }
     // A producer may have invalidated the history while DXGI was queried.
     if(menu_gate_enabled&&armed&&!menu_gate.active)off("owned_fg_native_final_gap");

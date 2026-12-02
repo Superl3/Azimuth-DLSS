@@ -1,4 +1,5 @@
 #include "streamline_menu_gate.h"
+#include "streamline_aux_final.h"
 #include "streamline_play_policy.h"
 #include "streamline_owned_preflight_policy.h"
 #include "owned_tag_policy.h"
@@ -8,6 +9,25 @@
 using azmenu::Id;using azmenu::Gate;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);return 1;}}while(false)
 int main(){
+    {
+        azaux::Boundary b;
+        CHECK(b.defer(3,100,11));b.accept(3,100,12);
+        auto r=b.consume(3);CHECK(r.auxiliary==1&&!r.unresolved&&!r.overflow);
+        b.accept(3,101,12);CHECK(b.defer(3,101,11));
+        r=b.consume(3);CHECK(r.auxiliary==1&&!r.unresolved);
+        CHECK(b.defer(3,102,12));b.accept(3,102,12);
+        r=b.consume(3);CHECK(r.unresolved==1&&!r.auxiliary);
+        CHECK(b.defer(3,103,11));b.accept(3,104,12);
+        r=b.consume(3);CHECK(r.unresolved==1);
+        CHECK(b.defer(3,105,11));b.accept(3,105,12);b.accept(3,105,13);
+        r=b.consume(3);CHECK(r.unresolved==1);
+        CHECK(b.defer(3,106,11));r=b.consume(3);CHECK(r.unresolved==1);
+        CHECK(b.defer(3,107,11));b.accept(3,107,12);
+        r=b.consume(4);CHECK(!r.auxiliary&&!r.unresolved);
+        CHECK(!b.defer(4,0,11)&&!b.defer(4,1,0));
+        for(unsigned i=0;i<16;++i)CHECK(b.defer(4,200+i,11));
+        CHECK(!b.defer(4,999,11));r=b.consume(4);CHECK(r.overflow&&r.unresolved==16);
+    }
     // Keep the original 100 ms policy regression as an explicit control.
     Gate g;g.configure(10000,8,200,100,200);g.suspend(3,100);
     // 30 ms producer cadence, candidates lag behind two frames.
