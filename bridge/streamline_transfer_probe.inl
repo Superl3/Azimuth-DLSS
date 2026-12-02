@@ -31,7 +31,7 @@ void probe_record_open(ID3D12GraphicsCommandList *cl,unsigned origin){
 HRESULT STDMETHODCALLTYPE probe_close(ID3D12GraphicsCommandList *cl){
     auto fn=original<decltype(&probe_close)>(cl,9);auto hr=fn(cl);
     if(SUCCEEDED(hr)){
-        std::lock_guard<std::recursive_mutex> g(lock);auto &r=record(cl);
+        std::lock_guard<MetadataMutex> g(lock);auto &r=record(cl);
         auto id=probe_private_id(cl,probe_list_guid,probe_list_serial);
         if(!r.probe_lifetime||r.probe_lifetime!=id)r.probe_open_seen=false;
         r.probe_lifetime=id;r.probe_close_seen=id!=0;r.probe_closed_ops=r.ops.size();r.probe_closed_writes=r.final_writes.size();
@@ -42,7 +42,7 @@ HRESULT STDMETHODCALLTYPE probe_create_list(ID3D12Device *d,UINT node,D3D12_COMM
     if(SUCCEEDED(hr)&&type==D3D12_COMMAND_LIST_TYPE_DIRECT&&out&&*out){
         ComPtr<ID3D12GraphicsCommandList> cl;
         if(SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&cl)))&&cl){
-            std::lock_guard<std::recursive_mutex> g(lock);probe_record_open(cl.Get(),1);
+            std::lock_guard<MetadataMutex> g(lock);probe_record_open(cl.Get(),1);
         }
     }return hr;
 }
@@ -111,26 +111,26 @@ void probe_copy_views(ID3D12Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE 
 }
 void STDMETHODCALLTYPE probe_srv(ID3D12Device *d,ID3D12Resource *r,const D3D12_SHADER_RESOURCE_VIEW_DESC *v,D3D12_CPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&probe_srv)>(d,18);fn(d,r,v,h);
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<MetadataMutex> g(lock);
     auto id=probe_view_identity(r);
     probe_set_view(h.ptr,{id,1,v?(unsigned)v->Format:(id?(unsigned)r->GetDesc().Format:0)});
 }
 void STDMETHODCALLTYPE probe_uav(ID3D12Device *d,ID3D12Resource *r,ID3D12Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *v,D3D12_CPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&probe_uav)>(d,19);fn(d,r,counter,v,h);
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<MetadataMutex> g(lock);
     auto id=probe_view_identity(r);
     probe_set_view(h.ptr,{id,2,v?(unsigned)v->Format:(id?(unsigned)r->GetDesc().Format:0)});
 }
 void STDMETHODCALLTYPE probe_cbv(ID3D12Device *d,const D3D12_CONSTANT_BUFFER_VIEW_DESC *v,D3D12_CPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&probe_cbv)>(d,17);fn(d,v,h);
-    std::lock_guard<std::recursive_mutex> g(lock);probe_views.erase(h.ptr);
+    std::lock_guard<MetadataMutex> g(lock);probe_views.erase(h.ptr);
 }
 HRESULT STDMETHODCALLTYPE probe_heap(ID3D12Device *d,const D3D12_DESCRIPTOR_HEAP_DESC *desc,REFIID iid,void **out){
     auto fn=original<decltype(&probe_heap)>(d,14);auto hr=fn(d,desc,iid,out);
     if(SUCCEEDED(hr)&&desc&&desc->Type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&out&&*out){
         ComPtr<ID3D12DescriptorHeap> h;if(SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&h)))&&h){
             auto start=h->GetCPUDescriptorHandleForHeapStart().ptr;auto inc=d->GetDescriptorHandleIncrementSize(desc->Type);
-            std::lock_guard<std::recursive_mutex> g(lock);
+            std::lock_guard<MetadataMutex> g(lock);
             // Drop tracked slots in a newly allocated/reused heap address range.
             uint64_t bytes=uint64_t(desc->NumDescriptors)*inc;
             for(auto it=probe_views.begin();it!=probe_views.end();){
@@ -167,7 +167,7 @@ HRESULT STDMETHODCALLTYPE probe_root(ID3D12Device *d,UINT node,const void *blob,
                 if(v&&v->Version==D3D_ROOT_SIGNATURE_VERSION_1_0)probe_parse_root(info,v->Desc_1_0);
                 else if(v&&v->Version==D3D_ROOT_SIGNATURE_VERSION_1_1)probe_parse_root(info,v->Desc_1_1);
             }
-            std::lock_guard<std::recursive_mutex> g(lock);
+            std::lock_guard<MetadataMutex> g(lock);
             if(probe_roots.size()<4096||probe_roots.count(reinterpret_cast<uintptr_t>(root.Get())))
                 probe_roots[reinterpret_cast<uintptr_t>(root.Get())]=std::move(info);
         }
@@ -175,7 +175,7 @@ HRESULT STDMETHODCALLTYPE probe_root(ID3D12Device *d,UINT node,const void *blob,
 }
 void STDMETHODCALLTYPE probe_pso(ID3D12GraphicsCommandList *cl,ID3D12PipelineState *p){
     auto fn=original<decltype(&probe_pso)>(cl,25);
-    {std::lock_guard<std::recursive_mutex> g(lock);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}fn(cl,p);
+    {std::lock_guard<MetadataMutex> g(lock);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}fn(cl,p);
 }
 void STDMETHODCALLTYPE probe_heaps(ID3D12GraphicsCommandList *cl,UINT n,ID3D12DescriptorHeap *const *hs){
     auto fn=original<decltype(&probe_heaps)>(cl,28);
@@ -186,25 +186,25 @@ void STDMETHODCALLTYPE probe_heaps(ID3D12GraphicsCommandList *cl,UINT n,ID3D12De
             heap={hs[i]->GetCPUDescriptorHandleForHeapStart().ptr,hs[i]->GetGPUDescriptorHandleForHeapStart().ptr,d.NumDescriptors,device->GetDescriptorHandleIncrementSize(d.Type)};
         }
     }
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &p=record(cl).probe;
+    {std::lock_guard<MetadataMutex> g(lock);auto &p=record(cl).probe;
      if(p.heap.cpu!=heap.cpu||p.heap.gpu!=heap.gpu||p.heap.count!=heap.count||p.heap.inc!=heap.inc){p.graphics={};p.compute={};}p.heap=heap;}
     fn(cl,n,hs);
 }
 void STDMETHODCALLTYPE probe_groot(ID3D12GraphicsCommandList *cl,ID3D12RootSignature *root){
     auto fn=original<decltype(&probe_groot)>(cl,30);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &p=record(cl).probe;auto id=reinterpret_cast<uintptr_t>(root);if(p.graphics_root!=id)p.graphics={};p.graphics_root=id;}fn(cl,root);
+    {std::lock_guard<MetadataMutex> g(lock);auto &p=record(cl).probe;auto id=reinterpret_cast<uintptr_t>(root);if(p.graphics_root!=id)p.graphics={};p.graphics_root=id;}fn(cl,root);
 }
 void STDMETHODCALLTYPE probe_croot(ID3D12GraphicsCommandList *cl,ID3D12RootSignature *root){
     auto fn=original<decltype(&probe_croot)>(cl,29);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &p=record(cl).probe;auto id=reinterpret_cast<uintptr_t>(root);if(p.compute_root!=id)p.compute={};p.compute_root=id;}fn(cl,root);
+    {std::lock_guard<MetadataMutex> g(lock);auto &p=record(cl).probe;auto id=reinterpret_cast<uintptr_t>(root);if(p.compute_root!=id)p.compute={};p.compute_root=id;}fn(cl,root);
 }
 void STDMETHODCALLTYPE probe_gtable(ID3D12GraphicsCommandList *cl,UINT i,D3D12_GPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&probe_gtable)>(cl,32);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &p=record(cl).probe;if(i<p.graphics.size())p.graphics[i]=h.ptr;}fn(cl,i,h);
+    {std::lock_guard<MetadataMutex> g(lock);auto &p=record(cl).probe;if(i<p.graphics.size())p.graphics[i]=h.ptr;}fn(cl,i,h);
 }
 void STDMETHODCALLTYPE probe_ctable(ID3D12GraphicsCommandList *cl,UINT i,D3D12_GPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&probe_ctable)>(cl,31);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &p=record(cl).probe;if(i<p.compute.size())p.compute[i]=h.ptr;}fn(cl,i,h);
+    {std::lock_guard<MetadataMutex> g(lock);auto &p=record(cl).probe;if(i<p.compute.size())p.compute[i]=h.ptr;}fn(cl,i,h);
 }
 void probe_work(Record &r,const char *method,uint64_t dst,bool compute,unsigned a,unsigned b,unsigned c){
     if(!uav_probe||r.work.size()>=64)return;
@@ -245,7 +245,7 @@ void probe_work(Record &r,const char *method,uint64_t dst,bool compute,unsigned 
 }
 void STDMETHODCALLTYPE probe_dispatch(ID3D12GraphicsCommandList *cl,UINT a,UINT b,UINT c){
     auto fn=original<decltype(&probe_dispatch)>(cl,14);
-    {std::lock_guard<std::recursive_mutex> g(lock);if(uav_probe)probe_work(record(cl),"Dispatch",0,true,a,b,c);}fn(cl,a,b,c);
+    {std::lock_guard<MetadataMutex> g(lock);if(uav_probe)probe_work(record(cl),"Dispatch",0,true,a,b,c);}fn(cl,a,b,c);
 }
 uint64_t probe_log_record(ID3D12CommandQueue *q,ID3D12CommandList *cl,const Record &r,UINT list_index,uint64_t planned_submit,bool repeat,bool strict_record,uint64_t exec){
     const bool detail=azplay::detail(owned_play_compact,probe_submit_logs,probe_record_limit);
@@ -395,7 +395,7 @@ azfg::Transfer d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid
 HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_signal)>(q,14);
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
-    std::lock_guard<std::recursive_mutex> g(lock);
+    TraceGuard g("probe_signal");
     if(uav_probe&&gameplay_gate()){
         if(owned_play_mode&&!azplay::detail(owned_play_compact,probe_sync_logs,probe_sync_limit)){
             if(!probe_internal_signal&&hr==S_OK&&d9_window(true)){
@@ -412,7 +412,7 @@ HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT
 HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_wait)>(q,15);
     auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
-    std::lock_guard<std::recursive_mutex> g(lock);
+    TraceGuard g("probe_wait");
     if(uav_probe&&gameplay_gate()){
         if(owned_play_mode&&!azplay::detail(owned_play_compact,probe_sync_logs,probe_sync_limit)){
             if(q==present_queue.Get()&&hr==S_OK&&d9_window(true)){

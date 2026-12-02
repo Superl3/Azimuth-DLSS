@@ -11,29 +11,49 @@ struct PhysicalWriter {
 };
 std::array<PhysicalWriter,physical_buffer_capacity> physical_writers{};
 
-void observe_physical_buffers(IDXGISwapChain1 *managed_chain){
-    if(!trace_physical_transfer||physical_generation==generation)return;
+IDXGISwapChain1 *physical_identity=nullptr; // borrowed value only
+struct PhysicalQuery {
     ComPtr<IUnknown> native_chain;
-    ComPtr<IDXGISwapChain3> sc;
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    if(get_native(managed_chain,reinterpret_cast<void**>(native_chain.GetAddressOf()))!=sl::Result::eOk||
-       !native_chain||FAILED(native_chain.As(&sc))||FAILED(sc->GetDesc1(&desc))||
-       !desc.BufferCount||desc.BufferCount>physical_buffers.size()||desc.Width!=ow||desc.Height!=oh||
-       desc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)return;
+    ComPtr<IDXGISwapChain1> exact;
+    ComPtr<IDXGISwapChain3> chain;
+    std::array<ComPtr<ID3D12Resource>,physical_buffer_capacity> buffers;
     decltype(physical_buffers) observed{};
-    for(unsigned i=0;i<desc.BufferCount;++i){
-        ComPtr<ID3D12Resource> buffer;
-        if(FAILED(sc->GetBuffer(i,IID_PPV_ARGS(&buffer)))||!buffer||!rgb10_geometry(buffer->GetDesc())||
-           std::find(observed.begin(),observed.begin()+i,buffer.Get())!=observed.begin()+i)return;
-        observed[i]=buffer.Get();
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    bool valid=false;
+    // Retired queue references are moved here, released after metadata unlock.
+    decltype(physical_writers) retired_writers{};
+};
+void query_physical_buffers(IDXGISwapChain1 *managed_chain,PhysicalQuery &q,uint64_t call){
+    lock_event("physical_native","enter",call);
+    auto result=get_native(managed_chain,reinterpret_cast<void**>(q.native_chain.GetAddressOf()));
+    lock_event("physical_native","return",call,static_cast<HRESULT>(result));
+    if(result!=sl::Result::eOk||!q.native_chain||FAILED(q.native_chain.As(&q.exact))||
+       FAILED(q.exact.As(&q.chain)))return;
+    lock_event("physical_GetDesc1","enter",call);
+    auto hr=q.chain->GetDesc1(&q.desc);
+    lock_event("physical_GetDesc1","return",call,hr);
+    if(FAILED(hr)||!q.desc.BufferCount||q.desc.BufferCount>q.observed.size()||
+       q.desc.Width!=ow||q.desc.Height!=oh||q.desc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)return;
+    for(unsigned i=0;i<q.desc.BufferCount;++i){
+        lock_event("physical_GetBuffer","enter",call);
+        hr=q.chain->GetBuffer(i,IID_PPV_ARGS(&q.buffers[i]));
+        lock_event("physical_GetBuffer","return",call,hr);
+        auto *b=q.buffers[i].Get();
+        if(FAILED(hr)||!b||!rgb10_geometry(b->GetDesc())||
+           std::find(q.observed.begin(),q.observed.begin()+i,b)!=q.observed.begin()+i)return;
+        q.observed[i]=b;
     }
-    physical_buffers=observed;
-    physical_writers={};
-    physical_generation=generation;
-    physical_executions=0;
-    for(unsigned i=0;i<desc.BufferCount;++i)
+    q.valid=true;
+}
+void publish_physical_buffers(PhysicalQuery &q){
+    if(!q.valid||physical_generation==generation)return;
+    physical_buffers=q.observed;
+    physical_writers.swap(q.retired_writers);
+    physical_identity=q.exact.Get();
+    physical_generation=generation;physical_executions=0;
+    for(unsigned i=0;i<q.desc.BufferCount;++i)
         log("FG PHYSICAL_BUFFER generation=%llu chain=%p index=%u resource=%p qpc=%lld",
-            generation,sc.Get(),i,observed[i],qpc());
+            generation,q.chain.Get(),i,q.observed[i],qpc());
 }
 
 void record_physical(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,ID3D12Resource *src,

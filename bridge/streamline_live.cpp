@@ -15,6 +15,7 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include <memory>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include "streamline_play_policy.h"
 #include "streamline_owned_preflight_policy.h"
 #include "owned_tag_policy.h"
+#include "streamline_chain_policy.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -49,7 +51,22 @@ template<class T> T *entry(HMODULE m,const char *n){return reinterpret_cast<T*>(
 template<class T> T *feature(PFun_slGetFeatureFunction *f,sl::Feature id,const char *n){
     void *v=nullptr;return f(id,n,v)==sl::Result::eOk?reinterpret_cast<T*>(v):nullptr;
 }
-std::recursive_mutex lock;
+// Track true recursion depth, not only the outer unique_lock object.
+// A callback re-entered from an SDK/D3D call must not unlock one level
+// and then perform a "lock-free" DXGI query while the outer level remains.
+thread_local unsigned metadata_depth=0;
+std::atomic<DWORD> metadata_owner{0};
+struct MetadataMutex {
+    std::recursive_mutex mutex;
+    void lock(){
+        mutex.lock();
+        if(!metadata_depth++)metadata_owner.store(GetCurrentThreadId(),std::memory_order_relaxed);
+    }
+    void unlock(){
+        if(!--metadata_depth)metadata_owner.store(0,std::memory_order_relaxed);
+        mutex.unlock();
+    }
+} lock;
 std::recursive_mutex submit_lock;
 std::array<std::recursive_mutex,32> queue_submit_locks;
 std::recursive_mutex &queue_submit_lock(ID3D12CommandQueue *queue){
@@ -58,6 +75,7 @@ std::recursive_mutex &queue_submit_lock(ID3D12CommandQueue *queue){
 // Only patch publication/original lookup. Never acquired across a native call.
 std::mutex patch_lock;
 FILE *logfile=nullptr;
+FILE *locklog=nullptr;
 bool owned_play_mode=false,owned_play_compact=false,transition_trace=false;
 unsigned owned_multiplier=2,owned_max_generated=0;
 uint64_t owned_caps_generation=0;
@@ -73,6 +91,21 @@ void log(const char *fmt,...){
     va_list a;va_start(a,fmt);std::vfprintf(logfile,fmt,a);va_end(a);
     std::fputc('\n',logfile);std::fflush(logfile);
 }
+// Separate diagnostic stream: never hold its FILE lock while acquiring metadata.
+void lock_event(const char *site,const char *phase,uint64_t call=0,HRESULT hr=E_PENDING){
+    if(!locklog)return;
+    std::fprintf(locklog,"LOCK site=%s phase=%s tid=%lu ownerTid=%lu depth=%u call=%llu hr=%08lx qpc=%lld\n",
+        site,phase,(unsigned long)GetCurrentThreadId(),(unsigned long)metadata_owner.load(std::memory_order_relaxed),metadata_depth,call,(unsigned long)hr,qpc());
+    std::fflush(locklog);
+}
+struct TraceGuard {
+    const char *site;uint64_t call;
+    std::unique_lock<MetadataMutex> g;
+    TraceGuard(const char *s,uint64_t c=0):site(s),call(c),g(lock,std::defer_lock){acquire();}
+    void acquire(){lock_event(site,"acquire",call);g.lock();lock_event(site,"acquired",call);}
+    void release(){lock_event(site,"release",call);g.unlock();lock_event(site,"released",call);}
+    ~TraceGuard(){if(g.owns_lock())release();}
+};
 bool env(const wchar_t *n){wchar_t s[2];return GetEnvironmentVariableW(n,s,2)==1&&s[0]==L'1';}
 void transition_clock(){
     if(!transition_trace)return;
@@ -109,7 +142,7 @@ PFun_slReflexSetOptions *reflex_options=nullptr;
 sl::DLSSGOptions options;
 bool initialized=false, enabled=false, armed=false, hdr=false, shape=false, fatal=false;
 bool owned_sdr_trial=false;
-bool chain_resizing=false,chain_color_changing=false;
+bool chain_resizing=false,chain_color_changing=false,chain_color_transition=false;
 unsigned chain_color_space=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 bool managed_color_ready(){
     return !chain_resizing&&!chain_color_changing&&
@@ -125,6 +158,19 @@ bool verify_owned_output=false,verify_physical_output=false;
 bool trace_physical_transfer=false,read_on_physical_writer=false;
 bool producer_ready(){return (probe_owned_enabled||observe_deferred_output)?uav_probe:((shape&&!probe_light_observe)||uav_probe);}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
+// Revision includes begin/end boundaries, even when no generation changes.
+uint64_t chain_revision=1;
+bool chain_cached=false;
+IDXGISwapChain3 *chain_interface=nullptr; // compare only; never dereference
+std::array<ID3D12Resource*,3> chain_resources{}; // value identities only
+azchain::Stamp chain_stamp(){return {reinterpret_cast<uintptr_t>(managed),generation,chain_revision};}
+bool chain_current(azchain::Stamp stamp){
+    return azchain::publishable(stamp,chain_stamp(),chain_resizing||chain_color_changing);
+}
+void invalidate_chain_cache(){
+    ++chain_revision;chain_cached=false;chain_interface=nullptr;chain_resources={};
+    shape=false;uav_probe=false;
+}
 uint64_t cookie_serial=0, recording_serial=0, submission_serial=0;
 uint32_t token_serial=0;
 bool menu_gate_enabled=false;
@@ -201,7 +247,9 @@ void off(const char *reason){
     // invalidation has already set the cutoff; do not move it again here.
     if(armed&&menu_gate_enabled&&menu_gate.active)menu_suspend(reason);
     if(armed&&set_options){options.mode=sl::DLSSGMode::eOff;
+        lock_event("sdk_off","enter");
         auto r=set_options(sl::ViewportHandle(0),options);
+        lock_event("sdk_off","return",0,static_cast<HRESULT>(r));
         log("FG OFF reason=%s result=%u generation=%llu qpc=%lld",reason,(unsigned)r,generation,qpc());
         if(r!=sl::Result::eOk)fatal=true;
     }
@@ -385,7 +433,7 @@ template<class T> bool hook(void *o,unsigned n,T fn){return patch(o,n,reinterpre
 #include "streamline_physical_transfer.inl"
 void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resource *d,ID3D12Resource *s){
     auto fn=original<decltype(&copy_resource)>(cl,17);
-    {std::lock_guard<std::recursive_mutex> g(lock);uint64_t dst=cookie(d),src=cookie(s);
+    {std::lock_guard<MetadataMutex> g(lock);uint64_t dst=cookie(d),src=cookie(s);
      record_physical(cl,d,s,"CopyResource");
      if(dst)add(cl,{src&&src!=dst?copy:invalid,dst,src,0,"CopyResource"});
      else if(auto probe=observed_cookie(d)){if(probe_final_write_enabled)probe_track_source(src);add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}}
@@ -393,7 +441,7 @@ void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resourc
 }
 void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *d,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *s,const D3D12_BOX *b){
     auto fn=original<decltype(&copy_region)>(cl,16);
-    {std::lock_guard<std::recursive_mutex> g(lock);
+    {std::lock_guard<MetadataMutex> g(lock);
      if(d&&s)record_physical(cl,d->pResource,s->pResource,"CopyTextureRegion",d->Type,s->Type,b!=nullptr);
      uint64_t dst=d?cookie(d->pResource):0,src=s?cookie(s->pResource):0;
      uint64_t probe=!dst&&d?observed_cookie(d->pResource):0;
@@ -406,15 +454,15 @@ void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEX
 }
 HRESULT STDMETHODCALLTYPE reset_list(ID3D12GraphicsCommandList *cl,ID3D12CommandAllocator *a,ID3D12PipelineState *p){
     auto fn=original<decltype(&reset_list)>(cl,10);auto hr=fn(cl,a,p);
-    if(SUCCEEDED(hr)){std::lock_guard<std::recursive_mutex> g(lock);retire(cl);probe_record_open(cl,2);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
+    if(SUCCEEDED(hr)){std::lock_guard<MetadataMutex> g(lock);retire(cl);probe_record_open(cl,2);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
 }
 void STDMETHODCALLTYPE clear_state(ID3D12GraphicsCommandList *cl,ID3D12PipelineState *p){
     auto fn=original<decltype(&clear_state)>(cl,11);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &r=record(cl);r.rt={};r.probe={};r.probe.pso=reinterpret_cast<uintptr_t>(p);}fn(cl,p);
+    {std::lock_guard<MetadataMutex> g(lock);auto &r=record(cl);r.rt={};r.probe={};r.probe.pso=reinterpret_cast<uintptr_t>(p);}fn(cl,p);
 }
 void STDMETHODCALLTYPE barriers(ID3D12GraphicsCommandList *cl,UINT n,const D3D12_RESOURCE_BARRIER *b){
     auto fn=original<decltype(&barriers)>(cl,26);
-    {std::lock_guard<std::recursive_mutex> g(lock);
+    {std::lock_guard<MetadataMutex> g(lock);
      for(UINT i=0;b&&i<n;++i){
         if(b[i].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
             record_physical(cl,b[i].Transition.pResource,nullptr,"Transition",
@@ -429,27 +477,27 @@ void STDMETHODCALLTYPE barriers(ID3D12GraphicsCommandList *cl,UINT n,const D3D12
 }
 void STDMETHODCALLTYPE create_rtv(ID3D12Device *d,ID3D12Resource *r,const D3D12_RENDER_TARGET_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&create_rtv)>(d,20);fn(d,r,desc,h);
-    std::lock_guard<std::recursive_mutex> g(lock);rtv_map[h.ptr]=write_cookie(r);
+    std::lock_guard<MetadataMutex> g(lock);rtv_map[h.ptr]=write_cookie(r);
 }
 void STDMETHODCALLTYPE copy_desc_simple(ID3D12Device *d,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){
     auto fn=original<decltype(&copy_desc_simple)>(d,24);fn(d,n,dst,src,type);
-    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<std::recursive_mutex> g(lock);probe_copy_views(d,1,&dst,&n,1,&src,&n);}return;}
+    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<MetadataMutex> g(lock);probe_copy_views(d,1,&dst,&n,1,&src,&n);}return;}
     if(type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV)return;
-    std::lock_guard<std::recursive_mutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type);
+    std::lock_guard<MetadataMutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type);
     for(UINT i=0;i<n;++i)rtv_map[dst.ptr+SIZE_T(i)*inc]=rtv_map[src.ptr+SIZE_T(i)*inc];
 }
 void STDMETHODCALLTYPE copy_desc(ID3D12Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *ds,const UINT *dn,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *ss,const UINT *sn,D3D12_DESCRIPTOR_HEAP_TYPE type){
     auto fn=original<decltype(&copy_desc)>(d,23);fn(d,nd,ds,dn,ns,ss,sn,type);
-    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<std::recursive_mutex> g(lock);probe_copy_views(d,nd,ds,dn,ns,ss,sn);}return;}
+    if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<MetadataMutex> g(lock);probe_copy_views(d,nd,ds,dn,ns,ss,sn);}return;}
     if(type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV)return;
-    std::lock_guard<std::recursive_mutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type),a=0,b=0;
+    std::lock_guard<MetadataMutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type),a=0,b=0;
     std::vector<uint64_t> values;
     for(UINT i=0;i<ns;++i)for(UINT j=0;j<(sn?sn[i]:1);++j)values.push_back(rtv_map[ss[i].ptr+SIZE_T(j)*inc]);
     for(UINT i=0;i<nd;++i)for(UINT j=0;j<(dn?dn[i]:1);++j){rtv_map[ds[i].ptr+SIZE_T(j)*inc]=a<values.size()?values[a]:0;++a;}
 }
 void STDMETHODCALLTYPE set_rt(ID3D12GraphicsCommandList *cl,UINT n,const D3D12_CPU_DESCRIPTOR_HANDLE *rt,BOOL contiguous,const D3D12_CPU_DESCRIPTOR_HANDLE *ds){
     auto fn=original<decltype(&set_rt)>(cl,46);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto &r=record(cl);r.rt={};
+    {std::lock_guard<MetadataMutex> g(lock);auto &r=record(cl);r.rt={};
      UINT inc=device?device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV):0;
      for(UINT i=0;rt&&i<n&&i<r.rt.size();++i){auto h=contiguous?rt[0].ptr+SIZE_T(i)*inc:rt[i].ptr;
         auto it=rtv_map.find(h);if(it!=rtv_map.end())r.rt[i]=it->second;}}
@@ -458,35 +506,35 @@ void STDMETHODCALLTYPE set_rt(ID3D12GraphicsCommandList *cl,UINT n,const D3D12_C
 void draw_writes(ID3D12GraphicsCommandList *cl,const char *method,unsigned a=0,unsigned b=0,unsigned c=0){auto &r=record(cl);for(auto id:r.rt){invalidate(cl,id,method,a,b,c);if(uav_probe&&!probe_light_observe&&is_bb(id))probe_work(r,method,id,false,a,b,c);}}
 void STDMETHODCALLTYPE draw(ID3D12GraphicsCommandList *cl,UINT a,UINT b,UINT c,UINT d){
     auto fn=original<decltype(&draw)>(cl,12);
-    {std::lock_guard<std::recursive_mutex> g(lock);draw_writes(cl,"DrawInstanced",a,b,c);}fn(cl,a,b,c,d);
+    {std::lock_guard<MetadataMutex> g(lock);draw_writes(cl,"DrawInstanced",a,b,c);}fn(cl,a,b,c,d);
 }
 void STDMETHODCALLTYPE draw_indexed(ID3D12GraphicsCommandList *cl,UINT a,UINT b,UINT c,INT d,UINT e){
     auto fn=original<decltype(&draw_indexed)>(cl,13);
-    {std::lock_guard<std::recursive_mutex> g(lock);draw_writes(cl,"DrawIndexedInstanced",a,b,c);}fn(cl,a,b,c,d,e);
+    {std::lock_guard<MetadataMutex> g(lock);draw_writes(cl,"DrawIndexedInstanced",a,b,c);}fn(cl,a,b,c,d,e);
 }
 void STDMETHODCALLTYPE clear_rtv(ID3D12GraphicsCommandList *cl,D3D12_CPU_DESCRIPTOR_HANDLE h,const FLOAT col[4],UINT n,const D3D12_RECT *r){
     auto fn=original<decltype(&clear_rtv)>(cl,48);
-    {std::lock_guard<std::recursive_mutex> g(lock);auto i=rtv_map.find(h.ptr);if(i!=rtv_map.end())invalidate(cl,i->second,"ClearRTV",n);}fn(cl,h,col,n,r);
+    {std::lock_guard<MetadataMutex> g(lock);auto i=rtv_map.find(h.ptr);if(i!=rtv_map.end())invalidate(cl,i->second,"ClearRTV",n);}fn(cl,h,col,n,r);
 }
 void STDMETHODCALLTYPE resolve_sub(ID3D12GraphicsCommandList *cl,ID3D12Resource *d,UINT di,ID3D12Resource *s,UINT si,DXGI_FORMAT f){
     auto fn=original<decltype(&resolve_sub)>(cl,19);
-    {std::lock_guard<std::recursive_mutex> g(lock);invalidate(cl,write_cookie(d),"ResolveSubresource",di,si,(unsigned)f);}fn(cl,d,di,s,si,f);
+    {std::lock_guard<MetadataMutex> g(lock);invalidate(cl,write_cookie(d),"ResolveSubresource",di,si,(unsigned)f);}fn(cl,d,di,s,si,f);
 }
 void STDMETHODCALLTYPE discard(ID3D12GraphicsCommandList *cl,ID3D12Resource *r,const D3D12_DISCARD_REGION *reg){
     auto fn=original<decltype(&discard)>(cl,51);
-    {std::lock_guard<std::recursive_mutex> g(lock);invalidate(cl,write_cookie(r),"DiscardResource");}fn(cl,r,reg);
+    {std::lock_guard<MetadataMutex> g(lock);invalidate(cl,write_cookie(r),"DiscardResource");}fn(cl,r,reg);
 }
 void STDMETHODCALLTYPE bundle(ID3D12GraphicsCommandList *cl,ID3D12GraphicsCommandList *b){
     auto fn=original<decltype(&bundle)>(cl,27);
-    {std::lock_guard<std::recursive_mutex> g(lock);draw_writes(cl,"ExecuteBundle");}fn(cl,b);
+    {std::lock_guard<MetadataMutex> g(lock);draw_writes(cl,"ExecuteBundle");}fn(cl,b);
 }
 void STDMETHODCALLTYPE clear_uav_u(ID3D12GraphicsCommandList *cl,D3D12_GPU_DESCRIPTOR_HANDLE g,D3D12_CPU_DESCRIPTOR_HANDLE c,ID3D12Resource *r,const UINT a[4],UINT n,const D3D12_RECT *rect){
     auto fn=original<decltype(&clear_uav_u)>(cl,49);
-    {std::lock_guard<std::recursive_mutex> l(lock);invalidate(cl,write_cookie(r),"ClearUAVUint",n);}fn(cl,g,c,r,a,n,rect);
+    {std::lock_guard<MetadataMutex> l(lock);invalidate(cl,write_cookie(r),"ClearUAVUint",n);}fn(cl,g,c,r,a,n,rect);
 }
 void STDMETHODCALLTYPE clear_uav_f(ID3D12GraphicsCommandList *cl,D3D12_GPU_DESCRIPTOR_HANDLE g,D3D12_CPU_DESCRIPTOR_HANDLE c,ID3D12Resource *r,const FLOAT a[4],UINT n,const D3D12_RECT *rect){
     auto fn=original<decltype(&clear_uav_f)>(cl,50);
-    {std::lock_guard<std::recursive_mutex> l(lock);invalidate(cl,write_cookie(r),"ClearUAVFloat",n);}fn(cl,g,c,r,a,n,rect);
+    {std::lock_guard<MetadataMutex> l(lock);invalidate(cl,write_cookie(r),"ClearUAVFloat",n);}fn(cl,g,c,r,a,n,rect);
 }
 bool hook_list(ID3D12GraphicsCommandList *cl){
     bool base=hook(cl,10,reset_list)&&hook(cl,11,clear_state)&&hook(cl,12,draw)&&hook(cl,13,draw_indexed)&&
@@ -553,7 +601,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     auto fn=original<decltype(&execute)>(q,10);
     std::lock_guard<std::recursive_mutex> order(submit_lock);
     std::lock_guard<std::recursive_mutex> queue_order(queue_submit_lock(q));
-    std::unique_lock<std::recursive_mutex> guard(lock);
+    std::unique_lock<MetadataMutex> guard(lock);
     if(q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT){guard.unlock();fn(q,n,ls);return;}
     std::vector<Record*> used;
     std::vector<std::pair<uint64_t,Op>> ops;
@@ -778,50 +826,141 @@ Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination,
         next->camera.fence.value,next->core.fence.value,next->final.fence.value,qpc());
     return next;
 }
-bool chain_info(IDXGISwapChain1 *sc){
-    if(sc!=managed)return false;ComPtr<IDXGISwapChain3> s;
-    // Called under lock. Limit detailed logging to the first eight checks
-    // of each generation (creation, resize, colorspace, and early Presents).
-    static uint64_t diagnostic_generation=0;
-    static unsigned diagnostic_checks=0;
-    if(diagnostic_generation!=generation){diagnostic_generation=generation;diagnostic_checks=0;}
-    bool trace=diagnostic_checks<8;
-    if(trace)++diagnostic_checks;
-    DXGI_SWAP_CHAIN_DESC1 d{};
-    HRESULT qi=sc->QueryInterface(IID_PPV_ARGS(&s));
-    HRESULT desc_hr=SUCCEEDED(qi)&&s?s->GetDesc1(&d):E_PENDING;
-    bool desc_ok=SUCCEEDED(qi)&&s&&SUCCEEDED(desc_hr)&&d.Width==ow&&d.Height==oh&&d.Format==DXGI_FORMAT_R10G10B10A2_UNORM&&d.BufferCount==3;
-    shape=desc_ok;
-    uav_probe=desc_ok;
-    bb={};probe_bb={};probe_view_bb={};
-    if(desc_ok)for(unsigned i=0;i<3;++i){
-        ComPtr<ID3D12Resource> b;CookieDiagnostic diag;
-        HRESULT buffer_hr=s->GetBuffer(i,IID_PPV_ARGS(&b));
-        if(SUCCEEDED(buffer_hr))bb[i]=cookie(b.Get(),trace?&diag:nullptr);
-        if(!bb[i])shape=false;
-        auto n=SUCCEEDED(buffer_hr)?native<ID3D12Resource>(b.Get()):ComPtr<ID3D12Resource>{};
-        bool observed=observed_uav_shape(b.Get())&&observed_uav_shape(n.Get());
-        CookieDiagnostic probe_diag;
-        if(observed)probe_bb[i]=identity_cookie(n.Get(),trace?&probe_diag:nullptr);
-        if(observed){if(!probe_light_observe)probe_view_bb[i]=probe_view_identity(n.Get());if(trace)log("FG TRANSFER_BUFFER generation=%llu index=%u cookie=%llu viewIdentity=%llu",generation,i,probe_bb[i],probe_view_bb[i]);}
-        if(!observed)uav_probe=false;
-        if(trace&&observed)log("FG PROBE_BUFFER generation=%llu check=%u index=%u native=%p cookie=%llu cookieRead=%d cookieReadHr=%08lx cookieWrite=%d cookieWriteHr=%08lx",
-            generation,diagnostic_checks,i,n.Get(),probe_bb[i],probe_diag.read_attempted,(unsigned long)probe_diag.read_hr,probe_diag.write_attempted,(unsigned long)probe_diag.write_hr);
-        if(trace){
-            D3D12_RESOURCE_DESC rd{};if(b)rd=b->GetDesc();
-            log("FG BUFFER_CHECK generation=%llu check=%u index=%u buffer=%p bufferHr=%08lx dimension=%u width=%llu height=%u array=%u mips=%u samples=%u format=%u flags=%u rgb10=%d cookieRead=%d cookieReadHr=%08lx cookieReadSize=%u cookieWrite=%d cookieWriteHr=%08lx cookie=%llu",
-                generation,diagnostic_checks,i,b.Get(),(unsigned long)buffer_hr,(unsigned)rd.Dimension,(unsigned long long)rd.Width,rd.Height,(unsigned)rd.DepthOrArraySize,(unsigned)rd.MipLevels,rd.SampleDesc.Count,(unsigned)rd.Format,(unsigned)rd.Flags,
-                diag.descriptor_ok,diag.read_attempted,(unsigned long)diag.read_hr,diag.read_size,diag.write_attempted,(unsigned long)diag.write_hr,(unsigned long long)bb[i]);
-        }
+// DXGI queries have no metadata lock. All temporary COM objects live in the
+// caller's query object, declared before TraceGuard, and are destroyed only
+// after that guard releases. No references survive the original Present.
+struct ChainQuery {
+    azchain::Stamp stamp{};
+    bool full=false,physical_requested=false,cached_uav=false;
+    HRESULT qi=E_PENDING,desc_hr=E_PENDING,buffer_hr=E_PENDING;
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    ComPtr<IDXGISwapChain3> chain;
+    std::array<ComPtr<ID3D12Resource>,3> wrapped,buffers;
+    std::array<D3D12_RESOURCE_DESC,3> wrapped_desc{},native_desc{};
+    unsigned index=UINT_MAX,recheck=UINT_MAX;
+    PhysicalQuery physical;
+    bool geometry()const{
+        return SUCCEEDED(qi)&&chain&&SUCCEEDED(desc_hr)&&desc.Width==ow&&desc.Height==oh&&
+            desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM&&desc.BufferCount==3;
     }
-    if(!uav_probe||shape){uav_probe=false;probe_bb={};probe_view_bb={};}
-    if(uav_probe)observe_physical_buffers(sc);
-    // No ambiguous virtual identity can participate in observation.
-    if(uav_probe&&(!probe_bb[0]||!probe_bb[1]||!probe_bb[2]||
-       probe_bb[0]==probe_bb[1]||probe_bb[0]==probe_bb[2]||probe_bb[1]==probe_bb[2]))probe_bb={};
-    if(trace)log("FG CHAIN_CHECK generation=%llu check=%u chain=%p qiHr=%08lx descHr=%08lx width=%u height=%u format=%u buffers=%u descOK=%d shape=%d uavProbe=%d qpc=%lld",
-        generation,diagnostic_checks,sc,(unsigned long)qi,(unsigned long)desc_hr,d.Width,d.Height,(unsigned)d.Format,d.BufferCount,desc_ok,shape,uav_probe,qpc());
-    return shape;
+};
+bool uav_desc(const D3D12_RESOURCE_DESC &d){
+    return rgb10_geometry(d)&&d.Flags==(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+}
+void query_chain(IDXGISwapChain1 *sc,ChainQuery &q,bool current,uint64_t call){
+    lock_event("managed_QI","enter",call);
+    q.qi=sc->QueryInterface(IID_PPV_ARGS(&q.chain));
+    lock_event("managed_QI","return",call,q.qi);
+    if(FAILED(q.qi)||!q.chain)return;
+    if(q.full){
+        lock_event("managed_GetDesc1","enter",call);
+        q.desc_hr=q.chain->GetDesc1(&q.desc);
+        lock_event("managed_GetDesc1","return",call,q.desc_hr);
+        if(!q.geometry())return;
+    }
+    if(current){
+        lock_event("managed_GetIndex","enter",call);
+        q.index=q.chain->GetCurrentBackBufferIndex();
+        lock_event("managed_GetIndex","return",call,S_OK);
+        if(q.index>=3)return;
+    }
+    bool uav=q.full||q.cached_uav;
+    for(unsigned i=0;i<3;++i){
+        if(!q.full&&(!current||i!=q.index))continue;
+        lock_event("managed_GetBuffer","enter",call);
+        auto hr=q.chain->GetBuffer(i,IID_PPV_ARGS(&q.wrapped[i]));
+        lock_event("managed_GetBuffer","return",call,hr);
+        if(i==q.index)q.buffer_hr=hr;
+        if(FAILED(hr)||!q.wrapped[i]){uav=false;continue;}
+        q.wrapped_desc[i]=q.wrapped[i]->GetDesc();
+        q.buffers[i]=native<ID3D12Resource>(q.wrapped[i].Get());
+        if(q.buffers[i])q.native_desc[i]=q.buffers[i]->GetDesc();
+        uav=uav&&uav_desc(q.wrapped_desc[i])&&uav_desc(q.native_desc[i]);
+    }
+    if(uav&&q.physical_requested)query_physical_buffers(sc,q.physical,call);
+    if(current){
+        lock_event("managed_GetIndex_recheck","enter",call);
+        q.recheck=q.chain->GetCurrentBackBufferIndex();
+        lock_event("managed_GetIndex_recheck","return",call,S_OK);
+    }
+}
+// Called under metadata lock; only native D3D12 resource private-data
+// registration is performed here, not any swapchain or Streamline call.
+bool publish_chain(ChainQuery &q){
+    if(!chain_current(q.stamp))return false;
+    if(q.full&&!chain_cached){
+        shape=uav_probe=q.geometry();bb={};probe_bb={};probe_view_bb={};chain_resources={};
+        if(q.geometry())for(unsigned i=0;i<3;++i){
+            auto *b=q.wrapped[i].Get();auto *n=q.buffers[i].Get();
+            CookieDiagnostic diag;
+            bb[i]=cookie(b,&diag);
+            if(!bb[i])shape=false;
+            const bool observed=uav_desc(q.wrapped_desc[i])&&uav_desc(q.native_desc[i])&&n;
+            CookieDiagnostic probe_diag;
+            if(observed){
+                probe_bb[i]=identity_cookie(n,&probe_diag);
+                if(!probe_light_observe)probe_view_bb[i]=probe_view_identity(n);
+                log("FG TRANSFER_BUFFER generation=%llu index=%u cookie=%llu viewIdentity=%llu",generation,i,probe_bb[i],probe_view_bb[i]);
+                log("FG PROBE_BUFFER generation=%llu check=1 index=%u native=%p cookie=%llu cookieRead=%d cookieReadHr=%08lx cookieWrite=%d cookieWriteHr=%08lx",
+                    generation,i,n,probe_bb[i],probe_diag.read_attempted,(unsigned long)probe_diag.read_hr,probe_diag.write_attempted,(unsigned long)probe_diag.write_hr);
+            }else uav_probe=false;
+            chain_resources[i]=n;
+            const auto &rd=q.wrapped_desc[i];
+            log("FG BUFFER_CHECK generation=%llu check=1 index=%u buffer=%p bufferHr=%08lx dimension=%u width=%llu height=%u array=%u mips=%u samples=%u format=%u flags=%u rgb10=%d cookieRead=%d cookieReadHr=%08lx cookieReadSize=%u cookieWrite=%d cookieWriteHr=%08lx cookie=%llu",
+                generation,i,b,(unsigned long)(b?S_OK:E_FAIL),(unsigned)rd.Dimension,(unsigned long long)rd.Width,rd.Height,(unsigned)rd.DepthOrArraySize,(unsigned)rd.MipLevels,rd.SampleDesc.Count,(unsigned)rd.Format,(unsigned)rd.Flags,
+                diag.descriptor_ok,diag.read_attempted,(unsigned long)diag.read_hr,diag.read_size,diag.write_attempted,(unsigned long)diag.write_hr,bb[i]);
+        }
+        if(!uav_probe||shape){uav_probe=false;probe_bb={};probe_view_bb={};}
+        if(uav_probe&&(!probe_bb[0]||!probe_bb[1]||!probe_bb[2]||
+            probe_bb[0]==probe_bb[1]||probe_bb[0]==probe_bb[2]||probe_bb[1]==probe_bb[2]))probe_bb={};
+        // Require full native resource identity in addition to the old
+        // shape/cookie checks. Physical discovery may retry independently;
+        // its absence never allows FG preflight.
+        bool distinct=true;
+        for(unsigned i=0;i<3;++i)
+            if(!chain_resources[i]||std::find(chain_resources.begin(),chain_resources.begin()+i,chain_resources[i])!=chain_resources.begin()+i)distinct=false;
+        if(shape&&(bb[0]==bb[1]||bb[0]==bb[2]||bb[1]==bb[2]))shape=false;
+        chain_cached=distinct&&(shape||(uav_probe&&probe_bb[0]&&probe_bb[1]&&probe_bb[2]));
+        chain_interface=chain_cached?q.chain.Get():nullptr;
+        if(!chain_cached){shape=false;uav_probe=false;bb={};probe_bb={};probe_view_bb={};chain_resources={};}
+        log("FG CHAIN_CHECK generation=%llu check=1 chain=%p qiHr=%08lx descHr=%08lx width=%u height=%u format=%u buffers=%u descOK=%d shape=%d uavProbe=%d revision=%llu cached=%d qpc=%lld",
+            generation,managed,(unsigned long)q.qi,(unsigned long)q.desc_hr,q.desc.Width,q.desc.Height,(unsigned)q.desc.Format,q.desc.BufferCount,q.geometry(),shape,uav_probe,chain_revision,chain_cached,qpc());
+    }
+    if(chain_cached&&uav_probe&&q.physical_requested)publish_physical_buffers(q.physical);
+    return chain_cached;
+}
+bool refresh_chain(IDXGISwapChain1 *sc,TraceGuard &g,ChainQuery &q,bool current,uint64_t call=0){
+    if(sc!=managed||chain_resizing||chain_color_changing||metadata_depth!=1){
+        lock_event("chain_query","reject_nested_or_transition",call);return false;
+    }
+    q.stamp=chain_stamp();q.full=!chain_cached;q.cached_uav=uav_probe;
+    q.physical_requested=trace_physical_transfer&&physical_generation!=generation;
+    if(!azchain::observe_unlocked(g,metadata_depth,[&]{query_chain(sc,q,current,call);}))return false;
+    if(!chain_current(q.stamp)){
+        log("FG CHAIN_QUERY_REJECT call=%llu reason=stale_stamp capturedGeneration=%llu generation=%llu capturedRevision=%llu revision=%llu qpc=%lld",
+            call,q.stamp.generation,generation,q.stamp.revision,chain_revision,qpc());
+        return false;
+    }
+    if(!publish_chain(q)||q.chain.Get()!=chain_interface)return false;
+    if(!current)return true;
+    if(q.index>=3||!q.buffers[q.index]||!q.wrapped[q.index]||FAILED(q.buffer_hr))return false;
+    const auto i=q.index;
+    auto *n=q.buffers[i].Get();
+    uint64_t seen=0;UINT size=sizeof(seen);
+    // Read existing cookie only. Never assign a fresh identity to bless a
+    // changed buffer on the steady-state Present path.
+    auto *cookie_resource=uav_probe?n:q.wrapped[i].Get();
+    if(FAILED(cookie_resource->GetPrivateData(cookie_guid,&size,&seen))||size!=sizeof(seen))seen=0;
+    const bool matches=azchain::current_buffer(i,q.recheck,3,reinterpret_cast<uintptr_t>(n),
+        reinterpret_cast<uintptr_t>(chain_resources[i]),seen,uav_probe?probe_bb[i]:bb[i])&&
+        (uav_probe?uav_desc(q.native_desc[i]):rgb10_geometry(q.wrapped_desc[i]));
+    if(!matches){
+        // A buffer change without a known resize/color boundary is not
+        // silently re-registered in the old generation.
+        log("FG CHAIN_QUERY_REJECT call=%llu reason=current_buffer generation=%llu revision=%llu index=%u recheck=%u expected=%p actual=%p cookie=%llu qpc=%lld",
+            call,generation,chain_revision,i,q.recheck,chain_resources[i],n,seen,qpc());
+    }
+    return matches;
 }
 #include "streamline_camera.inl"
 struct Active {uint64_t packet=0,call=0,gen=0;uint32_t index=0;bool reset=false;};
@@ -875,7 +1014,10 @@ bool prepare_owned_frame(Packet &p,const azfg::Transfer &transfer,uint64_t call,
 }
 bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call,sl::Constants &camera){
     const bool reset=!armed;
-    if(new_token(p.token,&(++token_serial))!=sl::Result::eOk||!p.token){
+    lock_event("sdk_new_token","enter",call);
+    const auto token_result=new_token(p.token,&(++token_serial));
+    lock_event("sdk_new_token","return",call,static_cast<HRESULT>(token_result));
+    if(token_result!=sl::Result::eOk||!p.token){
         log("FG OWNED_FG_REJECT call=%llu generation=%llu packet=%llu resolve=%llu reason=sdk_token retryable=0 sdkAttempted=1 qpc=%lld",
             call,p.gen,p.id,p.resolve,qpc());
         return false;
@@ -890,19 +1032,23 @@ bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uin
         {&mv,sl::kBufferTypeMotionVectors,sl::eValidUntilPresent,&render},
         {&hud,sl::kBufferTypeHUDLessColor,sl::eValidUntilPresent,&full},
         {nullptr,sl::kBufferTypeBackbuffer,sl::eValidUntilPresent,&full}};
+    lock_event("sdk_tag","enter",call);
     auto result=set_constants(camera,*p.token,vp);
     if(result==sl::Result::eOk){
         p.tagged=true;
         result=set_tag(*p.token,vp,tags,_countof(tags),nullptr);
     }
     if(result==sl::Result::eOk)result=marker(sl::PCLMarker::ePresentStart,*p.token);
+    lock_event("sdk_tag","return",call,static_cast<HRESULT>(result));
     if(result==sl::Result::eOk&&!armed){
         options.numFramesToGenerate=azplay::generated(owned_multiplier);
         options.mode=sl::DLSSGMode::eOn;
         log("FG MFG_REQUEST multiplier=%u generated=%u sdkMaxGenerated=%u capabilityKnown=%d generation=%llu qpc=%lld",
             owned_multiplier,options.numFramesToGenerate,owned_max_generated,
             owned_caps_known&&owned_caps_generation==generation,generation,qpc());
+        lock_event("sdk_on","enter",call);
         result=set_options(vp,options);
+        lock_event("sdk_on","return",call,static_cast<HRESULT>(result));
         armed=result==sl::Result::eOk;
         if(!armed){
             options.mode=sl::DLSSGMode::eOff;
@@ -925,7 +1071,8 @@ bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uin
 }
 }
 AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnknown *queue_arg,HWND window,const DXGI_SWAP_CHAIN_DESC1 *desc,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs,IDXGIOutput *out,IDXGISwapChain1 **result){
-    std::lock_guard<std::recursive_mutex> guard(lock);
+    ChainQuery chain_query;
+    TraceGuard guard("create_chain");
     if(!factory||!queue_arg||!desc||!result||managed)return E_INVALIDARG;
     *result=nullptr;
     auto q=native<ID3D12CommandQueue>(queue_arg);
@@ -942,6 +1089,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     native_gameplay_gate=owned_play_mode&&env(L"FH2_OWNED_SESSION")&&env(L"FH2_OWNED_NATIVE_READY");
     owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
     if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)logfile=_wfsopen(path,L"wt",_SH_DENYWR);
+    if(transition_trace&&swprintf_s(path,L"%s\\fg-lock.log",logs)>=0)locklog=_wfsopen(path,L"wt",_SH_DENYWR);
     transition_clock();
     auto init=entry<PFun_slInit>(m,"slInit");auto supported=entry<PFun_slIsFeatureSupported>(m,"slIsFeatureSupported");
     auto set_device=entry<PFun_slSetD3DDevice>(m,"slSetD3DDevice");auto get_fn=entry<PFun_slGetFeatureFunction>(m,"slGetFeatureFunction");
@@ -1042,55 +1190,77 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     log("FG D61_CONFIG finalWrite=%d liveListRead=%d cpuFenceHook=0",probe_final_write_enabled,probe_live_list_read_enabled);
     log("FG D8_CONFIG managedOnly=%d lightObserve=%d timeline=%d nonblocking=1",probe_managed_only,probe_light_observe,probe_timeline_enabled);
     initialized=!probe_managed_only&&ensure_hooks();if(!initialized)enabled=false;
-    if(!probe_managed_only)chain_info(managed);
+    if(!probe_managed_only)refresh_chain(managed,guard,chain_query,false);
     log("FG OWNER managed=%p physical=%p queue=%p device=%p hooks=%d requested=%d generation=%llu",managed,base.Get(),present_queue.Get(),device.Get(),initialized,enabled,generation);
-    *result=sc.Detach();return S_OK;
+    *result=sc.Detach();
+    // On success, release factory/native/creation references outside the
+    // sidecar metadata lock as well as the query-local references.
+    guard.release();return S_OK;
 }
 AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
     if(!wrapper)return;
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<MetadataMutex> g(lock);
     if(!initialized||fatal)return;
     auto q=native<ID3D12CommandQueue>(wrapper);
     if(!q||q.Get()==wrapper||q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
     if(!patch(q.Get(),10,reinterpret_cast<void*>(&execute))){fatal=true;log("FG FATAL native_queue_hook_failed queue=%p",q.Get());}
     else probe_queue_hooks(q.Get());
 }
-AZEXPORT int __cdecl azslReady(){std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
+AZEXPORT int __cdecl azslReady(){std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT void __cdecl azslSetGameplayReady(){
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<MetadataMutex> g(lock);
     if(native_gameplay_gate&&!native_gameplay_ready){
         native_gameplay_ready=true;
         log("FG NATIVE_GAMEPLAY_READY generation=%llu qpc=%lld",generation,qpc());
     }
 }
 AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
-    std::lock_guard<std::recursive_mutex> g(lock);if(!out||!get_native||sc!=managed)return 0;*out=nullptr;
-    ComPtr<IUnknown> base;if(get_native(sc,reinterpret_cast<void**>(base.GetAddressOf()))!=sl::Result::eOk||!base)return 0;
-    return SUCCEEDED(base->QueryInterface(IID_PPV_ARGS(out)));
+    ComPtr<IUnknown> base;ComPtr<IDXGISwapChain1> exact;
+    TraceGuard g("native_chain");
+    if(!out)return 0;*out=nullptr;
+    if(!get_native||sc!=managed||metadata_depth!=1)return 0;
+    const auto stamp=chain_stamp();
+    g.release();
+    const auto result=get_native(sc,reinterpret_cast<void**>(base.GetAddressOf()));
+    const bool ok=result==sl::Result::eOk&&base&&SUCCEEDED(base.As(&exact))&&exact;
+    g.acquire();
+    if(!ok||!chain_current(stamp))return 0;
+    *out=exact.Detach();return 1;
 }
 AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned color,HRESULT hr){
-    std::lock_guard<std::recursive_mutex> g(lock);if(sc!=managed)return;
+    ChainQuery chain_query;
+    TraceGuard g("chain_change",static_cast<uint64_t>(action));if(sc!=managed)return;
     if(action==0){
-        chain_resizing=true;off("resize");++generation;menu_suspend("resize_generation",true);lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
+        chain_resizing=true;invalidate_chain_cache();off("resize");++generation;menu_suspend("resize_generation",true);lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
     }else if(action==1){
-        chain_resizing=false;
-        if(SUCCEEDED(hr)&&!probe_managed_only)chain_info(sc);
-    }else if(action==3&&color!=chain_color_space){
-        chain_color_changing=true;
-        off("colorspace");menu_suspend("colorspace_begin",true);discard_deferred_pending();
+        chain_resizing=false;invalidate_chain_cache();
+        if(SUCCEEDED(hr)&&!probe_managed_only)refresh_chain(sc,g,chain_query,false);
+    }else if(action==3){
+        // Even a same-value call invalidates an in-flight observation, but
+        // does not discard a previously validated generation on success.
+        ++chain_revision;chain_color_changing=true;
+        chain_color_transition=color!=chain_color_space;
+        if(chain_color_transition){
+            invalidate_chain_cache();
+            off("colorspace");menu_suspend("colorspace_begin",true);discard_deferred_pending();
+        }
     }else if(action==2){
-        chain_color_changing=false;
+        ++chain_revision;chain_color_changing=false;
+        const bool changed=chain_color_transition;
+        chain_color_transition=false;
+        // A failed actual color transition also invalidates prior proofs.
+        if(FAILED(hr)&&changed){++generation;invalidate_chain_cache();lineage.clear();menu_suspend("colorspace_failed",true);}
         if(SUCCEEDED(hr)){
-            if(color!=chain_color_space){off("colorspace");++generation;menu_suspend("colorspace_generation",true);lineage.clear();}
+            if(color!=chain_color_space){off("colorspace");++generation;invalidate_chain_cache();menu_suspend("colorspace_generation",true);lineage.clear();}
             chain_color_space=color;hdr=color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-            if(!probe_managed_only)chain_info(sc);
+            if(!probe_managed_only)refresh_chain(sc,g,chain_query,false);
         }
     }
     log("FG CHAIN action=%d hr=%08lx generation=%llu pq=%d shape=%d colorSpace=%u requestedColorSpace=%u qpc=%lld",
         action,(unsigned long)hr,generation,hdr,shape,chain_color_space,color,qpc());
 }
 AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCommandList *cl,uint64_t resolve,uint64_t recording,uint64_t seq,D3D12_CPU_DESCRIPTOR_HANDLE *rt){
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<MetadataMutex> g(lock);
     if(!initialized||fatal||!managed_color_ready()||!producer_ready()||!rt||!resolve||!recording||!wrapper||!gameplay_gate())return 0;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     if(!n||n.Get()==cl||!hook_list(n.Get()))return 0;
@@ -1110,7 +1280,7 @@ AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCo
     p->camera.record=r.id;p->camera.game_record=recording;*rt=p->camera_heap->GetCPUDescriptorHandleForHeapStart();return p->id;
 }
 AZEXPORT void __cdecl azslCameraEnd(ID3D12GraphicsCommandList *cl,uint64_t id){
-    std::lock_guard<std::recursive_mutex> g(lock);auto *p=find_packet(id);auto n=native<ID3D12GraphicsCommandList>(cl);
+    std::lock_guard<MetadataMutex> g(lock);auto *p=find_packet(id);auto n=native<ID3D12GraphicsCommandList>(cl);
     if(!p||!n||record(n.Get()).id!=p->camera.record)return;
     auto tex=native<ID3D12Resource>(p->camera_tex.Get());if(!tex){p->bad=true;return;}
     transition(n.Get(),tex.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1120,7 +1290,7 @@ AZEXPORT void __cdecl azslCameraEnd(ID3D12GraphicsCommandList *cl,uint64_t id){
     add(n.Get(),{cam,0,0,id});
 }
 AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *depth,ID3D12Resource *mv,unsigned state,uint64_t resolve,uint64_t recording,uint64_t seq,int reset,int fresh,int jitter){
-    std::lock_guard<std::recursive_mutex> g(lock);auto *p=packet_for(resolve,seq);
+    std::lock_guard<MetadataMutex> g(lock);auto *p=packet_for(resolve,seq);
     if(!p||p->core.record)return;
     auto n=native<ID3D12GraphicsCommandList>(cl);if(!fresh||jitter||!n||n.Get()==cl||!hook_list(n.Get())){p->bad=true;return;}
     auto &r=record(n.Get());if(!r.known||r.submitted){p->bad=true;return;}
@@ -1135,10 +1305,10 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
     add(n.Get(),{core,0,0,p->id});
 }
 AZEXPORT int __cdecl azslWantsFinal(uint64_t resolve){
-    std::lock_guard<std::recursive_mutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;
+    std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;
 }
 AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording){
-    std::lock_guard<std::recursive_mutex> g(lock);auto *p=final_packet(resolve);
+    std::lock_guard<MetadataMutex> g(lock);auto *p=final_packet(resolve);
     if(!p||p->final.record)return;auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target),h=native<ID3D12Resource>(hudless);
     if(!n||n.Get()==cl||!hook_list(n.Get())||!t||!h){p->bad=true;return;}
@@ -1162,7 +1332,7 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
     log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
 }
 AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
-    std::lock_guard<std::recursive_mutex> g(lock);
+    std::lock_guard<MetadataMutex> g(lock);
     if(!probe_final_write_enabled||!initialized||fatal||!managed_color_ready()||!uav_probe||!gameplay_gate())return;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target);
@@ -1223,8 +1393,10 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
         resolve,game_record,r.id,id,packet,matches,r.ops.size(),routed,missing,generation,r.known,qpc());
 }
 AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t call){
-    std::lock_guard<std::recursive_mutex> g(lock);
+    ChainQuery chain_query; // destroyed after g; never retain swapchain/buffer refs across Present
+    TraceGuard g("before_present",call);
     if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
+    if(metadata_depth!=1){lock_event("before_present","reject_nested",call);return 0;}
     if(verify_owned_output)poll_owned_output();
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
     if(!initialized||fatal||!managed_color_ready()){
@@ -1234,7 +1406,6 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
         if(armed)off("owned_fg_transition_inhibit");
         // Refresh observed geometry even while inhibited so later native
         // Final observation can continue across a genuine generation change.
-        chain_info(sc);
         if(uav_probe)probe_poll_fences();
         d9_window(false);
         discard_deferred_pending();
@@ -1242,16 +1413,24 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     }
     // The native producer callback only records invalidation. SDK mode
     // changes remain at the existing managed Present / DXGI boundaries.
+    if(!refresh_chain(sc,g,chain_query,true,call)){
+        menu_suspend("chain_query_invalid",true);off("chain_query_invalid");
+        d9_window(false);discard_deferred_pending();return 1;
+    }
+    if(!initialized||fatal||!managed_color_ready()||active.gen!=generation||metadata_depth!=1){
+        menu_suspend("chain_query_transition",true);off("chain_query_transition");
+        d9_window(false);discard_deferred_pending();return 1;
+    }
+    // A producer may have invalidated the history while DXGI was queried.
     if(menu_gate_enabled&&armed&&!menu_gate.active)off("owned_fg_native_final_gap");
     if(menu_gate_enabled&&armed&&!menu_gate.recent(generation,qpc())){
         menu_suspend("native_final_stale");off("owned_fg_native_final_stale");
     }
-    if(!chain_info(sc)){
+    if(!shape){
         if(uav_probe&&gameplay_gate()){
             probe_poll_fences();d13_poll();
-            ComPtr<IDXGISwapChain3> s;
-            if(SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&s)))){
-                unsigned i=s->GetCurrentBackBufferIndex();
+            {
+                unsigned i=chain_query.index;
                 if(i<probe_bb.size()){
                     log("FG PRESENT_SKIP call=%llu generation=%llu index=%u cookie=%llu reason=uav_probe_only qpc=%lld",call,generation,i,probe_bb[i],qpc());
                     auto qid=probe_queue_identity(present_queue.Get());
@@ -1308,7 +1487,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                         if(burst){
                             const auto attempt=azowned::attempt_tag(
                                 [&]{return prepare_owned_frame(*owned,transfer,call,camera_observation);},
-                                [&]{return copy_owned_output(*owned,s.Get(),i,transfer,call,true);},
+                                [&]{return copy_owned_output(*owned,chain_query.buffers[i].Get(),i,transfer,call,true);},
                                 [&]{return tag_owned_frame(*owned,transfer,i,call,camera_observation.constants);});
                             if(attempt==azowned::TagAttempt::tagged)return 1;
                             // Bad input can recover through a fresh history;
@@ -1317,7 +1496,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                             const bool copied=attempt==azowned::TagAttempt::sdk_rejected;
                             log("FG OWNED_FG_SKIP call=%llu resolve=%llu copied=%d cancelled=%d frames=%llu attempt=%u qpc=%lld",
                                 call,owned->resolve,copied,burst_cancelled,burst_frames,unsigned(attempt),qpc());
-                        }else if(qualified)copy_owned_output(*owned,s.Get(),i,transfer,call,false);
+                        }else if(qualified)copy_owned_output(*owned,chain_query.buffers[i].Get(),i,transfer,call,false);
                     }
                 }
             }
@@ -1335,8 +1514,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(probe_owned_enabled){off("d13_snapshot_only");return 1;}
     if(probe_light_observe){off("light_probe_only");return 1;}
     if(!gameplay_gate()){off("chain_or_hooks_or_gameplay_gate");return 1;}
-    ComPtr<IDXGISwapChain3> s;if(FAILED(sc->QueryInterface(IID_PPV_ARGS(&s)))){off("chain3");return 1;}
-    unsigned index=s->GetCurrentBackBufferIndex();active.index=index;
+    unsigned index=chain_query.index;active.index=index;
     if(index>=bb.size()){off("index");return 1;}
     auto it=lineage.find(bb[index]);auto v=it==lineage.end()?Provenance{}:it->second;
     lineage.erase(bb[index]); // consume once, never re-use old contents
@@ -1383,12 +1561,16 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
 }
 AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
     const auto after_enter=transition_trace?qpc():0;
-    std::lock_guard<std::recursive_mutex> g(lock);
+    TraceGuard g("after_present",active.call);
     if(!active.call)return;auto a=active;active={};auto *p=find_packet(a.packet);
-    if(p&&p->token)marker(sl::PCLMarker::ePresentEnd,*p->token);
+    if(p&&p->token){lock_event("sdk_present_end","enter",a.call);
+        const auto marker_result=marker(sl::PCLMarker::ePresentEnd,*p->token);
+        lock_event("sdk_present_end","return",a.call,static_cast<HRESULT>(marker_result));}
     sl::DLSSGState state;
     const auto query_begin=transition_trace?qpc():0;
+    lock_event("sdk_get_state","enter",a.call);
     auto r=get_state?get_state(sl::ViewportHandle(0),state,nullptr):static_cast<sl::Result>(-1);
+    lock_event("sdk_get_state","return",a.call,static_cast<HRESULT>(r));
     const auto query_end=transition_trace?qpc():0;
     if(r==sl::Result::eOk){
         if(!owned_caps_known||owned_caps_generation!=generation||owned_max_generated!=state.numFramesToGenerateMax)
@@ -1429,7 +1611,29 @@ AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
 }
 AZEXPORT void __cdecl azslObserveOwnedPhysical(IDXGISwapChain1 *sc,UINT flags,uint64_t parent,uint64_t call){
     if(!verify_physical_output||!parent||!call||flags)return;
-    std::lock_guard<std::recursive_mutex> g(lock);
-    if(sc==managed||parent!=active.call||active.gen!=generation)return;
-    read_owned_physical(sc,parent,call);
+    ComPtr<IDXGISwapChain3> chain;ComPtr<ID3D12Resource> buffer;
+    TraceGuard g("physical_present",call);
+    if(metadata_depth!=1||sc==managed||sc!=physical_identity||parent!=active.call||active.gen!=generation||
+       physical_generation!=generation||!needs_owned_physical(parent))return;
+    const auto stamp=chain_stamp();
+    g.release();
+    lock_event("physical_current_QI","enter",call);
+    auto hr=sc->QueryInterface(IID_PPV_ARGS(&chain));
+    lock_event("physical_current_QI","return",call,hr);
+    unsigned index=UINT_MAX,recheck=UINT_MAX;
+    bool ok=false;
+    if(SUCCEEDED(hr)&&chain){
+        lock_event("physical_current_GetIndex","enter",call);
+        index=chain->GetCurrentBackBufferIndex();
+        lock_event("physical_current_GetIndex","return",call,S_OK);
+        lock_event("physical_current_GetBuffer","enter",call);
+        hr=chain->GetBuffer(index,IID_PPV_ARGS(&buffer));
+        lock_event("physical_current_GetBuffer","return",call,hr);
+        ok=SUCCEEDED(hr)&&buffer&&rgb10_geometry(buffer->GetDesc());
+        recheck=chain->GetCurrentBackBufferIndex();
+    }
+    g.acquire();
+    if(!ok||index!=recheck||!chain_current(stamp)||sc!=physical_identity||
+       parent!=active.call||active.gen!=generation)return;
+    read_owned_physical(sc,buffer.Get(),index,parent,call);
 }

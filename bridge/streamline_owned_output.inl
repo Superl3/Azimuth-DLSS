@@ -117,7 +117,12 @@ void complete_owned_present(uint64_t call,HRESULT hr){
     poll_owned_output();
 }
 
-void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call){
+bool needs_owned_physical(uint64_t parent){
+    return std::any_of(output_checks.begin(),output_checks.end(),[parent](const OwnedOutputCheck &entry){
+        return entry.call==parent&&!entry.fg&&!entry.returned&&!entry.physical_call&&entry.gen==generation;
+    });
+}
+void read_owned_physical(IDXGISwapChain1 *physical,ID3D12Resource *buffer,unsigned index,uint64_t parent,uint64_t call){
     auto match=std::find_if(output_checks.begin(),output_checks.end(),
                            [parent](const OwnedOutputCheck &entry){return entry.call==parent;});
     if(match==output_checks.end()||match->fg||match->returned||match->physical_call||match->gen!=generation)return;
@@ -126,19 +131,13 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
         log("FG OWNED_PHYSICAL_BUSY parent=%llu call=%llu qpc=%lld",parent,call,qpc());
         return;
     }
-    ComPtr<IUnknown> native_chain;
-    ComPtr<IDXGISwapChain1> exact_chain;
-    ComPtr<IDXGISwapChain3> chain3;
-    if(get_native(managed,reinterpret_cast<void**>(native_chain.GetAddressOf()))!=sl::Result::eOk||!native_chain||
-       FAILED(native_chain.As(&exact_chain))||exact_chain.Get()!=physical||FAILED(exact_chain.As(&chain3)))return;
-    ComPtr<ID3D12Resource> buffer;
-    const unsigned index=chain3->GetCurrentBackBufferIndex();
-    if(FAILED(chain3->GetBuffer(index,IID_PPV_ARGS(&buffer)))||!rgb10_geometry(buffer->GetDesc()))return;
+    if(!buffer||physical!=physical_identity||physical_generation!=generation||
+       index>=physical_buffers.size()||physical_buffers[index]!=buffer)return;
     auto &sample=*match;
     auto *read_queue=present_queue.Get();
     uint64_t writer_batch=0;
     if(read_on_physical_writer){
-        if(physical_generation!=generation||index>=physical_buffers.size()||physical_buffers[index]!=buffer.Get())return;
+        if(physical_generation!=generation||index>=physical_buffers.size()||physical_buffers[index]!=buffer)return;
         const auto &writer=physical_writers[index];
         if(!writer.queue||writer.begin<sample.managed_submit_qpc){
             log("FG OWNED_PHYSICAL_NO_WRITER parent=%llu call=%llu index=%u qpc=%lld",parent,call,index,qpc());
@@ -154,7 +153,7 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
     if(!forward||FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&sample.physical_allocator)))||
        FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,sample.physical_allocator.Get(),nullptr,IID_PPV_ARGS(&sample.physical_list)))||
        !d13_readback(sample.physical_readback,d13_planes[0].bytes)||
-       !d13_read(sample.physical_list.Get(),buffer.Get(),sample.physical_readback.Get(),d13_planes[0],D3D12_RESOURCE_STATE_PRESENT)||
+       !d13_read(sample.physical_list.Get(),buffer,sample.physical_readback.Get(),d13_planes[0],D3D12_RESOURCE_STATE_PRESENT)||
        FAILED(sample.physical_list->Close())){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=physical_recording qpc=%lld",call,qpc());
@@ -166,11 +165,11 @@ void read_owned_physical(IDXGISwapChain1 *physical,uint64_t parent,uint64_t call
     sample.physical_fence=signal(read_queue);
     if(!sample.physical_fence)output_failed=true;
     log("FG OWNED_PHYSICAL_SUBMIT generation=%llu parent=%llu call=%llu packet=%llu resolve=%llu physical=%p index=%u buffer=%p queue=%p writerBatch=%llu fence=%p value=%llu qpc=%lld",
-        sample.gen,parent,call,sample.packet,sample.resolve,physical,index,buffer.Get(),
+        sample.gen,parent,call,sample.packet,sample.resolve,physical,index,buffer,
         read_queue,writer_batch,sample.physical_fence.f.Get(),sample.physical_fence.value,qpc());
 }
 
-bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
+bool copy_owned_output(Packet &p,ID3D12Resource *backbuffer,unsigned index,
                        const azfg::Transfer &game_copy,uint64_t call,bool fg){
     auto reject=[&](const char *reason){
         if(fg)log("FG OWNED_COPY_REJECT call=%llu resolve=%llu reason=%s qpc=%lld",call,p.resolve,reason,qpc());
@@ -213,11 +212,10 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     // Execute acquires this lock before metadata, so Present may only try it.
     std::unique_lock<std::recursive_mutex> serial_submit(queue_submit_lock(present_queue.Get()),std::try_to_lock);
     if(!serial_submit)return reject("queue_busy");
-    ComPtr<ID3D12Resource> wrapped;
-    if(FAILED(swapchain->GetBuffer(index,IID_PPV_ARGS(&wrapped))))return reject("game_buffer");
-    auto backbuffer=native<ID3D12Resource>(wrapped.Get());
-    if(!backbuffer||!observed_uav_shape(backbuffer.Get())||
-       observed_cookie(backbuffer.Get())!=game_copy.dst||backbuffer.Get()==p.owned_color.Get())return reject("destination_identity");
+    // The live caller holds its query-local reference. No swapchain
+    // access or temporary interface Release under the metadata lock.
+    if(!backbuffer||!observed_uav_shape(backbuffer)||
+       observed_cookie(backbuffer)!=game_copy.dst||backbuffer==p.owned_color.Get())return reject("destination_identity");
     auto &copy=*free;
     auto forward=original<decltype(&execute)>(present_queue.Get(),10);
     const bool reused=copy.call!=0;
@@ -236,16 +234,16 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     // The exact game list leaves this managed buffer in COPY_DEST. Use the
     // same queue and leave its final state unchanged for the SDK's Present.
     const auto color_state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    if(!fg&&!d13_read(list,backbuffer.Get(),copy.game_color.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)){
+    if(!fg&&!d13_read(list,backbuffer,copy.game_color.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=game_readback_recording qpc=%lld",call,qpc());
         return false;
     }
     transition(list,p.owned_color.Get(),color_state,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyResource(backbuffer.Get(),p.owned_color.Get());
+    list->CopyResource(backbuffer,p.owned_color.Get());
     transition(list,p.owned_color.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,color_state);
     if((!fg&&(!d13_read(list,p.owned_color.Get(),copy.expected.Get(),d13_planes[0],color_state)||
-       !d13_read(list,backbuffer.Get(),copy.actual.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)))||
+       !d13_read(list,backbuffer,copy.actual.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)))||
        FAILED(list->Close())){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=recording qpc=%lld",call,qpc());
@@ -256,7 +254,7 @@ bool copy_owned_output(Packet &p,IDXGISwapChain3 *swapchain,unsigned index,
     ID3D12CommandList *submitted[]={list};
     forward(present_queue.Get(),1,submitted);
     copy.fence=signal(present_queue.Get());
-    copy.managed_submit_qpc=qpc();copy.managed_resource=backbuffer.Get();
+    copy.managed_submit_qpc=qpc();copy.managed_resource=backbuffer;
     p.owned_output=copy.fence;
     if(!copy.fence){p.quarantined=true;output_failed=true;}
     log("FG OWNED_OUTPUT_SUBMIT generation=%llu call=%llu packet=%llu resolve=%llu destination=%llu index=%u gameExecute=%llu gameSubmit=%llu gameSource=%llu originalSource=%llu ownedColor=%p queue=%p fence=%p value=%llu fg=%d reused=%d qpc=%lld",
