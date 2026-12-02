@@ -20,6 +20,8 @@ static int (__cdecl *azsl_wants_final)(uint64_t);
 static void (__cdecl *azsl_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t);
 static void (__cdecl *azsl_observe_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,uint64_t,uint64_t,int,unsigned);
 static int (__cdecl *azsl_before)(IDXGISwapChain1 *,UINT,uint64_t);
+static int (__cdecl *azsl_before_controls)(IDXGISwapChain1 *,UINT,uint64_t,unsigned);
+static volatile LONG azsl_user_controls_ready;
 static void (__cdecl *azsl_after)(HRESULT);
 static void (__cdecl *azsl_owned_physical)(IDXGISwapChain1 *,UINT,uint64_t,uint64_t);
 static int azsl_d61_env(const wchar_t *name){
@@ -57,7 +59,11 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_before,"azslBeforePresent");AZSL_LOAD(azsl_after,"azslAfterPresent");AZSL_LOAD(azsl_observe_final,"azslObserveFinal");
     AZSL_LOAD(azsl_owned_physical,"azslObserveOwnedPhysical");
     AZSL_LOAD(azsl_set_gameplay_ready,"azslSetGameplayReady");
+    AZSL_LOAD(azsl_before_controls,"azslBeforePresentControls");
 #undef AZSL_LOAD
+    if(azsl_d61_env(L"FH2_OWNED_USER_CONTROLS")&&!azsl_before_controls){
+        log_msg("STREAMLINE CHAIN_PREPARE missing_user_controls_export; matching sidecar required");return 0;
+    }
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){
         log_msg("STREAMLINE CHAIN_PREPARE missing_native_gameplay_export");return 0;
     }
@@ -74,6 +80,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     log_msg("STREAMLINE CHAIN_PREPARE chain=%p queue=%p hr=%08lx",(void *)*chain,(void *)queue,(unsigned long)*result);
     if(SUCCEEDED(*result)&&*chain){
         azsl_managed_chain=*chain;azsl_update_ready();
+        if(azsl_before_controls&&azsl_d61_env(L"FH2_OWNED_USER_CONTROLS"))InterlockedExchange(&azsl_user_controls_ready,1);
         if(azsl_set_gameplay_ready&&InterlockedCompareExchange(&azsl_gameplay_ready,0,0))azsl_set_gameplay_ready();
         return 1;
     }

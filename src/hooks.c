@@ -1396,59 +1396,7 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
 
 /* ---------------------------------------------------------------- hotkey */
 
-static void poll_f11(void) {
-    static SHORT last;
-    if(azpv_auto_test)return;
-    SHORT now = GetAsyncKeyState(VK_F11) & 0x8000;
-    HWND fg = GetForegroundWindow();
-    DWORD pid = 0;
-    if (fg) {
-        GetWindowThreadProcessId(fg, &pid);
-    }
-    if (pid != GetCurrentProcessId()) {
-        last = now;
-        return;
-    }
-    if (now && !last && !dlss_sr_trace_only() && !dlss_sr_preview_mode()) {
-        dlss_toggle();
-    }
-    last = now;
-}
-
-static void poll_f8(void) {
-    static SHORT last;
-    if(!dlss_sr_debug_mode())return;
-    debug_trace_poll();
-    if(azpv_auto_test)return;
-    SHORT now=GetAsyncKeyState(VK_F8)&0x8000;
-    HWND fg=GetForegroundWindow();DWORD pid=0;
-    if(fg)GetWindowThreadProcessId(fg,&pid);
-    if(pid==GetCurrentProcessId() && now && !last)debug_trace_toggle();
-    last=now;
-}
-static volatile LONG hotkey_thread_started;
-
-static DWORD WINAPI hotkey_thread_main(LPVOID unused) {
-    (void)unused;
-    for (;;) {
-        poll_f11();
-        poll_f8();
-        Sleep(10);
-    }
-}
-
-static void ensure_hotkey_thread(void) {
-    if (InterlockedCompareExchange(&hotkey_thread_started, 1, 0) != 0) {
-        return;
-    }
-    HANDLE thread = CreateThread(NULL, 0, hotkey_thread_main, NULL, 0, NULL);
-    if (!thread) {
-        InterlockedExchange(&hotkey_thread_started, 0);
-        log_msg("F11 hotkey thread failed to start (error %lu)", GetLastError());
-        return;
-    }
-    CloseHandle(thread);
-}
+#include "mod_controls.inl"
 
 /* ---------------------------------------------------------------- swap chain */
 #include "present_trace.inl"
@@ -1562,7 +1510,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         }
         lstrcpyW(path + n, L"azimuth_dlaa.log");
         log_file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        log_msg("Azimuth-DLAA unified build. Supported profiles: FH2, FH3. F11: DLAA on/off");
+        log_msg("Azimuth-DLSS development preview. Profiles: FH2, FH3 (legacy DLAA). See azimuth_controls.ini");
         log_msg(patch_exe_import() ? "D3D12CreateDevice import patched" : "D3D12CreateDevice import NOT found");
     }
     return TRUE;

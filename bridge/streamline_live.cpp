@@ -33,6 +33,7 @@
 #include "streamline_owned_preflight_policy.h"
 #include "owned_tag_policy.h"
 #include "streamline_chain_policy.h"
+#include "../src/mod_control_policy.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
@@ -142,6 +143,7 @@ PFun_slReflexSetOptions *reflex_options=nullptr;
 sl::DLSSGOptions options;
 bool initialized=false, enabled=false, armed=false, hdr=false, shape=false, fatal=false;
 bool owned_sdr_trial=false;
+bool user_controls=false,user_fg_requested=true; // managed Present owner only
 bool chain_resizing=false,chain_color_changing=false,chain_color_transition=false;
 unsigned chain_color_space=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 bool managed_color_ready(){
@@ -1085,6 +1087,8 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
     owned_play_mode=env(L"FH2_OWNED_PLAY");
+    user_controls=owned_play_mode&&env(L"FH2_OWNED_USER_CONTROLS");
+    user_fg_requested=!user_controls||env(L"FH2_OWNED_USER_FG");
     transition_trace=env(L"FH2_TRANSITION_TRACE");
     native_gameplay_gate=owned_play_mode&&env(L"FH2_OWNED_SESSION")&&env(L"FH2_OWNED_NATIVE_READY");
     owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
@@ -1147,6 +1151,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     if(!azplay::valid_multiplier(owned_multiplier))burst_cancelled=true;
     // Play does not arm any missing preflight or override the existing opt-in.
     if(owned_play_mode&&(!burst_requested||!burst_reserve||env(L"FH2_OWNED_MENU_GATE_DISABLE")))burst_cancelled=true;
+    log("FG USER_CONFIG controls=%d requested=%d qpc=%lld",user_controls,user_fg_requested,qpc());
     log("FG PLAY_CONFIG enabled=%d compact=%d requestedMultiplier=%u frameCap=%s cancelled=%d qpc=%lld",
         owned_play_mode,owned_play_compact,owned_multiplier,owned_play_mode?"NONE":"BURST",burst_cancelled,qpc());
     // Default ON only for the existing explicit experimental owned-FG burst.
@@ -1392,13 +1397,36 @@ AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resou
     log("FG D6_FINAL_RECORD resolve=%llu gameRecording=%llu nativeRecording=%llu cookie=%llu packet=%llu packetMatches=%u afterOp=%zu routed=%d missing=%u generation=%llu known=%d qpc=%lld",
         resolve,game_record,r.id,id,packet,matches,r.ops.size(),routed,missing,generation,r.known,qpc());
 }
-AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t call){
+static int before_present(IDXGISwapChain1 *sc,UINT flags,uint64_t call,unsigned user_actions){
     ChainQuery chain_query; // destroyed after g; never retain swapchain/buffer refs across Present
     TraceGuard g("before_present",call);
     if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
     if(metadata_depth!=1){lock_event("before_present","reject_nested",call);return 0;}
     if(verify_owned_output)poll_owned_output();
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
+    if(user_controls&&!flags){
+        const bool next=azmod_fg_request(user_fg_requested,user_actions)!=0;
+        if(next!=user_fg_requested){
+            user_fg_requested=next;
+            // Reuse the existing cutoff/retirement and OFF contracts.
+            // Resume requests new qualification; it never forces SDK ON.
+            menu_suspend(next?"user_fg_resume":"user_fg_pause",true);
+            discard_deferred_pending();d9_window(false);
+            off(next?"user_fg_resume":"user_fg_pause");
+            log("FG USER_REQUEST requested=%d mode=%d fatal=%d cancelled=%d cutPacket=%llu generation=%llu call=%llu qpc=%lld",
+                user_fg_requested,armed,fatal,burst_cancelled,menu_gate.cut,generation,call,qpc());
+        }
+        if(user_actions&AZMOD_FG_STATUS)
+            log("FG USER_STATUS requested=%d mode=%d initialized=%d fatal=%d cancelled=%d requestedMultiplier=%u sdkMaxGenerated=%u capsKnown=%d generation=%llu call=%llu qpc=%lld",
+                user_fg_requested,armed,initialized,fatal,burst_cancelled,owned_multiplier,owned_max_generated,owned_caps_known&&owned_caps_generation==generation,generation,call,qpc());
+    }
+    if(user_controls&&!user_fg_requested){
+        // No new owned output substitution, SDK tag or mode-on request.
+        // Existing output/SDK fence retirement and native Present continue.
+        if(armed)off("user_fg_pause");
+        if(uav_probe)probe_poll_fences();
+        d9_window(false);discard_deferred_pending();return 1;
+    }
     if(!initialized||fatal||!managed_color_ready()){
         menu_suspend("chain_not_ready");off("chain_or_hooks_or_gameplay_gate");return 1;
     }
@@ -1558,6 +1586,12 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(status==sl::Result::eOk){last_resolve=p->resolve;last_generation=generation;last_tick=now;}
     log("FG PRESENT_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u bufferCookie=%llu transferRecording=%llu submit=%llu queue=%p reset=%d mode=%d result=%u qpc=%lld",call,p->resolve,p->id,(uint32_t)*p->token,generation,index,bb[index],v.record,v.submit,v.queue,reset,armed,(unsigned)status,qpc());
     return 1;
+}
+AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t call){
+    return before_present(sc,flags,call,0);
+}
+AZEXPORT int __cdecl azslBeforePresentControls(IDXGISwapChain1 *sc,UINT flags,uint64_t call,unsigned actions){
+    return before_present(sc,flags,call,actions);
 }
 AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
     const auto after_enter=transition_trace?qpc():0;

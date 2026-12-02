@@ -82,7 +82,7 @@ class NonblockingContract(unittest.TestCase):
         self.assertNotIn("->GetBuffer(",output)
         self.assertNotIn("->GetDesc1(",output)
         self.assertNotIn("->QueryInterface(",output)
-        before=bridge.split("azslBeforePresent(",1)[1].split("azslAfterPresent(",1)[0]
+        before=bridge.split("static int before_present(",1)[1].split("AZEXPORT int __cdecl azslBeforePresent(",1)[0]
         self.assertLess(before.index("ChainQuery chain_query"),before.index("TraceGuard g"))
         self.assertIn('off("chain_query_invalid")',before)
         self.assertNotIn("->GetBuffer(",before)

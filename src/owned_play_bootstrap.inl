@@ -19,6 +19,13 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT hdr=GetPrivateProfileIntW(L"Play",L"HDR",1,ini);
     UINT multiplier=GetPrivateProfileIntW(L"Play",L"Multiplier",2,ini);
     UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
+    // Missing key preserves existing direct-play INIs. New release template
+    // explicitly starts with FG request disabled.
+    wchar_t fg_request[8];
+    DWORD fg_len=GetPrivateProfileStringW(L"Play",L"FrameGeneration",L"1",fg_request,ARRAYSIZE(fg_request),ini);
+    if(fg_len!=1||(fg_request[0]!=L'0'&&fg_request[0]!=L'1')){
+        log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_frame_generation");return TRUE;
+    }
     if(hdr>1||multiplier<2||multiplier>6||transition_trace>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
@@ -57,6 +64,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_STREAMLINE_LOGS",logs);
     SetEnvironmentVariableW(L"FH2_STREAMLINE_SDR",hdr?L"0":L"1");
     SetEnvironmentVariableW(L"FH2_OWNED_FG_MULTIPLIER",amount);
+    SetEnvironmentVariableW(L"FH2_OWNED_USER_CONTROLS",L"1");
+    SetEnvironmentVariableW(L"FH2_OWNED_USER_FG",fg_request);
     SetEnvironmentVariableW(L"FH2_TRANSITION_TRACE",transition_trace?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");
     SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",L"3840x1600");
@@ -65,6 +74,6 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_VISIBLE_HDR",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_HDR_LIVE",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"preview");
-    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u render=2592x1080 output=3840x1600",hdr,multiplier,transition_trace);
+    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u fgRequested=%d render=2592x1080 output=3840x1600",hdr,multiplier,transition_trace,fg_request[0]==L'1');
     return TRUE;
 }
