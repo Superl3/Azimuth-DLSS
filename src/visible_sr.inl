@@ -6,6 +6,7 @@
 #define AZVIS_PSO_MAX 8
 #include "preview_batch_policy.h"
 static unsigned azvis_ms=10000u;
+static int azvis_owned_session;
 #define AZPV_CAPTURE_COUNT 2u
 static int azvis_enabled,azvis_marker,azvis_hdr,azvis_hdr_live,azvis_hud_delta,azvis_fg_probe;
 static volatile LONG azvis_chain_changed;
@@ -24,7 +25,8 @@ typedef struct {
 } AzvisFrame;
 static int azvis_window_locked(void){
     return azvis_enabled&&!InterlockedCompareExchange(&azvis_chain_changed,0,0)&&azdbg.id==1&&
-        (dlss_sr_play_mode()?dlss_sr_play_available():GetTickCount64()-azdbg.started_ms<azvis_ms);
+        (dlss_sr_play_mode()?dlss_sr_play_available():
+            azvis_owned_session||GetTickCount64()-azdbg.started_ms<azvis_ms);
 }
 static void visible_init(void){
     char b[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",b,sizeof(b));
@@ -40,9 +42,13 @@ static void visible_init(void){
     if(azvis_hud_delta)log_msg("VISIBLE HUD_CONFIG mode=delta alpha=lower_bound_estimate nativeResolutionUI=0 experimental=1");
     UINT seconds=0;
     char play[2];DWORD pn=GetEnvironmentVariableA("FH2_OWNED_PLAY",play,sizeof(play));
+    int owned_play=pn==1&&play[0]=='1';
+    n=GetEnvironmentVariableA("FH2_OWNED_SESSION",b,sizeof(b));
+    azvis_owned_session=azvis_enabled&&owned_play&&n==1&&b[0]=='1'&&!dlss_sr_play_mode();
     if(azt_env_uint("AZIMUTH_DEBUG_VISIBLE_SECONDS",&seconds))
-        azvis_ms=pn==1&&play[0]=='1'?azvis_owned_play_duration_ms(seconds):azvis_duration_ms(seconds);
+        azvis_ms=owned_play?azvis_owned_play_duration_ms(seconds):azvis_duration_ms(seconds);
     if(requested)log_msg("VISIBLE CONFIG enabled=%d durationMs=%u mode=native_hud_region_retention sdr=%d hdr=%d hdrLive=%d presentVerified=0 swapchainRefs=0",azvis_enabled,azvis_ms,!azvis_hdr,azvis_hdr,azvis_hdr_live);
+    if(azvis_owned_session)log_msg("VISIBLE OWNED_SESSION_CONFIG duration=process capture=0");
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_FG_INPUT",b,sizeof(b));
     azvis_fg_probe=azvis_enabled&&!dlss_sr_play_mode()&&n==1&&b[0]=='1';
     if(azvis_fg_probe)log_msg("FG INPUT_CONFIG groups=2 captureOnly=1 nativePresentUnchanged=1");

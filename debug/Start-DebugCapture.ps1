@@ -12,6 +12,7 @@ param(
     [switch]$StreamlineFG,
     [switch]$StreamlineControl,
     [switch]$OwnedPlay,
+    [switch]$OwnedSession,
     [switch]$OwnedPlayTrace,
     [ValidateRange(2,6)][int]$FGMultiplier=2,
     [string]$StreamlineRuntime='',
@@ -61,12 +62,18 @@ if($LodBias -notin @('off','auto')){
     $lodNumber=0.0
     if(![double]::TryParse($LodBias,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$lodNumber) -or [double]::IsNaN($lodNumber) -or $lodNumber -lt -2.5 -or $lodNumber -gt 0){throw 'LodBias must be off, auto or a finite number in -2.5..0.'}
 }
+if($OwnedSession -and (!$OwnedPlay -or !$AutoTest -or $CollectOnly -or $ExitAfterCapture -or
+    $OwnedPlayTrace -or $ShaderDisasm -or $PSBoundParameters.ContainsKey('VisibleSeconds'))){
+    throw '-OwnedSession requires a new compact -OwnedPlay -AutoTest launch without timed capture options.'
+}
 if($OwnedPlay){
     if($StreamlineFG){throw '-OwnedPlay uses the owned-output StreamlineControl path, not StreamlineFG.'}
     $StreamlineControl=$true
-    if(!$PSBoundParameters.ContainsKey('VisibleSeconds')){$VisibleSeconds=120}
-    if(!$PSBoundParameters.ContainsKey('WaitSeconds')){$WaitSeconds=[Math]::Max(180,$VisibleSeconds+180)}
-    if($WaitSeconds -le $VisibleSeconds+15){throw 'OwnedPlay requires WaitSeconds longer than VisibleSeconds+15.'}
+    if(!$OwnedSession){
+        if(!$PSBoundParameters.ContainsKey('VisibleSeconds')){$VisibleSeconds=120}
+        if(!$PSBoundParameters.ContainsKey('WaitSeconds')){$WaitSeconds=[Math]::Max(180,$VisibleSeconds+180)}
+        if($WaitSeconds -le $VisibleSeconds+15){throw 'OwnedPlay requires WaitSeconds longer than VisibleSeconds+15.'}
+    }
 }elseif($VisibleSeconds -gt 120 -or $OwnedPlayTrace -or $PSBoundParameters.ContainsKey('FGMultiplier')){
     throw 'Long duration, FGMultiplier and OwnedPlayTrace require -OwnedPlay.'
 }
@@ -78,8 +85,8 @@ if($AutoTest){
     if(!$Output -or (!$RenderSize -and $Output -notin @('1920x1080','3840x1600'))){throw '-AutoTest requires measured -Output, with -RenderSize for other resolutions.'}
     if(!$CollectOnly -and !$InstallProxy){throw '-AutoTest requires explicit -InstallProxy consent for temporary DLL installation.'}
     $Preview=$true; $PreviewPostFx=$true; $PreviewReplay=$true; $PreviewSRReplay=$true
-    $PreviewJitter=!$NoJitter; $ShaderDisasm=$true
-    if(!$CollectOnly){$ExitAfterCapture=$true}
+    $PreviewJitter=!$NoJitter; $ShaderDisasm=!$OwnedSession
+    if(!$CollectOnly){$ExitAfterCapture=!$OwnedSession}
     if(!$PSBoundParameters.ContainsKey('ProducerWaitMs')){$ProducerWaitMs=8}
     if(!$Label){$Label='FH2-auto-'+$Output}
     if(!$RenderSetting){$RenderSetting=$(if($RenderSize){"$RenderSize expected (verify measured size)"}elseif($Output -eq '1920x1080'){'1280x720 expected (verify measured size)'}else{'2592x1080 expected (verify measured size)'})}
@@ -109,7 +116,8 @@ if($streamlineTrial){
     $RenderSize='2592x1080'
     $PresentTrace=$true
     if(!$StreamlineRuntime){throw 'Specify a separate official Streamline 2.14.1 runtime folder.'}
-    Write-Host 'Confirm NR Nexus evaluation OFF. Smooth Motion must be OFF for azimuth.exe only; the launcher does not edit NVIDIA profiles.'
+    if($OwnedSession){Write-Host 'Using the current ReShade and NR Nexus settings. Smooth Motion must be OFF for azimuth.exe.'}
+    else{Write-Host 'Confirm NR Nexus evaluation OFF. Smooth Motion must be OFF for azimuth.exe only; the launcher does not edit NVIDIA profiles.'}
 }
 if($NRTemporalProbe){
     if(!$VisibleSR -or ($VisibleHDR -and !$HDRLive)){throw '-NRTemporalProbe requires live VisibleSR or VisibleHDR + HDRLive.'}
@@ -244,15 +252,17 @@ if($NRLogPath -and (Test-Path -LiteralPath $NRLogPath -PathType Leaf)){
 # UTF-8 bytes (including BOM/CRLF); never guess XML or a binary format.
 function Get-RenderConfigEdit([byte[]]$Bytes,[int]$Height){
     if($Height -lt 720 -or $Height -gt 4320 -or $Bytes.Length -gt 1048576){throw 'Invalid render height or config size.'}
-    $utf8=[Text.UTF8Encoding]::new($false,$true)
-    $source=$utf8.GetString($Bytes)
-    if($source.Contains([char]0)){throw 'Binary/UTF-16 render config is unsupported.'}
+    $encoding=if($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xff -and $Bytes[1] -eq 0xfe){[Text.UnicodeEncoding]::new($false,$false,$true)}
+        elseif($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xfe -and $Bytes[1] -eq 0xff){[Text.UnicodeEncoding]::new($true,$false,$true)}
+        else{[Text.UTF8Encoding]::new($false,$true)}
+    $source=$encoding.GetString($Bytes)
+    if($source.Contains([char]0)){throw 'Render config contains a null character.'}
     $hits=[regex]::Matches($source,'(?mi)^([\uFEFF \t]*resolution[ \t]*=[ \t]*)([0-9]+)([ \t]*(?:[;#][^\r\n]*)?)(?=\r?$)')
     if($hits.Count -ne 1){throw 'Expected exactly one decimal resolution= line; supply a verified per-game config, not a guessed format.'}
     $m=$hits[0].Groups[2]
     $old=[int]$m.Value
     $next=$source.Substring(0,$m.Index)+$Height.ToString([Globalization.CultureInfo]::InvariantCulture)+$source.Substring($m.Index+$m.Length)
-    [pscustomobject]@{ OriginalHeight=$old; Bytes=$utf8.GetBytes($next) }
+    [pscustomobject]@{ OriginalHeight=$old; Bytes=$encoding.GetBytes($next) }
 }
 function Get-AutomaticCapture([string]$Content, [int]$RequestedResolve) {
     if (!$RequestedResolve -and !$AutoTest) { return }
@@ -362,6 +372,8 @@ try {
         foreach ($key in @('AZIMUTH_SR_MODE','AZIMUTH_DEBUG_RENDERDOC','AZIMUTH_DEBUG_SHADER_DISASM','AZIMUTH_DEBUG_AUTO_RESOLVE','AZIMUTH_DEBUG_AUTO_TEST','AZIMUTH_DEBUG_PRODUCER_WAIT_MS','AZIMUTH_DEBUG_PRODUCER_GPU_WAIT','AZIMUTH_DEBUG_PRESENT_TRACE','AZIMUTH_DEBUG_AUTO_WARMUP_MS','AZIMUTH_DEBUG_AUTO_READY_FILE','AZIMUTH_SR_OUTPUT','AZIMUTH_SR_RENDER','AZIMUTH_SR_PRESET','AZIMUTH_DEBUG_NR_GUIDES','AZIMUTH_DEBUG_NR_TEMPORAL','AZIMUTH_DEBUG_FG_INPUT','AZIMUTH_SR_HUD','AZIMUTH_SR_DEPTH_INVERTED','AZIMUTH_SR_MV_JITTERED','AZIMUTH_SR_MV_SCALE_X','AZIMUTH_SR_MV_SCALE_Y','AZIMUTH_SR_PRE_EXPOSURE','AZIMUTH_SR_EXPOSURE_SCALE','AZIMUTH_SR_LOD_BIAS','AZIMUTH_SR_QUALITY','AZIMUTH_DEBUG_PREVIEW_POSTFX','AZIMUTH_DEBUG_PREVIEW_JITTER','AZIMUTH_DEBUG_POSTFX_REPLAY','AZIMUTH_DEBUG_SR_REPLAY','AZIMUTH_DEBUG_VISIBLE_SR','AZIMUTH_DEBUG_VISIBLE_HDR','AZIMUTH_DEBUG_HDR_LIVE','AZIMUTH_DEBUG_VISIBLE_MARKER','AZIMUTH_DEBUG_VISIBLE_SECONDS','AZIMUTH_DEBUG_QUEUE_TRACE','FH2_STREAMLINE_CHAIN_PROBE','FH2_STREAMLINE_RUNTIME','FH2_STREAMLINE_LOGS','FH2_STREAMLINE_NATIVE_SR','FH2_STREAMLINE_LIVE_FG','FH2_STREAMLINE_ACTIVE_FILE')) {
             $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
         }
+        $oldEnv['FH2_OWNED_SESSION']=[Environment]::GetEnvironmentVariable('FH2_OWNED_SESSION','Process')
+        [Environment]::SetEnvironmentVariable('FH2_OWNED_SESSION',$(if($OwnedSession){'1'}else{$null}),'Process')
         if($OwnedPlay){
             $playOn=@('FH2_OWNED_PLAY','FH2_D61_FINAL_WRITE','FH2_D61_LIVE_LIST_READ','FH2_D8_LIGHT_OBSERVE','FH2_D8_TIMELINE','FH2_D9_FRAME_CONTRACT','FH2_DEFERRED_OUTPUT_OBSERVE','FH2_DEFERRED_OUTPUT_VERIFY','FH2_DEFERRED_PHYSICAL_VERIFY','FH2_DEFERRED_PHYSICAL_TRACE','FH2_DEFERRED_WRITER_READBACK','FH2_DEFERRED_FG_BURST','FH2_DEFERRED_FG_RESERVE')
             $playOff=@('FH2_D8_MANAGED_ONLY','FH2_D13_OWNED_SNAPSHOT','FH2_OWNED_MENU_GATE_DISABLE')
@@ -375,7 +387,8 @@ try {
                 $oldEnv[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
                 [Environment]::SetEnvironmentVariable($key,$playValues[$key],'Process')
             }
-            Write-Warning "OwnedPlay Alpha: bounded $VisibleSeconds seconds, requested FG ${FGMultiplier}x; SDK support and actual display must be verified. External MFG runtime not installed or altered."
+            if($OwnedSession){Write-Host "Owned Play session until game exit. Requested FG ${FGMultiplier}x."}
+            else{Write-Warning "OwnedPlay Alpha: bounded $VisibleSeconds seconds, requested FG ${FGMultiplier}x; SDK support and actual display must be verified. External MFG runtime not installed or altered."}
         }
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_CHAIN_PROBE',$(if($streamlineTrial){$streamlineSidecar}else{$null}),'Process')
         [Environment]::SetEnvironmentVariable('FH2_STREAMLINE_RUNTIME',$(if($streamlineTrial){$StreamlineRuntime}else{$null}),'Process')
@@ -424,7 +437,9 @@ try {
         [Environment]::SetEnvironmentVariable('AZIMUTH_DEBUG_AUTO_WARMUP_MS',[string]$AutoWarmupMs,'Process')
         [Environment]::SetEnvironmentVariable('AZIMUTH_DEBUG_AUTO_READY_FILE',$(if($ReadyFile){$ReadyFile}else{$null}),'Process')
         if($ShaderDisasm){Write-Host 'Selected shader assembly is included in the ZIP; review before sharing privately.'}
-        if ($AutoTest) {
+        if($OwnedSession){
+            Write-Host 'Waiting for the free-roam signal and valid SR input.'
+        }elseif($AutoTest){
             Write-Host "Automatic test: no F8. Stable native scene + fresh SR for $AutoWarmupMs ms; minimum resolve $AutoResolve."
             if($ReadyFile){Write-Host "After navigating to gameplay, create this ready file: $ReadyFile"}
             Write-Host 'The game must reach the correct scene; this launcher does not navigate menus or drive the car.'
@@ -486,6 +501,10 @@ try {
                     throw 'Azimuth did not close normally. No force kill or DLL restore while running. Close it and rerun with -CollectOnly to package the log.'
                 }
             }
+        } elseif($OwnedSession) {
+            $proc = Start-Process -FilePath $exe -WorkingDirectory $game -PassThru
+            Write-Host "Azimuth PID=$($proc.Id)"
+            $proc.WaitForExit()
         } else {
             $proc = Start-Process -FilePath $exe -WorkingDirectory $game -PassThru -Wait
         }
@@ -495,6 +514,13 @@ try {
         if (!(Test-Path -LiteralPath $log -PathType Leaf)) { throw 'No trace log produced.' }
         $stamp = (Get-Item -LiteralPath $log).LastWriteTimeUtc
         if ($stamp -lt $started.AddSeconds(-2) -or ($previous -and $stamp -eq $previous)) { throw 'Trace log is not fresh.' }
+    }
+    if($OwnedSession){
+        Copy-Item -LiteralPath $log -Destination (Join-Path $dest 'game-session.log')
+        [ordered]@{pid=$runPid;exitCode=$exitCode;automaticCloseRequested=$false} |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'game-exit.json') -Encoding UTF8
+        if($exitCode -ne 0){throw "FH2 exited with code $exitCode. See $dest"}
+        return
     }
     if (!(Test-Path -LiteralPath $log -PathType Leaf)) { throw 'No azimuth_dlaa.log found.' }
     $content = Get-Content -LiteralPath $log -Raw

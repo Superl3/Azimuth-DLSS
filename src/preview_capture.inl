@@ -697,7 +697,7 @@ static void preview_poll(void) {
         }
         goto done;
     }
-    if(azpv_done)goto done;
+    if(azvis_owned_session||azpv_done)goto done;
     unsigned pending=0,files=0,good_groups=0,failed_groups=0;
     unsigned saved_mask[AZPV_GROUPS]={0};
     uint64_t now=GetTickCount64();

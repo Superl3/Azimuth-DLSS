@@ -107,7 +107,12 @@ static void debug_trace_poll(void) {
         }
     }else if(azpv_auto_test){
         int trigger=azdebug_auto_trigger(&azdbg,&azpv_auto_scene,&azpv_auto_sr,&azpv_ready,azt_frame,now,azdbg_auto_resolve,azdbg_auto_warmup,azdbg_gate_required,azdbg_gate_open);
-        if(trigger){
+        if(trigger&&azvis_owned_session){
+            azdbg.id=1;azdbg.started_ms=now;
+            InterlockedExchange(&azvis_trace_active,1);
+            log_msg("VISIBLE OWNED_SESSION_BEGIN firstResolveAfter=%llu trigger=%s qpc=%lld",
+                azt_frame,trigger==1?"scene_chain":"fresh_sr_fallback",azvis_qpc());
+        }else if(trigger){
             started=debug_trace_begin_locked(now);
             if(started){
                 log_msg("DEBUG AUTO_BEGIN id=%u requestedResolve=%u",azdbg.id,azdbg_auto_resolve);

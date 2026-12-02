@@ -332,7 +332,7 @@ done: ReleaseSRWLockExclusive(&azt_lock);
     if(hud_logged||edge_logged){AcquireSRWLockExclusive(&azvis_trace_lock);azvis_hud_logs+=hud_logged;azvis_edge_logs+=edge_logged;ReleaseSRWLockExclusive(&azvis_trace_lock);}
 }
 static void visible_poll_trial(void){
-    if(dlss_sr_play_mode()||!azvis_observing())return;
+    if(azvis_owned_session||dlss_sr_play_mode()||!azvis_observing())return;
     AcquireSRWLockShared(&azt_lock);
     int expired=azdbg.id==1&&GetTickCount64()-azdbg.started_ms>=azvis_ms+1000u;
     unsigned long long observed=azt_frame;
