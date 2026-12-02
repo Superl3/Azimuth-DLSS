@@ -1168,6 +1168,12 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                     log("FG D5_PRESENT call=%llu generation=%llu index=%u cookie=%llu queueId=%llu tid=%lu qpc=%lld",call,generation,i,probe_bb[i],qid,(unsigned long)GetCurrentThreadId(),qpc());
                     azfg::Transfer transfer;
                     if(d9_window(true))transfer=d9_present(call,i,probe_bb[i],qid);
+                    if(owned_play_mode&&armed&&burst_budget()&&menu_gate_enabled&&
+                       !transfer.dst&&menu_gate.miss_transfer(generation,qpc(),serial)){
+                        log("FG MENU_GATE_TRANSFER_RECOVERY call=%llu generation=%llu cutPacket=%llu qpc=%lld",
+                            call,generation,menu_gate.cut,qpc());
+                        off("owned_fg_history_gap");
+                    }
                     auto *owned=observe_owned_present(call,i,probe_bb[i]);
                     if(verify_owned_output&&owned&&!flags&&call&&transfer.dst){
                         const bool continuity=!armed||(last_generation==owned->gen&&owned->resolve==last_resolve+1&&!owned->reset);
@@ -1178,9 +1184,9 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                             if(!continuity){menu_suspend("owned_history_gap");off("owned_fg_history_gap");}
                             qualified=continuity&&menu_gate.candidate(owned->gen,owned->resolve,owned->id,qpc(),owned->reset,serial);
                             if(!qualified&&armed)off("owned_fg_menu_requalify");
-                            log("FG MENU_GATE_READY call=%llu generation=%llu packet=%llu resolve=%llu qualified=%d nativeRun=%u readyRun=%u active=%d cutPacket=%llu transitionPending=%d spanRequiredMs=%u nativeSpanTicks=%llu readySpanTicks=%llu qpc=%lld",
+                            log("FG MENU_GATE_READY call=%llu generation=%llu packet=%llu resolve=%llu qualified=%d nativeRun=%u readyRun=%u active=%d cutPacket=%llu transitionPending=%d spanRequiredMs=%u nativeSpanTicks=%llu readySpanTicks=%llu transferRecovery=%d qpc=%lld",
                                 call,generation,owned->id,owned->resolve,qualified,menu_gate.final.count,menu_gate.ready.count,menu_gate.active,menu_gate.cut,menu_gate.transition_pending,menu_gate.required_span_ms(),
-                                menu_gate.final.last-menu_gate.final.first,menu_gate.ready.last-menu_gate.ready.first,qpc());
+                                menu_gate.final.last-menu_gate.final.first,menu_gate.ready.last-menu_gate.ready.first,menu_gate.transfer_recovery,qpc());
                         }
                         const bool burst=burst_requested&&!burst_cancelled&&continuity&&qualified&&
                             burst_budget()&&owned_output_preflight()&&mfg_ready();

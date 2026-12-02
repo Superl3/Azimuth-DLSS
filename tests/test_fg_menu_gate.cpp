@@ -189,6 +189,29 @@ int main(){
     Gate low;low.configure(10000000,8,500,250,100);low.tagged();low.invalidate_transition(1,0);
     CHECK(low.required_span_ms()==500);
     CHECK(azmenu::default_recovery_span_ms==200);
+    // A transfer miss can retain qualification only while native Final stays
+    // continuous. The new history needs two fresh completed candidates.
+    Gate transfer;transfer.configure(1000);transfer.suspend(3,100);
+    for(Id i=0;i<8;++i){
+        CHECK(transfer.native_final(3,200+i,101+i,1000+i*30,101+i,true));
+        CHECK(transfer.candidate(3,200+i,101+i,1001+i*30,false,101+i)==(i==7));
+    }
+    transfer.tagged();
+    CHECK(transfer.miss_transfer(3,1215,108));
+    CHECK(!transfer.miss_transfer(3,1216,108));
+    CHECK(!transfer.candidate(3,207,108,1217,false,108));
+    CHECK(transfer.native_final(3,208,109,1240,109,true));
+    CHECK(!transfer.candidate(3,208,109,1241,true,109));
+    CHECK(transfer.native_final(3,209,110,1270,110,true));
+    CHECK(transfer.candidate(3,209,110,1271,false,110));
+    transfer.tagged();
+    CHECK(transfer.miss_transfer(3,1272,110));
+    CHECK(!transfer.native_final(3,210,0,1280,110,false));
+    CHECK(!transfer.transfer_recovery&&transfer.transition_pending);
+    CHECK(transfer.native_final(3,211,111,1300,111,true));
+    CHECK(!transfer.candidate(3,211,111,1301,true,111));
+    CHECK(transfer.native_final(3,212,112,1330,112,true));
+    CHECK(!transfer.candidate(3,212,112,1331,false,112));
     for(unsigned multiplier=2;multiplier<=6;++multiplier){
         CHECK(azplay::generated(multiplier)==multiplier-1);
         CHECK(azplay::supported(multiplier,5,true));

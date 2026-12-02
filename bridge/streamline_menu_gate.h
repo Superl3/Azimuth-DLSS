@@ -24,13 +24,23 @@ struct Gate {
     unsigned frames=8,span_ms=200,gap_ms=default_gap_ms,recovery_span_ms=default_recovery_span_ms;
     Run final,ready;
     bool active=false,ever_tagged=false,transition_pending=false,external_blocked=false;
+    bool transfer_recovery=false;
     unsigned required_span_ms()const{return transition_pending&&recovery_span_ms>span_ms?recovery_span_ms:span_ms;}
     Id ticks(unsigned ms)const{return frequency/1000*ms+(frequency%1000)*ms/1000;}
     void configure(Id f,unsigned n=8,unsigned span=200,unsigned gap=default_gap_ms,unsigned recovery=default_recovery_span_ms){
         frequency=f;frames=n;span_ms=span;gap_ms=gap;recovery_span_ms=recovery;
     }
     void suspend(Id gen,Id serial){
-        generation=gen;if(serial>cut)cut=serial;final={};ready={};active=false;
+        generation=gen;if(serial>cut)cut=serial;final={};ready={};active=false;transfer_recovery=false;
+    }
+    bool miss_transfer(Id gen,Id t,Id serial){
+        if(!active||transition_pending||recovery_span_ms>span_ms||!recent(gen,t)||
+           !final.qualified(frames,ticks(span_ms)))return false;
+        // Keep the continuous native Final run. Only fresh packets past the
+        // cutoff can supply a new SDK history.
+        if(serial>cut)cut=serial;
+        ready={};active=false;transfer_recovery=true;
+        return true;
     }
     void invalidate_transition(Id gen,Id serial){
         // Startup and an ordinary GPU-ready miss keep the short policy.
@@ -70,8 +80,9 @@ struct Gate {
         }
         ready.add(r,p,t);
         const Id span=ticks(required_span_ms());
-        return active||(final.qualified(frames,span)&&ready.qualified(frames,span));
+        return active||(final.qualified(frames,span)&&
+            (transfer_recovery?ready.count>=2:ready.qualified(frames,span)));
     }
-    void tagged(){active=true;ever_tagged=true;transition_pending=false;}
+    void tagged(){active=true;ever_tagged=true;transition_pending=false;transfer_recovery=false;}
 };
 }
