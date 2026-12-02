@@ -1,116 +1,68 @@
-# Azimuth-DLAA
+# Azimuth-DLSS
 
-NVIDIA DLAA support for Forza games running through [Azimuth](https://almost-there-games.itch.io/azimuth).
+**Unofficial NVIDIA DLAA, experimental DLSS Super Resolution and Frame Generation for Forza games running through [Azimuth](https://almost-there-games.itch.io/azimuth).**
 
-Azimuth-DLAA uses one shared D3D12/NGX core and small per-game render profiles. The current build automatically detects the supported game from its known render-pass shaders; users do not need separate FH2 and FH3 DLLs.
+> **v0.3.0-alpha.1 — release preparation.** The main branch retains the upstream-derived DLAA baseline until integration. New functionality is on the [release candidate branch](https://github.com/Superl3/Azimuth-DLSS/tree/experiment/release-prep-v0.3.0); CI is not real-game validation. There is no stable release of the new SR/FG path yet.
 
-## Supported games
+[Installation](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/INSTALL.md) · [Configuration and hotkeys](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/CONFIGURATION.md) · [Release gates](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/RELEASE_CHECKLIST.md) · [Development documentation](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/README.md) · [Issues](https://github.com/Superl3/Azimuth-DLSS/issues)
 
-| Game | Status | Validated Azimuth |
-| --- | --- | --- |
-| Forza Horizon 2 | Supported | 1.0.3, 1.0.4 |
-| Storm Island | Supported | 1.0.3, 1.0.4 |
-| Forza Horizon 2 Presents Fast & Furious | Supported | 1.0.3, 1.0.4 |
-| Forza Horizon 3 | Supported | 1.0.4 |
-| Forza Motorsport 5 | Planned / not supported yet | - |
-| Forza Motorsport 6 | Planned / not supported yet | - |
+## Features and compatibility
 
-## Installation
+Engine-aware temporal inputs, inherited DLAA, experimental lower-resolution DLSS SR and an owned-input Streamline DLSS-G path. The FH2 implementation preserves the existing native HDR post-processing route and the tested ReShade-chain workflow.
 
-1. Install Azimuth and make sure the game launches normally first.
-2. Copy `dxgi.dll` and `azimuth_ngx.dll` next to `azimuth.exe`.
-3. Provide `nvngx_dlss.dll` from an official NVIDIA DLSS SDK/runtime source if it is not included in the package you are using.
-4. Set anti-aliasing to **Off** in Azimuth.
-5. Launch a supported game.
+| Game | DLAA | SR | FG |
+| --- | --- | --- | --- |
+| Forza Horizon 2 | Upstream support | Experimental | Experimental fixed profile |
+| FH2 Storm Island / Fast & Furious | Upstream support | Not separately verified | Not verified |
+| Forza Horizon 3 | Upstream support | Not verified | Not supported by FH2 path |
+| Forza Motorsport 5/6 | Not supported | Not supported | Not supported |
 
-The mod automatically selects the correct game profile. `azimuth_dlaa.log` records which profile was detected.
+Upstream DLAA was validated on Azimuth 1.0.3/1.0.4 for FH2 and 1.0.4 for FH3. These are inherited results, not new alpha tests. The owned FH2 profile is fixed at **2592×1080 → 3840×1600, Quality, HUD Delta, NoJitter**. Prior free-roam evidence does not certify the latest build: a CPU lock-order risk caused a reported hang; the mitigation builds, but endurance, map return, natural resize and race/cutscene tests remain open.
+
+## Install the candidate
+
+1. Verify the original Azimuth installation launches, then close it.
+2. Download **Azimuth-DLSS-v0.3.0-alpha.1-windows-x64** from a successful [candidate Windows CI run](https://github.com/Superl3/Azimuth-DLSS/actions/workflows/sr-build.yml?query=branch%3Aexperiment%2Frelease-prep-v0.3.0). Extract separately and verify manifest and hashes.
+3. Use the supplied installer with explicit Direct or existing ReShade proxy mode. Do not overwrite an unknown front proxy. See [installation guide](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/INSTALL.md).
+4. Supply compatible official NVIDIA runtime binaries separately and turn native AA Off. Launch normally. Experimental SR and owned-play templates are disabled by default; enable only one and restart.
+
+The package does not contain NVIDIA runtime binaries, game assets, ReShade, NR addons or multiplier unlockers.
 
 ## Controls
 
-- **F11** - toggle DLAA on/off.
+| Default | Action |
+| --- | --- |
+| F11 | Legacy DLAA toggle (original behavior) |
+| F10 | Request FG pause/resume in direct FH2 owned-play |
+| F9 | Log FG request, mode and capabilities |
+| F8 | Capture in eligible manual debug mode |
 
-F11 works during gameplay and photo mode. If a photo-mode frame is completely stationary, the visible result may not update until the game redraws; moving the photo camera slightly forces a redraw.
+Change bindings in azimuth_controls.ini: F1–F24, optional Ctrl/Alt/Shift, or None. Foreground only; no key repeat. F10 never forces FG ON or recovers a stuck Present. FG resume needs fresh qualified inputs and valid SDK capabilities. SR resolution, quality, HDR and multiplier remain restart-only. No in-game overlay yet.
 
-## Optional NVIDIA Profile Inspector tweaks
+## Configuration
 
-These settings are not required for Azimuth-DLAA to work.
+- azimuth_controls.ini — hotkeys.
+- azimuth_sr.ini — standalone experimental SR.
+- azimuth_owned_play.ini — fixed FH2 owned SR + FG; new template requests FG OFF.
+- azimuth_debug.ini — developer-only diagnostics.
 
-DLAA presets can be forced by adding azimuth.exe to NVIDIA Profile Inspector and changing the DLSS preset there.
+Existing INIs are preserved by the installer. See [configuration](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/CONFIGURATION.md).
 
-At 4K, I found preset E (CNN) and K (Transformer Gen 1) are good choice while preset M (Transformer Gen 2) is too heavy with close to no difference.
+## Repository layout
 
-Results may vary depending on resolution.
+| Path | Purpose |
+| --- | --- |
+| src/ | D3D12 integration, game profiles, SR, controls |
+| bridge/ | NGX/Streamline backend and frame ownership |
+| release/ | Player configuration and install helper |
+| docs/ | User guides and development history |
+| tests/ | Host, GPU and evidence tests |
+| debug/, tools/ | Capture, analyzers and packaging |
 
-I also saw a substantial performance improvement on my system (RTX 4070 Ti Super + Ryzen 5600) by forcing Resizable BAR / ReBAR for the Azimuth.exe profile.
+Build with pinned SDK sources through GitHub Actions. Player and developer artifacts are separate. The [development index](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/README.md) preserves historical evidence links.
 
-## Architecture
+## Credits and licenses
 
-The source is deliberately split so adding another game does not require another fork of the mod:
+Fork of [a42-git/Azimuth-DLAA](https://github.com/a42-git/Azimuth-DLAA), based on [FH2-FSR4](https://github.com/aranhoso/FH2-FSR4) by aranhoso / Guilherme Fernandes Medeiros. Azimuth is by Almost There Games. The project retains the original profile architecture and credits.
 
-```text
-src/
-  hooks.c              shared D3D12 interception, MV replay and resolve dispatch
-  dlss.c               shared DLAA/temporal state and NGX bridge client
-  game_profile.h       per-game contract
-  game_profiles.c      registry + runtime profile selection
-  games/
-    fh2.c              FH2 hashes, MV reconstruction and compatibility flags
-    fh3.c              FH3 hashes, MV reconstruction and compatibility flags
-bridge/
-  ngx_bridge.cpp       shared NVIDIA NGX/DLSS bridge
-```
-
-A game profile owns only the things that are genuinely game-specific: exact motion-vector/resolve shader hashes, the motion-vector reconstruction shader, expected resolve formats, jitter depth formats, resolution scale, and any small compatibility flags.
-
-The shared core does not identify games by executable filename. It locks onto the first exact known game shader it sees and will not switch profiles later in the process. This keeps unrelated profiles isolated.
-
-For FM5/FM6, the intended workflow is to discover their render passes in a separate diagnostic branch and then add `src/games/fm5.c` / `fm6.c` plus one registry entry. The stable FH2/FH3 profile files should not need to be modified.
-
-## How it works
-
-For supported games Azimuth-DLAA:
-
-- identifies the exact scene color/depth resolve,
-- replays the game's velocity pass into full-resolution `R16G16_FLOAT` motion vectors,
-- injects temporal camera jitter using the game profile's scene-depth rules,
-- evaluates NVIDIA DLAA on the HDR scene image,
-- restores the game's D3D12 state,
-- and falls back to zero motion vectors with a history reset when the normal velocity pass stops in pause/photo states.
-
-FH2 and FH3 intentionally keep separate profile details. For example, their motion-vector constant-buffer row layouts differ, and FH3 requires additional D32 depth handling.
-
-## Logging and reports
-
-The mod writes `azimuth_dlaa.log` next to the DLLs. When reporting an issue, include the log, Azimuth version, GPU, NVIDIA driver, resolution, game/DLC, and where the problem occurred.
-
-## Building from source
-
-The build produces two project DLLs:
-
-- `dxgi.dll` - shared Azimuth/D3D12 hook and per-game integration
-- `azimuth_ngx.dll` - shared NVIDIA NGX/DLSS bridge
-
-The NGX bridge is built with MSVC, while the DXGI proxy is built with Zig/MinGW.
-
-1. Obtain the NVIDIA DLSS SDK separately and place it in `third_party/DLSS`, or set `DLSS_SDK`.
-2. From an x64 Visual Studio tools prompt, run `bridge\build_bridge.bat`.
-3. Run `./build.sh` to build `dxgi.dll`.
-4. Run `./build.sh release` to create a release ZIP after both project DLLs have been built.
-
-The release target intentionally does **not** bundle `nvngx_dlss.dll`.
-
-## Credits
-
-Azimuth-DLAA is based on [FH2-FSR4](https://github.com/aranhoso/FH2-FSR4) by **aranhoso / Guilherme Fernandes Medeiros**. That project provided the original foundation for the Azimuth/D3D12 hooking, scene integration, motion-vector reconstruction, and temporal anti-aliasing path used by the FH2 implementation.
-
-This mod is designed for [Azimuth](https://almost-there-games.itch.io/azimuth), an independent project by **Almost There Games**.
-
-## Licenses
-
-The Azimuth-DLAA source code is distributed under the MIT License. See `LICENSE`.
-
-NVIDIA DLSS/NGX SDK components are governed by NVIDIA's own license. See `LICENSE-NVIDIA-DLSS.txt`.
-
-NVIDIA SDK files are not part of this repository's MIT-licensed source.
-
-Azimuth-DLAA is an unofficial community mod and is not affiliated with NVIDIA, Microsoft, Xbox, Playground Games, Turn 10 Studios, or Almost There Games.
+Project code is MIT licensed ([LICENSE](LICENSE)). NVIDIA DLSS/NGX and Streamline are governed by their own licenses; SDK components are not relicensed. RenderDoc notices are retained. Unofficial community mod; no affiliation with NVIDIA, Microsoft, Xbox, Playground Games, Turn 10 Studios or Almost There Games.
