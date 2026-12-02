@@ -197,21 +197,23 @@ int main(){
         CHECK(transfer.candidate(3,200+i,101+i,1001+i*30,false,101+i)==(i==7));
     }
     transfer.tagged();
-    CHECK(transfer.miss_transfer(3,1215,108));
-    CHECK(!transfer.miss_transfer(3,1216,108));
-    CHECK(!transfer.candidate(3,207,108,1217,false,108));
-    CHECK(transfer.native_final(3,208,109,1240,109,true));
+    CHECK(transfer.miss_transfer(3,1215,109));
+    CHECK(!transfer.miss_transfer(3,1216,109));
+    CHECK(!transfer.candidate(3,207,108,1217,false,109));
+    CHECK(!transfer.native_final(3,208,109,1240,109,true));
     CHECK(!transfer.candidate(3,208,109,1241,true,109));
     CHECK(transfer.native_final(3,209,110,1270,110,true));
-    CHECK(transfer.candidate(3,209,110,1271,false,110));
+    CHECK(!transfer.candidate(3,209,110,1271,true,110));
+    CHECK(transfer.native_final(3,210,111,1300,111,true));
+    CHECK(transfer.candidate(3,210,111,1301,false,111));
     transfer.tagged();
-    CHECK(transfer.miss_transfer(3,1272,110));
-    CHECK(!transfer.native_final(3,210,0,1280,110,false));
+    CHECK(transfer.miss_transfer(3,1302,111));
+    CHECK(!transfer.native_final(3,211,0,1310,111,false));
     CHECK(!transfer.transfer_recovery&&transfer.transition_pending);
-    CHECK(transfer.native_final(3,211,111,1300,111,true));
-    CHECK(!transfer.candidate(3,211,111,1301,true,111));
     CHECK(transfer.native_final(3,212,112,1330,112,true));
-    CHECK(!transfer.candidate(3,212,112,1331,false,112));
+    CHECK(!transfer.candidate(3,212,112,1331,true,112));
+    CHECK(transfer.native_final(3,213,113,1360,113,true));
+    CHECK(!transfer.candidate(3,213,113,1361,false,113));
     for(unsigned multiplier=2;multiplier<=6;++multiplier){
         CHECK(azplay::generated(multiplier)==multiplier-1);
         CHECK(azplay::supported(multiplier,5,true));

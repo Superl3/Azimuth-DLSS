@@ -59,9 +59,12 @@ struct Gate {
         if(gen!=generation||external_blocked||!frequency||!valid||!r||!p||!t){
             invalidate_transition(gen,serial);return false;
         }
-        if(p<=cut)return false; // already excluded, never use it to requalify
+        const bool excluded=p<=cut;
+        if(excluded&&!transfer_recovery)return false;
         if(!final.follows(r,p,t,ticks(gap_ms))){suspend(gen,serial);return false;}
-        final.add(r,p,t);return true;
+        // In-flight packets can still prove that native Final continued.
+        // The cutoff continues to exclude them from candidate selection.
+        final.add(r,p,t);return !excluded;
     }
     bool recent(Id gen,Id t)const{
         return !external_blocked&&frequency&&gen==generation&&final.count&&t>=final.last&&t-final.last<=ticks(gap_ms);
