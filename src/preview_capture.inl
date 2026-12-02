@@ -32,6 +32,7 @@ typedef struct {
  } AzpvBatch;
 typedef struct {
     unsigned long long resolve;
+    unsigned long sr_epoch;
     ID3D12Resource *scene,*sr_snapshot; /* retained to process exit */
     AzpvBatch *core_batch;
     uintptr_t postfx,composite,hdr_copy,hdr_copy_list;
@@ -262,6 +263,7 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     int wanted=!dlss_sr_play_mode()&&azdbg.active&&azdbg.id==1&&azdbg.observed<azpv_capture_group_limit();
     int live=azvis_window_locked()&&(!azvis_hdr||azvis_hdr_live||wanted);
     unsigned long long resolve=azt_frame+1;
+    unsigned long sr_epoch=dlss_owned_sr_epoch();
     ListState *s=state_for(cl);
     if(s&&!s->trace_recording_id)s->trace_recording_id=++azt_generation;
     unsigned long long recording=s?s->trace_recording_id:0;
@@ -277,7 +279,7 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     if(dlss_sr_play_mode()&&live)++azpv_play_attempts;
     if(group==AZPV_TOTAL){if(live){if(dlss_sr_play_mode()){++azpv_play_busy;dlss_sr_play_miss();}log_msg("VISIBLE SKIP resolve=%llu stage=producer reason=slot_busy",resolve);}goto done;}
     int capture=group<AZPV_GROUPS;
-    AzpvGroup *g=&azpv_groups[group];g->resolve=resolve;g->visible.enabled=live;
+    AzpvGroup *g=&azpv_groups[group];g->resolve=resolve;g->sr_epoch=sr_epoch;g->visible.enabled=live;
     ID3D12Resource_AddRef(color);g->scene=color;g->requested_mask=15u;
     AzpvBatch *batch=preview_batch(group,cl,recording);
     if(!batch){log_msg("PREVIEW FAILED resolve=%llu reason=core_batch",resolve);goto done;}
@@ -319,6 +321,7 @@ static void preview_hdr_copy(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_C
     for(unsigned i=0;i<AZPV_TOTAL;++i){
         AzpvGroup *g=&azpv_groups[i];
         if(!g->resolve||g->resolve!=resolve||g->postfx!=(uintptr_t)src->pResource||g->postfx_seen!=1u)continue;
+        if(azvis_owned_session&&(!dlss_owned_sr_active()||g->sr_epoch!=dlss_owned_sr_epoch()))continue;
         if(g->hdr_copy){g->hdr_copy_ambiguous=1;g->hdr_copy_full=0;continue;}
         D3D12_RESOURCE_DESC a,b;src->pResource->lpVtbl->GetDesc(src->pResource,&a);dst->pResource->lpVtbl->GetDesc(dst->pResource,&b);
         int full=!x&&!y&&!z&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
@@ -437,6 +440,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     for(unsigned i=0;i<AZPV_TOTAL;++i){
         AzpvGroup *g=&azpv_groups[i];int fg_capture=i<AZPV_GROUPS&&azvis_fg_probe&&!azpv_done;int capture=i<AZPV_GROUPS&&!azpv_temporal_probe&&!azvis_fg_probe;
         if(!g->resolve||g->resolve!=resolve||(capture&&azpv_done))continue;
+        if(azvis_owned_session&&(!dlss_owned_sr_active()||g->sr_epoch!=dlss_owned_sr_epoch()))continue;
         ++matched_group;
         unsigned bit=hash==0x479be24a?1u:hash==0xa7840ad0?2u:4u;
         const char *name=bit==1?"preoverlay":bit==2?"composite":"final";
@@ -592,13 +596,13 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     if(dlss_sr_play_mode()&&routed)++azpv_play_recorded;
     /* Final is an observation boundary even when candidate claim failed.
        Bypass sampled PREVIEW/POSTFX/VISIBLE rows only for bounded loss evidence. */
-    if(dlss_sr_play_mode()&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)){
+    if((dlss_sr_play_mode()||azvis_owned_session)&&dlss_owned_sr_active()&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)){
         static unsigned loss_rows;static int in_gap;
         if(!routed&&!in_gap&&loss_rows<32u){
             ++loss_rows;
             int logged=0;
             for(unsigned i=0;i<AZPV_TOTAL;++i){
-                AzpvGroup *g=&azpv_groups[i];if(!g->resolve||g->resolve!=resolve)continue;
+                AzpvGroup *g=&azpv_groups[i];if(!g->resolve||g->resolve!=resolve||g->sr_epoch!=dlss_owned_sr_epoch())continue;
                 AzpvBatch *b=g->core_batch;
                 const char *reason=!g->loss_candidates?"no_recognized_preoverlay":g->loss_decision!=1?"candidate_claim":!g->loss_draw?"draw_gate":!g->loss_producer?"producer":!g->loss_batch?"batch":!g->loss_bindings?"bindings":!g->loss_replay?"replay":!g->visible.pre_ready?"visible_begin":!g->visible.composite_ready?"composite":"final";
                 log_msg("SR LIVE_LOSS resolve=%llu reason=%s traceGeneration=%llu preGeneration=%llu finalRecording=%llu preRecording=%llu producerRecording=%llu producerState=%d producerCurrent=%d scene=%p snapshot=%p preInput=%p preInputId=%llu preTarget=%p preTargetId=%llu expected=%p finalTarget=%p finalTargetId=%llu list=%p candidates=%u rejected=%u decision=%d seenBefore=%u seenAfter=%u seenNow=%u preMissing=0x%x finalMissing=0x%x draw=%d producer=%d batch=%d bindings=%d replay=%d pre=%d composite=%d qpc=%lld",resolve,reason,generation,g->loss_generation,s->trace_recording_id,g->loss_recording,b?b->recording:0,b?b->life.state:0,b?b->life.current:0,(void *)g->scene,(void *)g->sr_snapshot,(void *)g->loss_input,g->loss_input_id,(void *)g->loss_target,g->loss_target_id,(void *)g->loss_expected,(void *)identity,target_id,(void *)cl,g->loss_candidates,g->loss_rejects,g->loss_decision,g->loss_seen_before,g->loss_seen_after,g->postfx_seen,g->loss_missing,missing,g->loss_draw,g->loss_producer,g->loss_batch,g->loss_bindings,g->loss_replay,g->visible.pre_ready,g->visible.composite_ready,azvis_qpc());

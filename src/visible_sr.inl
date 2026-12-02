@@ -26,7 +26,7 @@ typedef struct {
 static int azvis_window_locked(void){
     return azvis_enabled&&!InterlockedCompareExchange(&azvis_chain_changed,0,0)&&azdbg.id==1&&
         (dlss_sr_play_mode()?dlss_sr_play_available():
-            azvis_owned_session||GetTickCount64()-azdbg.started_ms<azvis_ms);
+            (azvis_owned_session?dlss_owned_sr_active():GetTickCount64()-azdbg.started_ms<azvis_ms));
 }
 static void visible_init(void){
     char b[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",b,sizeof(b));

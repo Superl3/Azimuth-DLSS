@@ -306,6 +306,7 @@ void d9_begin_epoch(){
 }
 bool d9_window(bool observe){
     if(!probe_contract_enabled)return false;
+    if(!runtime_capture_enabled())observe=false;
     if(!observe){
         if(d9_running){d9_contract.reset();d9_copy_fences={};d9_running=false;d9_unknown_final_gap=false;}
         return false;

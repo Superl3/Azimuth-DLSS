@@ -31,6 +31,13 @@ unsigned dlss_debug_ini_uint(const wchar_t *key,unsigned fallback);
 ID3D12Resource *dlss_sr_route_output(void);
 void dlss_sr_route_result(int displayed);
 void dlss_toggle(void);
+/* Owned launcher, non-jittered preview only. Hotkey thread publishes
+   requests; Resolve owns temporal state. Epoch identifies SR work. */
+int dlss_owned_runtime_supported(void);
+void dlss_owned_request_sr(void);
+int dlss_owned_apply_sr(void);
+int dlss_owned_sr_active(void);
+unsigned long dlss_owned_sr_epoch(void);
 /* Jitter for the frame currently being recorded, in render pixels. Returns 0 when off. */
 int dlss_jitter(float *x, float *y);
 /* Runs DLAA on `color` in place (through an internal output texture and a copy).

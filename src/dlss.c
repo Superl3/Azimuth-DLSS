@@ -65,6 +65,8 @@ static unsigned sr_guide_log_budget=16;
 typedef int (*PfnNgxSetGuides)(const AzSRGuideOptions *);
 static PfnNgxSetGuides p_set_guides;
 static volatile LONG sr_play_disabled,sr_play_reset;
+static int sr_owned_runtime;
+static volatile LONG sr_owned_requested,sr_owned_applied;
 static AzSRSize sr_fixed_render;
 typedef int (*PfnNgxSetPreset)(int);
 static PfnNgxSetPreset p_set_preset;
@@ -231,6 +233,10 @@ static void sr_read_config(void) {
         n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PREVIEW_JITTER",b,sizeof(b));
         sr_preview_jitter=n==1&&b[0]=='1';
         log_msg("PREVIEW TEMPORAL viewportJitter=%d (experimental; original displayed scene may be jittered)",sr_preview_jitter);
+        wchar_t owned[2],session[2];
+        sr_owned_runtime=!sr_play&&!sr_preview_jitter&&
+            GetEnvironmentVariableW(L"FH2_OWNED_PLAY",owned,2)==1&&owned[0]==L'1'&&
+            GetEnvironmentVariableW(L"FH2_OWNED_SESSION",session,2)==1&&session[0]==L'1';
     }
     if (sr_mode == AZSR_ROUTE) {
         n = GetEnvironmentVariableA("AZIMUTH_SR_ROUTE_JITTER", b, sizeof(b));
@@ -328,8 +334,33 @@ void dlss_init(ID3D12Device *d) {
     sr_read_config();
 }
 
+int dlss_owned_runtime_supported(void){return sr_owned_runtime;}
+void dlss_owned_request_sr(void){
+    if(sr_owned_runtime)InterlockedIncrement(&sr_owned_requested);
+}
+unsigned long dlss_owned_sr_epoch(void){
+    return (unsigned long)InterlockedCompareExchange(&sr_owned_applied,0,0);
+}
+int dlss_owned_sr_active(void){
+    if(!sr_owned_runtime)return 1;
+    LONG applied=InterlockedCompareExchange(&sr_owned_applied,0,0);
+    return !(applied&1)&&applied==InterlockedCompareExchange(&sr_owned_requested,0,0);
+}
+int dlss_owned_apply_sr(void){
+    if(!sr_owned_runtime)return 0;
+    LONG requested=InterlockedCompareExchange(&sr_owned_requested,0,0);
+    if(requested==InterlockedCompareExchange(&sr_owned_applied,0,0))return 0;
+    /* Render-thread boundary. Do not clear sr_blocked, metadata, or
+       other permanent safety failures. A skipped transition frame
+       cannot donate motion/history to the new epoch. */
+    need_reset=1;jitter_live=0;jitter_used=0;
+    InterlockedExchange(&sr_route_visible,0);
+    InterlockedExchange(&sr_owned_applied,requested);
+    log_msg("SR USER_APPLIED enabled=%d epoch=%lu reset=1 skipTransitionResolve=1",!(requested&1),(unsigned long)requested);
+    return 1;
+}
 int dlss_enabled(void) {
-    return enabled&&(!sr_play||dlss_sr_play_available());
+    return enabled&&(!sr_play||dlss_sr_play_available())&&dlss_owned_sr_active();
 }
 
 void dlss_toggle(void) {

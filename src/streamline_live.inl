@@ -9,6 +9,7 @@ static IDXGISwapChain1 *azsl_managed_chain;
 static int azsl_d61_final_write,azsl_d61_trace,azsl_owned_play_compact,azsl_transition_trace;
 static int (__cdecl *azsl_ready)(void);
 static void (__cdecl *azsl_set_gameplay_ready)(void);
+static void (__cdecl *azsl_request_runtime)(unsigned);
 static volatile LONG azsl_gameplay_ready;
 static void (__cdecl *azsl_register_queue)(ID3D12CommandQueue *);
 static int (__cdecl *azsl_native_chain)(IDXGISwapChain1 *,IDXGISwapChain1 **);
@@ -57,6 +58,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_before,"azslBeforePresent");AZSL_LOAD(azsl_after,"azslAfterPresent");AZSL_LOAD(azsl_observe_final,"azslObserveFinal");
     AZSL_LOAD(azsl_owned_physical,"azslObserveOwnedPhysical");
     AZSL_LOAD(azsl_set_gameplay_ready,"azslSetGameplayReady");
+    AZSL_LOAD(azsl_request_runtime,"azslRequestRuntime");
 #undef AZSL_LOAD
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){
         log_msg("STREAMLINE CHAIN_PREPARE missing_native_gameplay_export");return 0;

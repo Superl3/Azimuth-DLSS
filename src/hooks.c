@@ -1180,6 +1180,14 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     int fallback = 0;
 
     count_frame();
+    if(dlss_owned_apply_sr()){
+        dlss_mv_seq=seq;dlss_end_frame(0);
+        sr_trace_resolved(cl,scene_color,NULL);
+        return;
+    }
+    /* While paused, consume only the MV sequence number, never its data.
+       The resumed epoch must have a genuinely new velocity pass. */
+    if(dlss_owned_runtime_supported()&&!dlss_owned_sr_active())dlss_mv_seq=seq;
     if (!dlss_enabled() || !scene_color || !scene_depth || !mv_tex || dlss_sr_trace_only() ||
         (dlss_sr_mode()==AZSR_ROUTE && !sr_trace_route_ready())) {
         if (dlss_sr_mode()==AZSR_ROUTE) dlss_sr_route_result(0);
@@ -1396,6 +1404,52 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
 
 /* ---------------------------------------------------------------- hotkey */
 
+/* The normal owned launcher deliberately uses preview + AutoTest.
+   Only that explicit non-jittered live session gets these controls;
+   legacy F11 and bounded diagnostic F8 keep their original behavior. */
+static void poll_owned_hotkeys(void){
+    static int loaded;
+    static UINT keys[3]={VK_F11,VK_F10,VK_F9};
+    static SHORT last[3];
+    if(!dlss_owned_runtime_supported()||!azvis_owned_session||!azsl_managed_chain||!azsl_request_runtime)return;
+    if(!loaded){
+        wchar_t path[MAX_PATH];
+        DWORD n=GetModuleFileNameW(NULL,path,ARRAYSIZE(path));
+        if(n&&n<ARRAYSIZE(path)){
+            while(n&&path[n-1]!=L'\\')--n;
+            if(n&&n+ARRAYSIZE(L"azimuth_owned_play.ini")<=ARRAYSIZE(path)){
+                lstrcpyW(path+n,L"azimuth_owned_play.ini");
+                const wchar_t *names[]={L"KeySR",L"KeyFG",L"KeyMultiplier"};
+                for(unsigned i=0;i<3;++i)keys[i]=GetPrivateProfileIntW(L"Hotkeys",names[i],(INT)keys[i],path);
+            }
+        }
+        for(unsigned i=0;i<3;++i){
+            /* F1-F24 or 0; F8 belongs to diagnostics. Duplicate
+               assignments are disabled rather than firing two actions. */
+            if(keys[i]&&(keys[i]<VK_F1||keys[i]>VK_F24||keys[i]==VK_F8))keys[i]=0;
+            for(unsigned j=0;j<i;++j)if(keys[i]&&keys[i]==keys[j])keys[i]=0;
+            last[i]=keys[i]?GetAsyncKeyState((int)keys[i])&0x8000:0;
+        }
+        loaded=1;
+        log_msg("HOTKEY CONFIG sr=%u fg=%u multiplier=%u source=azimuth_owned_play.ini",keys[0],keys[1],keys[2]);
+        return;
+    }
+    HWND fg=GetForegroundWindow();DWORD pid=0;
+    if(fg)GetWindowThreadProcessId(fg,&pid);
+    int ready=InterlockedCompareExchange(&azvis_trace_active,0,0)!=0;
+    for(unsigned i=0;i<3;++i){
+        SHORT now=keys[i]?GetAsyncKeyState((int)keys[i])&0x8000:0;
+        if(now&&!last[i]&&pid==GetCurrentProcessId()){
+            if(!ready)log_msg("HOTKEY IGNORED action=%u reason=initial_scene_not_ready",i+1);
+            else{
+                if(i==0)dlss_owned_request_sr();
+                azsl_request_runtime(i+1); /* atomic mailbox only, no SDK call */
+                log_msg("HOTKEY REQUEST action=%u key=%u qpc=%lld",i+1,keys[i],azvis_qpc());
+            }
+        }
+        last[i]=now;
+    }
+}
 static void poll_f11(void) {
     static SHORT last;
     if(azpv_auto_test)return;
@@ -1431,6 +1485,7 @@ static volatile LONG hotkey_thread_started;
 static DWORD WINAPI hotkey_thread_main(LPVOID unused) {
     (void)unused;
     for (;;) {
+        poll_owned_hotkeys();
         poll_f11();
         poll_f8();
         Sleep(10);

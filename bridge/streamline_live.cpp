@@ -30,6 +30,7 @@
 #include "streamline_frame_contract.h"
 #include "streamline_menu_gate.h"
 #include "streamline_play_policy.h"
+#include "streamline_runtime_policy.h"
 #include "streamline_owned_preflight_policy.h"
 #include "owned_tag_policy.h"
 #include "streamline_chain_policy.h"
@@ -80,6 +81,13 @@ bool owned_play_mode=false,owned_play_compact=false,transition_trace=false;
 unsigned owned_multiplier=2,owned_max_generated=0;
 uint64_t owned_caps_generation=0;
 bool owned_caps_known=false;
+// Hotkey publication is lock-free; all applied state and SDK calls belong
+// to the managed Present path under the existing metadata lock.
+std::atomic<azruntime::Word> runtime_requested{azruntime::initial};
+azruntime::Word runtime_applied=azruntime::initial;
+bool runtime_capture_enabled(){
+    return !owned_play_mode||azruntime::capture(runtime_requested.load(),runtime_applied);
+}
 bool compact_detail(const char *fmt){
     static const char *const prefixes[]={"FG D5_EXECUTE ","FG D5_PRESENT ","FG D5_FENCE ","FG D5_FENCE_DONE ","FG D6_LIST ","FG D6_FINAL_EXECUTE ","FG D6_FINAL_RECORD ","FG TRANSFER_","FG PROBE_COPY ","FG INVALIDATE ","FG STAGE_SUBMIT ","FG CAMERA_RECORD ","FG CORE_RECORD ","FG FINAL_RECORD ","FG DEFERRED_READY ","FG DEFERRED_REUSE ","FG DEFERRED_PENDING ","FG MENU_GATE_FINAL ","FG MENU_GATE_READY ","FG PRESENT_SKIP ","FG D9_PRESENT "};
     for(auto p:prefixes)if(!std::strncmp(fmt,p,std::strlen(p)))return true;
@@ -606,7 +614,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     std::vector<Record*> used;
     std::vector<std::pair<uint64_t,Op>> ops;
     // Preserve original recording facts separately from strict repeat rejection.
-    bool observe=uav_probe&&gameplay_gate();
+    bool observe=uav_probe&&gameplay_gate()&&runtime_capture_enabled();
     if(observe&&!azplay::observe(owned_play_mode,probe_execute_serial,probe_execute_limit)){
         if(!probe_execute_capped)log("FG D5_LIMIT kind=execute max=%u generation=%llu qpc=%lld",probe_execute_limit,generation,qpc());
         probe_execute_capped=true;observe=false;
@@ -614,6 +622,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     uint64_t observe_execute=observe?++probe_execute_serial:0;
     uint64_t observed_submit=submission_serial+1;
     uint64_t observed_gen=generation;
+    const auto observed_runtime=runtime_applied;
     uint64_t observed_qid=observe_execute?probe_queue_identity(q):0;
     bool contract=d9_window(observe);
     bool contract_copy=false;
@@ -723,7 +732,7 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         else{if(v.submit==sub)v.fence=f;++it;}
     }
     if(lineage.size()>512){lineage.clear();fatal=true;}
-    if(contract&&d9_running&&generation==observed_gen){
+    if(contract&&d9_running&&generation==observed_gen&&runtime_applied==observed_runtime&&runtime_capture_enabled()){
         d9_contract.finish(sub,qpc(),bool(f));
         if(contract_copy&&f)d9_remember_copy(observe_execute,sub,observed_gen,f);
     }
@@ -763,6 +772,27 @@ void discard_deferred_pending(){
     for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i)
         if(ring[i].gen==generation)
             deferred_observed_resolve=(std::max)(deferred_observed_resolve,ring[i].resolve);
+}
+void apply_runtime_request(){
+    if(!owned_play_mode)return;
+    const auto requested=runtime_requested.load();
+    if(requested==runtime_applied)return;
+    const unsigned steps=azruntime::cycle_delta(runtime_applied,requested);
+    const bool known=owned_caps_known&&owned_caps_generation==generation;
+    const unsigned old_multiplier=owned_multiplier;
+    const unsigned next=azruntime::multiplier(old_multiplier,owned_max_generated,known,steps);
+    // Do not change swapchain generation or bypass permanent SDK failures.
+    // Off first, cut all existing packets, retain every fence/SDK reference.
+    off("user_runtime_change");
+    menu_suspend("user_runtime_change",true);
+    for(auto &p:ring)if(p.id&&!p.tagged)p.bad=true;
+    discard_deferred_pending();
+    d9_window(false);
+    lineage.clear();
+    owned_multiplier=next;
+    runtime_applied=requested;
+    log("FG USER_APPLIED revision=%u srRequested=%d fgRequested=%d effective=%d oldMultiplier=%u multiplier=%u cycleSteps=%u capsKnown=%d maxGenerated=%u cutPacket=%llu cancelled=%d fatal=%d generation=%llu qpc=%lld",
+        azruntime::revision(requested),azruntime::sr(requested),azruntime::fg(requested),runtime_capture_enabled(),old_multiplier,next,steps,known,owned_max_generated,menu_gate.cut,burst_cancelled,fatal,generation,qpc());
 }
 Packet *observe_owned_present(uint64_t call,unsigned index,uint64_t destination,uint64_t &pending_final){
     if(!observe_deferred_output||!destination)return nullptr;
@@ -1206,6 +1236,15 @@ AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
     if(!patch(q.Get(),10,reinterpret_cast<void*>(&execute))){fatal=true;log("FG FATAL native_queue_hook_failed queue=%p",q.Get());}
     else probe_queue_hooks(q.Get());
 }
+AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
+    // One foreground hotkey producer; CAS also preserves ordering if
+    // another request is published concurrently. No SDK/DXGI or lock.
+    auto old=runtime_requested.load();
+    for(;;){
+        const auto next=azruntime::request(old,action);
+        if(next==old||runtime_requested.compare_exchange_weak(old,next))return;
+    }
+}
 AZEXPORT int __cdecl azslReady(){std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT void __cdecl azslSetGameplayReady(){
     std::lock_guard<MetadataMutex> g(lock);
@@ -1261,7 +1300,7 @@ AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned co
 }
 AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCommandList *cl,uint64_t resolve,uint64_t recording,uint64_t seq,D3D12_CPU_DESCRIPTOR_HANDLE *rt){
     std::lock_guard<MetadataMutex> g(lock);
-    if(!initialized||fatal||!managed_color_ready()||!producer_ready()||!rt||!resolve||!recording||!wrapper||!gameplay_gate())return 0;
+    if(!initialized||fatal||!runtime_capture_enabled()||!managed_color_ready()||!producer_ready()||!rt||!resolve||!recording||!wrapper||!gameplay_gate())return 0;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     if(!n||n.Get()==cl||!hook_list(n.Get()))return 0;
     auto &r=record(n.Get());if(!r.known||r.submitted)return 0;
@@ -1290,7 +1329,7 @@ AZEXPORT void __cdecl azslCameraEnd(ID3D12GraphicsCommandList *cl,uint64_t id){
     add(n.Get(),{cam,0,0,id});
 }
 AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *depth,ID3D12Resource *mv,unsigned state,uint64_t resolve,uint64_t recording,uint64_t seq,int reset,int fresh,int jitter){
-    std::lock_guard<MetadataMutex> g(lock);auto *p=packet_for(resolve,seq);
+    std::lock_guard<MetadataMutex> g(lock);if(!runtime_capture_enabled())return;auto *p=packet_for(resolve,seq);
     if(!p||p->core.record)return;
     auto n=native<ID3D12GraphicsCommandList>(cl);if(!fresh||jitter||!n||n.Get()==cl||!hook_list(n.Get())){p->bad=true;return;}
     auto &r=record(n.Get());if(!r.known||r.submitted){p->bad=true;return;}
@@ -1305,10 +1344,10 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
     add(n.Get(),{core,0,0,p->id});
 }
 AZEXPORT int __cdecl azslWantsFinal(uint64_t resolve){
-    std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;
+    std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&runtime_capture_enabled()&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;
 }
 AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording){
-    std::lock_guard<MetadataMutex> g(lock);auto *p=final_packet(resolve);
+    std::lock_guard<MetadataMutex> g(lock);if(!runtime_capture_enabled())return;auto *p=final_packet(resolve);
     if(!p||p->final.record)return;auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target),h=native<ID3D12Resource>(hudless);
     if(!n||n.Get()==cl||!hook_list(n.Get())||!t||!h){p->bad=true;return;}
@@ -1333,7 +1372,7 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
 }
 AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
     std::lock_guard<MetadataMutex> g(lock);
-    if(!probe_final_write_enabled||!initialized||fatal||!managed_color_ready()||!uav_probe||!gameplay_gate())return;
+    if(!probe_final_write_enabled||!initialized||fatal||!runtime_capture_enabled()||!managed_color_ready()||!uav_probe||!gameplay_gate())return;
     auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target);
     auto id=t?cookie(t.Get()):0;
@@ -1399,6 +1438,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(metadata_depth!=1){lock_event("before_present","reject_nested",call);return 0;}
     if(verify_owned_output)poll_owned_output();
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;
+    apply_runtime_request();
     if(!initialized||fatal||!managed_color_ready()){
         menu_suspend("chain_not_ready");off("chain_or_hooks_or_gameplay_gate");return 1;
     }
@@ -1419,6 +1459,14 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     }
     if(!initialized||fatal||!managed_color_ready()||active.gen!=generation||metadata_depth!=1){
         menu_suspend("chain_query_transition",true);off("chain_query_transition");
+        d9_window(false);discard_deferred_pending();return 1;
+    }
+    // A hotkey can arrive during the unlocked chain query. Apply only
+    // at this same managed boundary, before any owned output or SDK tag.
+    apply_runtime_request();
+    if(!runtime_capture_enabled()){
+        if(armed)off("user_runtime_paused");
+        if(uav_probe)probe_poll_fences();
         d9_window(false);discard_deferred_pending();return 1;
     }
     // A producer may have invalidated the history while DXGI was queried.

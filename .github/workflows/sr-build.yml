@@ -156,6 +156,10 @@ jobs:
           if errorlevel 1 exit /b 1
           build\test_fg_menu_gate.exe
           if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge tests\test_fg_runtime_policy.cpp /Fo"build\test_fg_runtime_policy.obj" /Fe"build\test_fg_runtime_policy.exe"
+          if errorlevel 1 exit /b 1
+          build\test_fg_runtime_policy.exe
+          if errorlevel 1 exit /b 1
           cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge tests\test_fg_chain_policy.cpp /Fo"build\test_fg_chain_policy.obj" /Fe"build\test_fg_chain_policy.exe"
           if errorlevel 1 exit /b 1
           build\test_fg_chain_policy.exe
