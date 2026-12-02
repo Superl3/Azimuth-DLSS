@@ -61,6 +61,17 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");
     SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",L"3840x1600");
     SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",L"quality");
+    /* Keep the validated profile and no-jitter contract. Expose the existing
+       NGX preset hint and bounded dynamic-sampler LOD policy for controlled
+       A/B trials; omitted values keep the established baseline. */
+    wchar_t preset[32],lod[32];
+    DWORD preset_n=GetPrivateProfileStringW(L"Quality",L"SRPreset",L"default",preset,ARRAYSIZE(preset),ini);
+    DWORD lod_n=GetPrivateProfileStringW(L"Quality",L"SRLodBias",L"off",lod,ARRAYSIZE(lod),ini);
+    if(preset_n==ARRAYSIZE(preset)-1)lstrcpyW(preset,L"default");
+    if(lod_n==ARRAYSIZE(lod)-1)lstrcpyW(lod,L"off");
+    SetEnvironmentVariableW(L"AZIMUTH_SR_PRESET",preset);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_LOD_BIAS",lod);
+    log_msg("OWNED QUALITY_CONFIG preset=%ls lodBias=%ls jitter=0 startupOnly=1",preset,lod);
     SetEnvironmentVariableW(L"AZIMUTH_SR_HUD",L"delta");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_VISIBLE_HDR",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_HDR_LIVE",hdr?L"1":L"0");

@@ -1083,13 +1083,47 @@ static void record_mv_pass_indexed(ID3D12GraphicsCommandList *cl, ListState *s, 
     ReleaseSRWLockExclusive(&mv_lock);
 }
 
-static BOOL note_scene_resources(ListState *s) {
+/* Observe the producer before PREVIEW has a group. A final candidate with
+   missing=0 does not establish that native velocity or NGX ran.
+   These counters are diagnostic only and never authorize a replay. */
+static volatile LONG64 azprod_mv_draws,azprod_mv_attempts;
+static void azprod_note_mv(ListState *s,ID3D12PipelineState *variant){
+    if(!azvis_owned_session)return;
+    InterlockedIncrement64(&azprod_mv_draws);
+    if(s&&s->num_vp&&variant&&!dlss_sr_trace_only())InterlockedIncrement64(&azprod_mv_attempts);
+}
+enum AzprodReason {
+    AZPROD_OK=0, AZPROD_SCENE_BINDINGS, AZPROD_SCENE_VIEW_MAP, AZPROD_SCENE_FORMAT,
+    AZPROD_USER_TRANSITION, AZPROD_USER_OFF, AZPROD_INPUT_MISSING,
+    AZPROD_NO_FRESH_MV, AZPROD_EVALUATE_FAILED
+};
+static void azprod_edge(ListState *s,ID3D12GraphicsCommandList *cl,enum AzprodReason why,LONG64 seq,LONG64 consumed){
+    if(!azvis_owned_session)return;
+    static const char *const reasons[]={"ok","scene_bindings","scene_view_map","scene_format",
+        "user_transition","user_off","input_missing","no_fresh_mv","evaluate_rejected_or_failed"};
+    static volatile LONG prior=-1,reports;
+    LONG old=InterlockedExchange(&prior,(LONG)why);
+    if(old==(LONG)why||InterlockedIncrement(&reports)>128)return;
+    AcquireSRWLockShared(&azt_lock);
+    unsigned long long next=azt_frame+1,gen=azt_generation;
+    ReleaseSRWLockShared(&azt_lock);
+    log_msg("SR PRODUCER_EDGE nextResolve=%llu reason=%s prior=%ld recording=%llu traceGeneration=%llu list=%p pso=%p mvSeq=%lld consumedMvSeq=%lld nativeMvDraws=%lld replayAttempts=%lld color=%p depth=%p mv=%p rtvCount=%u dsv=%d vpCount=%u srEpoch=%lu qpc=%lld",
+        next,reasons[why],(long)old,s?s->trace_recording_id:0,gen,(void *)cl,s?(void *)s->pso:NULL,
+        (long long)seq,(long long)consumed,
+        (long long)InterlockedCompareExchange64(&azprod_mv_draws,0,0),
+        (long long)InterlockedCompareExchange64(&azprod_mv_attempts,0,0),
+        (void *)scene_color,(void *)scene_depth,(void *)mv_tex,
+        s?s->num_rtv:0,s?s->has_dsv:0,s?s->num_vp:0,dlss_owned_sr_epoch(),azvis_qpc());
+}
+static BOOL note_scene_resources(ListState *s,ID3D12GraphicsCommandList *cl) {
     const GameProfile *profile = game_profile_active();
     if (!profile || !s->num_rtv || !s->has_dsv) {
+        azprod_edge(s,cl,AZPROD_SCENE_BINDINGS,mv_seq,dlss_mv_seq);
         return FALSE;
     }
     const ViewEntry *c = view_find(s->rtv[0].ptr), *d = view_find(s->dsv.ptr);
     if (!c || !d || !c->resource || !d->resource) {
+        azprod_edge(s,cl,AZPROD_SCENE_VIEW_MAP,mv_seq,dlss_mv_seq);
         static int warned;
         if (!warned++) {
             log_msg("scene resolve: render-target/depth views not in the view map");
@@ -1098,6 +1132,7 @@ static BOOL note_scene_resources(ListState *s) {
     }
     if ((profile->resolve_rtv_format != DXGI_FORMAT_UNKNOWN && c->format != profile->resolve_rtv_format) ||
         (profile->resolve_dsv_format != DXGI_FORMAT_UNKNOWN && d->format != profile->resolve_dsv_format)) {
+        azprod_edge(s,cl,AZPROD_SCENE_FORMAT,mv_seq,dlss_mv_seq);
         static LONG format_warned;
         if (!InterlockedExchange(&format_warned, 1)) {
             log_msg("%s resolve format mismatch: color=%d expected=%d depth=%d expected=%d; DLAA capture skipped",
@@ -1181,6 +1216,7 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
 
     count_frame();
     if(dlss_owned_apply_sr()){
+        azprod_edge(s,cl,AZPROD_USER_TRANSITION,seq,dlss_mv_seq);
         dlss_mv_seq=seq;dlss_end_frame(0);
         sr_trace_resolved(cl,scene_color,NULL);
         return;
@@ -1190,12 +1226,24 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     if(dlss_owned_runtime_supported()&&!dlss_owned_sr_active())dlss_mv_seq=seq;
     if (!dlss_enabled() || !scene_color || !scene_depth || !mv_tex || dlss_sr_trace_only() ||
         (dlss_sr_mode()==AZSR_ROUTE && !sr_trace_route_ready())) {
+        azprod_edge(s,cl,!dlss_owned_sr_active()?AZPROD_USER_OFF:AZPROD_INPUT_MISSING,seq,dlss_mv_seq);
         if (dlss_sr_mode()==AZSR_ROUTE) dlss_sr_route_result(0);
         sr_trace_resolved(cl,scene_color,NULL);
         return;
     }
 
     if (seq == dlss_mv_seq) {
+        if(azvis_owned_session){
+            /* SR rejects fresh_mv=0 before NGX evaluation anyway. Do not
+               clear or transition the shared MV texture merely to call a
+               known-rejected SR path. Preserve native output and force a
+               new history when genuine motion production returns. DLAA's
+               existing zero-MV pause/photo fallback remains unchanged. */
+            azprod_edge(s,cl,AZPROD_NO_FRESH_MV,seq,dlss_mv_seq);
+            dlss_end_frame(0);
+            sr_trace_resolved(cl,scene_color,NULL);
+            return;
+        }
         LONG n = InterlockedIncrement(&stale_resolves);
         /* Some game states keep running the scene resolve while the velocity pass stops.
            Never feed stale vectors back into DLSS. After two consecutive resolves with
@@ -1271,6 +1319,7 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     /* In normal gameplay, a successful DLAA evaluation enables next-frame jitter.
        Fallback frames deliberately remain disconnected from history: dlss_end_frame(0)
        keeps reset asserted and suppresses camera jitter until fresh MVs return. */
+    azprod_edge(s,cl,ok?AZPROD_OK:AZPROD_EVALUATE_FAILED,seq,dlss_mv_seq);
     dlss_end_frame((!fallback && ok) ? 1 : 0);
     sr_trace_resolved(cl,scene_color,(!fallback && ok && dlss_sr_mode()==AZSR_ROUTE)?dlss_sr_route_output():NULL);
 }
@@ -1285,15 +1334,16 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     debug_trace_draw(cl,s,vc,role);
     if (role == ROLE_RESOLVE && s) {
         sr_trace_begin_resolve();
-        BOOL scene_ok = note_scene_resources(s);
+        BOOL scene_ok = note_scene_resources(s,cl);
         real_DrawInstanced(cl, vc, ic, sv, si);
         if (scene_ok) {
             run_dlss(cl, s);
         }
         return;
-    } else if (role == ROLE_MV && s && s->num_vp) {
-        sr_trace_native_velocity(s);
-        if (variant && !dlss_sr_trace_only()) record_mv_pass(cl, s, variant, vc, ic, sv, si);
+    } else if (role == ROLE_MV && s) {
+        azprod_note_mv(s,variant);
+        if(s->num_vp)sr_trace_native_velocity(s);
+        if (s->num_vp && variant && !dlss_sr_trace_only()) record_mv_pass(cl, s, variant, vc, ic, sv, si);
     }
     fg_trace_draw(cl,s,vc,ic,role,0);
     if (sr_trace_draw(cl,s,vc,ic,role,sv==0 && si==0)) return;
@@ -1315,7 +1365,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     if (role == ROLE_RESOLVE && s) {
         sr_trace_begin_resolve();
         const GameProfile *profile = game_profile_active();
-        BOOL scene_ok = note_scene_resources(s);
+        BOOL scene_ok = note_scene_resources(s,cl);
         if (profile && profile->dispatch_indexed_resolve) {
             real_DrawIndexedInstanced(cl, index_count, instance_count, start_index, base_vertex, start_instance);
             if (scene_ok) {
@@ -1323,9 +1373,10 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
             }
             return;
         }
-    } else if (role == ROLE_MV && s && s->num_vp) {
-        sr_trace_native_velocity(s);
-        if (variant && !dlss_sr_trace_only()) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
+    } else if (role == ROLE_MV && s) {
+        azprod_note_mv(s,variant);
+        if(s->num_vp)sr_trace_native_velocity(s);
+        if (s->num_vp && variant && !dlss_sr_trace_only()) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
     }
     fg_trace_draw(cl,s,index_count,instance_count,role,1);
     if (sr_trace_draw(cl,s,index_count,instance_count,role,start_index==0 && base_vertex==0 && start_instance==0)) return;
@@ -1409,7 +1460,7 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
    legacy F11 and bounded diagnostic F8 keep their original behavior. */
 static void poll_owned_hotkeys(void){
     static int loaded;
-    static UINT keys[3]={VK_F11,VK_F10,VK_F9};
+    static UINT keys[3]={VK_F11,VK_F10,0};
     static SHORT last[3];
     if(!dlss_owned_runtime_supported()||!azvis_owned_session||!azsl_managed_chain||!azsl_request_runtime)return;
     if(!loaded){
