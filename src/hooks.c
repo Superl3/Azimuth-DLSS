@@ -59,6 +59,7 @@ void log_msg(const char *fmt, ...) {
 }
 
 #include "streamline_live.inl"
+#include "owned_play_bootstrap.inl"
 
 /* ---------------------------------------------------------------- patching */
 
@@ -1370,6 +1371,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommandList(ID3D12Device *dev, UINT 
 }
 
 static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void **out) {
+    InitOnceExecuteOnce(&owned_bootstrap_once,owned_bootstrap,NULL,NULL);
     HRESULT hr = real_D3D12CreateDevice(adapter, fl, riid, out);
     if (SUCCEEDED(hr) && out && *out && !g_device) {
         ID3D12Device *dev = NULL;
