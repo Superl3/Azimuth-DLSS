@@ -149,6 +149,9 @@ nor identifies a 3D cutscene by itself.
 
 Set `[Play] TransitionTrace=1` in the existing direct-play INI for the short
 test, or `FH2_TRANSITION_TRACE=1` in an explicitly configured launcher session.
+Use `LockTrace=1` in the normal launcher INI or `FH2_LOCK_TRACE=1` in an
+explicit launcher session for short lock investigations. The lock log can grow
+quickly.
 The default is zero. This trace is independent of broad per-draw tracing and
 does not alter HDR, NR, HUD, multiplier or rendering dimensions.
 

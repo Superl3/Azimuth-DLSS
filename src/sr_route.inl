@@ -69,7 +69,15 @@ typedef struct {
     int blend_enabled, depth_enabled, compute;
     UINT color_write_mask;
 } AztPso;
-typedef struct { ID3D12Resource *res; AztLifetime *life; ID3D12GraphicsCommandList *list; unsigned long long recording; int known; D3D12_RESOURCE_STATES state; unsigned tombstone; } AztState;
+typedef struct AztState {
+    ID3D12Resource *res;
+    AztLifetime *life;
+    ID3D12GraphicsCommandList *list;
+    unsigned long long recording;
+    int known;
+    D3D12_RESOURCE_STATES state;
+    struct AztState *next;
+} AztState;
 static AztHeap azt_heaps[AZT_HEAPS];
 static AztDesc azt_descs[AZT_DESCS];
 /* Optional CPU descriptor mirror; no effect on the existing route policy. */
@@ -79,6 +87,9 @@ static int azt_desc_warned;
 static AztRoot azt_roots[AZT_ROOTS];
 static AztPso azt_psos[AZT_PSOS];
 static AztState azt_states[AZT_STATES];
+static AztState *azt_state_buckets[AZT_STATES], *azt_state_free;
+static unsigned azt_state_allocated;
+static LONG64 azt_state_last_sweep_retired = -1;
 static unsigned azt_state_reclaimed,azt_state_peak,azt_state_used,azt_state_max_probe,azt_state_identity_errors;
 static uintptr_t azt_state_last_retired_address;
 static unsigned long long azt_state_last_retired_identity;
@@ -402,75 +413,103 @@ static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipel
         !d->GS.BytecodeLength && !d->HS.BytecodeLength && !d->DS.BytecodeLength;
     AcquireSRWLockExclusive(&azt_lock);AztPso *p=azt_pso_slot(pso,1);if(p)*p=v;ReleaseSRWLockExclusive(&azt_lock);
 }
-/* Only writers under the exclusive tracker lock reclaim state. Dead
-   entries become tombstones: deleting a collision-chain member must
-   never hide a later live member. No age-based or live-state eviction. */
-static void azt_state_retire(AztState *p){
-    AztLifetime *life=p->life;
-    if(life&&life->retired_qpc>=azt_state_last_retired_qpc){
-        azt_state_last_retired_qpc=life->retired_qpc;
-        azt_state_last_retired_address=(uintptr_t)p->res;
-        azt_state_last_retired_identity=life->identity;
+/* All unlinking and reuse is under the exclusive tracker lock. The pool
+   stays bounded, but a busy bucket can use any free slot. */
+static void azt_state_retire(AztState **link) {
+    AztState *entry = *link;
+    AztLifetime *life = entry->life;
+    if(life->retired_qpc >= azt_state_last_retired_qpc) {
+        azt_state_last_retired_qpc = life->retired_qpc;
+        azt_state_last_retired_address = (uintptr_t)entry->res;
+        azt_state_last_retired_identity = life->identity;
     }
-    memset(p,0,sizeof(*p));p->tombstone=1;
-    --azt_state_used;++azt_state_reclaimed;
+    *link = entry->next;
+    memset(entry, 0, sizeof(*entry));
+    entry->next = azt_state_free;
+    azt_state_free = entry;
+    --azt_state_used;
+    ++azt_state_reclaimed;
     azt_life_drop(life);
 }
-static void azt_state_failure(ID3D12Resource *res,AztLifetime *life,unsigned probe,const char *reason,
-                              ID3D12GraphicsCommandList *cl,unsigned long long recording){
-    unsigned live=0,dead=0,tomb=0;uintptr_t recent_addr=azt_state_last_retired_address;
-    unsigned long long recent_id=azt_state_last_retired_identity;
-    long long recent_qpc=azt_state_last_retired_qpc;
-    for(unsigned i=0;i<AZT_STATES;++i){
-        const AztState *p=&azt_states[i];
-        if(!p->res){tomb+=p->tombstone!=0;continue;}
-        if(azt_life_live(p->life)){++live;continue;}
-        ++dead;
-        if(p->life&&p->life->retired_qpc>=recent_qpc){
-            recent_addr=(uintptr_t)p->res;recent_id=p->life->identity;recent_qpc=p->life->retired_qpc;
+
+static void azt_state_reclaim_pool(void) {
+    LONG64 retired = InterlockedCompareExchange64(&azt_life_retired, 0, 0);
+    if(retired == azt_state_last_sweep_retired) return;
+    azt_state_last_sweep_retired = retired;
+    for(unsigned i = 0; i < AZT_STATES; ++i) {
+        AztState **link = &azt_state_buckets[i];
+        while(*link) {
+            if(azt_life_live((*link)->life)) link = &(*link)->next;
+            else azt_state_retire(link);
         }
     }
-    /* Unfiltered, bounded, separate from the earlier replay-loss report.
-       These are observed lifetimes, not all game allocations. */
+}
+
+static void azt_state_failure(ID3D12Resource *res, AztLifetime *life, unsigned probes, const char *reason,
+                              ID3D12GraphicsCommandList *cl, unsigned long long recording) {
     static unsigned reports;
-    if(reports++<8u)log_msg("SR STATE INSERT_FAIL reason=%s resolve=%llu recording=%llu list=%p resource=%p identity=%llu probe=%u limit=%u used=%u capacity=%u live=%u retired=%u tombstones=%u peak=%u maxProbe=%u reclaimed=%u observedCreated=%llu observedRetired=%llu lastCreated=%p lastCreatedId=%llu lastCreatedQpc=%lld lastRetired=%p lastRetiredId=%llu lastRetiredQpc=%lld qpc=%lld",
-        reason,azt_frame,recording,(void *)cl,(void *)res,life?life->identity:0,probe,AZT_PROBE,azt_state_used,AZT_STATES,live,dead,tomb,azt_state_peak,azt_state_max_probe,azt_state_reclaimed,
-        azt_life_created,(unsigned long long)InterlockedCompareExchange64(&azt_life_retired,0,0),(void *)azt_life_last_address,azt_life_last_identity,azt_life_last_qpc,(void *)recent_addr,recent_id,recent_qpc,azt_life_qpc());
+    if(reports < 8u) {
+        ++reports;
+        log_msg("SR STATE INSERT_FAIL reason=%s resolve=%llu recording=%llu list=%p resource=%p identity=%llu probes=%u used=%u capacity=%u peak=%u maxProbe=%u reclaimed=%u observedCreated=%llu observedRetired=%llu lastRetired=%p lastRetiredId=%llu lastRetiredQpc=%lld qpc=%lld",
+            reason, azt_frame, recording, (void *)cl, (void *)res, life ? life->identity : 0,
+            probes, azt_state_used, AZT_STATES, azt_state_peak, azt_state_max_probe, azt_state_reclaimed,
+            azt_life_created, (unsigned long long)InterlockedCompareExchange64(&azt_life_retired, 0, 0),
+            (void *)azt_state_last_retired_address, azt_state_last_retired_identity, azt_state_last_retired_qpc, azt_life_qpc());
+    }
     azt_overflow_at("azt_state");
 }
-static AztState *azt_state_impl(ID3D12Resource *res,int insert,ID3D12GraphicsCommandList *cl,unsigned long long recording){
-    if(!res)return NULL;
-    /* Read paths may have only descriptor metadata. Never invoke COM on
-       that saved address. Writers have a live barrier resource. */
-    AztLifetime *life=insert?azt_life_get(res):NULL;
-    if(insert&&!life){azt_state_failure(res,NULL,0,"identity_unknown",cl,recording);return NULL;}
-    unsigned i=azt_hashptr((UINT64)(uintptr_t)res,AZT_STATES-1),probes=0;
-    AztState *vacant=NULL;
-    for(unsigned k=0;k<AZT_PROBE;++k){
-        AztState *p=&azt_states[(i+k)&(AZT_STATES-1)];probes=k+1;
-        if(p->res&&!azt_life_live(p->life)&&insert)azt_state_retire(p);
-        if(p->res==res&&azt_life_live(p->life)){
-            if(insert){
-                if(probes>azt_state_max_probe)azt_state_max_probe=probes;
-                if(p->life!=life){azt_state_failure(res,life,probes,"live_identity_conflict",cl,recording);azt_life_drop(life);return NULL;}
-                azt_life_drop(life);
-            }
-            return p;
-        }
-        if(!p->res){
-            if(!vacant)vacant=p;
-            if(!p->tombstone)break;
-        }
+
+static AztState *azt_state_impl(ID3D12Resource *res, int insert, ID3D12GraphicsCommandList *cl, unsigned long long recording) {
+    if(!res) return NULL;
+    /* Readers have a saved address, which may no longer name a COM object. */
+    AztLifetime *life = insert ? azt_life_get(res) : NULL;
+    if(insert && !life) {
+        azt_state_failure(res, NULL, 0, "identity_unknown", cl, recording);
+        return NULL;
     }
-    if(!insert)return NULL;
-    if(probes>azt_state_max_probe)azt_state_max_probe=probes;
-    if(vacant){
-        memset(vacant,0,sizeof(*vacant));vacant->res=res;vacant->life=life;
-        if(++azt_state_used>azt_state_peak)azt_state_peak=azt_state_used;
-        return vacant;
+
+    unsigned bucket = azt_hashptr((UINT64)(uintptr_t)res, AZT_STATES - 1);
+    AztState **link = &azt_state_buckets[bucket];
+    unsigned probes = 0;
+    while(*link) {
+        AztState *entry = *link;
+        ++probes;
+        int live = azt_life_live(entry->life);
+        if(!live && insert) {
+            azt_state_retire(link);
+            continue;
+        }
+        if(live && entry->res == res) {
+            if(!insert) return entry;
+            if(probes > azt_state_max_probe) azt_state_max_probe = probes;
+            int same_lifetime = entry->life == life;
+            if(!same_lifetime) azt_state_failure(res, life, probes, "live_identity_conflict", cl, recording);
+            azt_life_drop(life);
+            return same_lifetime ? entry : NULL;
+        }
+        link = &entry->next;
     }
-    azt_state_failure(res,life,probes,"probe_limit",cl,recording);
-    azt_life_drop(life);return NULL;
+    if(!insert) return NULL;
+    if(probes > azt_state_max_probe) azt_state_max_probe = probes;
+
+    if(!azt_state_free && azt_state_allocated == AZT_STATES) azt_state_reclaim_pool();
+    AztState *entry;
+    if(azt_state_free) {
+        entry = azt_state_free;
+        azt_state_free = entry->next;
+    } else if(azt_state_allocated < AZT_STATES) {
+        entry = &azt_states[azt_state_allocated++];
+    } else {
+        azt_state_failure(res, life, probes, "capacity", cl, recording);
+        azt_life_drop(life);
+        return NULL;
+    }
+    entry->res = res;
+    entry->life = life;
+    entry->next = azt_state_buckets[bucket];
+    azt_state_buckets[bucket] = entry;
+    if(++azt_state_used > azt_state_peak) azt_state_peak = azt_state_used;
+    return entry;
 }
 static AztState *azt_state(ID3D12Resource *res,int insert){
     return azt_state_impl(res,insert,NULL,0);

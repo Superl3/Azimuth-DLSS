@@ -106,29 +106,59 @@ int main(void){
         res_destroy(&target);assert(!azt_state(&target,0));
     }
     assert(!azt_incomplete&&azt_state_reclaimed>=20000u);
-    /* Deterministic collision cluster: pigeonhole guarantees at least
-       AZT_PROBE+1 addresses in one bucket. No live entry is evicted. */
-    const unsigned count=AZT_STATES*AZT_PROBE+1u;
+    /* Reproduce the previous 32-entry collision failure at low occupancy. */
+    enum { collisions = 33 };
+    const unsigned count=AZT_STATES*(collisions-1u)+1u;
     ID3D12Resource *many=(ID3D12Resource *)calloc(count,sizeof(*many));assert(many);
     unsigned hits[AZT_STATES]={0},bucket=AZT_STATES;
     for(unsigned i=0;i<count;++i){
         unsigned k=azt_hashptr((UINT64)(uintptr_t)&many[i],AZT_STATES-1);
-        if(++hits[k]==AZT_PROBE+1u){bucket=k;break;}
+        if(++hits[k]==collisions){bucket=k;break;}
     }
     assert(bucket<AZT_STATES);
-    ID3D12Resource *same[AZT_PROBE+1];unsigned n=0;
-    for(unsigned i=0;i<count&&n<AZT_PROBE+1u;++i)
+    ID3D12Resource *same[collisions];unsigned n=0;
+    for(unsigned i=0;i<count&&n<collisions;++i)
         if(azt_hashptr((UINT64)(uintptr_t)&many[i],AZT_STATES-1)==bucket){
             same[n]=&many[i];*same[n++]=tex(1,1);
         }
-    assert(n==AZT_PROBE+1u);
-    for(unsigned i=0;i<AZT_PROBE;++i){AztState *a=azt_state(same[i],1);assert(a);a->known=1;}
-    assert(!azt_state(same[AZT_PROBE],1)&&azt_incomplete);
+    assert(n==collisions);
+    for(unsigned i=0;i<n;++i){AztState *a=azt_state(same[i],1);assert(a);a->known=1;}
+    assert(!azt_incomplete);
     res_destroy(same[3]);assert(!azt_state(same[3],0));
-    assert(azt_state(same[AZT_PROBE-1],0)->known);
-    assert(azt_state(same[AZT_PROBE],1));
-    assert(azt_state(same[AZT_PROBE-1],0)->known&&azt_incomplete);
+    assert(azt_state(same[0],0)->known&&azt_state(same[n-1],0)->known);
+    *same[3]=tex(1,1);assert(!azt_state(same[3],1)->known);
+
+    /* Reclaim a retired entry in a different bucket when the pool fills.
+       An actually full live pool still fails closed. */
+    ID3D12Resource *pool=calloc(AZT_STATES+2u,sizeof(*pool));assert(pool);
+    azt_state_reclaim_pool();
+    unsigned populated=0;
+    while(azt_state_used<AZT_STATES){
+        pool[populated]=tex(1,1);assert(azt_state(&pool[populated++],1));
+    }
+    ID3D12Resource *retired=NULL;
+    for(unsigned i=0;i<populated&&!retired;++i)
+        if(azt_hashptr((UINT64)(uintptr_t)&pool[i],AZT_STATES-1)!=bucket)retired=&pool[i];
+    assert(retired);
+    res_destroy(retired);
+    unsigned reclaimed=azt_state_reclaimed;
+    res_destroy(same[3]);
+    *same[3]=tex(1,1);assert(azt_state(same[3],1));
+    /* First consume the same-bucket retirement, then force a cross-bucket sweep. */
+    unsigned extra=populated;
+    while(azt_hashptr((UINT64)(uintptr_t)&pool[extra],AZT_STATES-1)==azt_hashptr((UINT64)(uintptr_t)retired,AZT_STATES-1)){
+        /* All unused pool addresses are available for selecting a different bucket. */
+        assert(++extra<AZT_STATES+1u);
+    }
+    pool[extra]=tex(1,1);assert(azt_state(&pool[extra],1));
+    assert(azt_state_reclaimed==reclaimed+2u&&!azt_incomplete);
+    ID3D12Resource full=tex(1,1);
+    assert(!azt_state(&full,1)&&azt_incomplete);
+    assert(azt_state(same[n-1],0)->known);
+    res_destroy(&full);res_destroy(&pool[extra]);
+    for(unsigned i=0;i<populated;++i)res_destroy(&pool[i]);
+    free(pool);
     for(unsigned i=0;i<n;++i)res_destroy(same[i]);
     free(many);res_destroy(&scene);res_destroy(&output);
-    puts("PASS: metadata propagation, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision limit and tombstones (host doubles)");return 0;
+    puts("PASS: metadata propagation, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision chains, cross-bucket reclaim and live capacity (host doubles)");return 0;
 }

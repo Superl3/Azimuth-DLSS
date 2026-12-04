@@ -19,7 +19,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT hdr=GetPrivateProfileIntW(L"Play",L"HDR",1,ini);
     UINT multiplier=GetPrivateProfileIntW(L"Play",L"Multiplier",2,ini);
     UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
-    if(hdr>1||multiplier<2||multiplier>6||transition_trace>1){
+    UINT lock_trace=GetPrivateProfileIntW(L"Play",L"LockTrace",0,ini);
+    if(hdr>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
@@ -58,6 +59,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_STREAMLINE_SDR",hdr?L"0":L"1");
     SetEnvironmentVariableW(L"FH2_OWNED_FG_MULTIPLIER",amount);
     SetEnvironmentVariableW(L"FH2_TRANSITION_TRACE",transition_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_LOCK_TRACE",lock_trace?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");
     SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",L"3840x1600");
     SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",L"quality");
@@ -76,6 +78,6 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_VISIBLE_HDR",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_HDR_LIVE",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"preview");
-    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u render=2592x1080 output=3840x1600",hdr,multiplier,transition_trace);
+    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u lockTrace=%u render=2592x1080 output=3840x1600",hdr,multiplier,transition_trace,lock_trace);
     return TRUE;
 }

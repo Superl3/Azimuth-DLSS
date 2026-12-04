@@ -40,9 +40,9 @@ static ULONG STDMETHODCALLTYPE azt_life_release(IUnknown *u){
     LONG n=InterlockedDecrement(&p->com_refs);
     if(!n){
         p->retired_qpc=azt_life_qpc();
-        if(p->attached)InterlockedIncrement64(&azt_life_retired);
-        /* Publish timestamp before retirement; readers hold metadata refs. */
+        /* Publish the retired flag before notifying the pool sweeper. */
         InterlockedExchange(&p->retired,1);
+        if(p->attached)InterlockedIncrement64(&azt_life_retired);
     }
     azt_life_drop(p);
     return (ULONG)n;

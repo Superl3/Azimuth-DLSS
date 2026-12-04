@@ -1122,7 +1122,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     native_gameplay_gate=owned_play_mode&&env(L"FH2_OWNED_SESSION")&&env(L"FH2_OWNED_NATIVE_READY");
     owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
     if(swprintf_s(path,L"%s\\fg-live.log",logs)>=0)logfile=_wfsopen(path,L"wt",_SH_DENYWR);
-    if(transition_trace&&swprintf_s(path,L"%s\\fg-lock.log",logs)>=0)locklog=_wfsopen(path,L"wt",_SH_DENYWR);
+    if(env(L"FH2_LOCK_TRACE")&&swprintf_s(path,L"%s\\fg-lock.log",logs)>=0)locklog=_wfsopen(path,L"wt",_SH_DENYWR);
     transition_clock();
     auto init=entry<PFun_slInit>(m,"slInit");auto supported=entry<PFun_slIsFeatureSupported>(m,"slIsFeatureSupported");
     auto set_device=entry<PFun_slSetD3DDevice>(m,"slSetD3DDevice");auto get_fn=entry<PFun_slGetFeatureFunction>(m,"slGetFeatureFunction");
