@@ -10,6 +10,7 @@ static int azsl_d61_final_write,azsl_d61_trace,azsl_owned_play_compact,azsl_tran
 static int (__cdecl *azsl_ready)(void);
 static void (__cdecl *azsl_set_gameplay_ready)(void);
 static void (__cdecl *azsl_request_runtime)(unsigned);
+static void (__cdecl *azsl_request_status)(void);
 static int (__cdecl *azsl_blur_fg_requested)(void); /* optional, lock-free */
 static volatile LONG azsl_gameplay_ready;
 static void (__cdecl *azsl_register_queue)(ID3D12CommandQueue *);
@@ -65,6 +66,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_owned_physical,"azslObserveOwnedPhysical");
     AZSL_LOAD(azsl_set_gameplay_ready,"azslSetGameplayReady");
     AZSL_LOAD(azsl_request_runtime,"azslRequestRuntime");
+    AZSL_LOAD(azsl_request_status,"azslRequestStatus");
     AZSL_LOAD(azsl_blur_fg_requested,"azslBlurFGRequested");
     AZSL_LOAD(azsl_final_with_blur,"azslFinalWithBlur");
 #undef AZSL_LOAD

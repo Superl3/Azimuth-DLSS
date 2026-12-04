@@ -85,6 +85,7 @@ bool owned_caps_known=false;
 // Hotkey publication is lock-free; all applied state and SDK calls belong
 // to the managed Present path under the existing metadata lock.
 std::atomic<azruntime::Word> runtime_requested{azruntime::initial};
+std::atomic<bool> status_requested{false};
 azruntime::Word runtime_applied=azruntime::initial;
 bool runtime_capture_enabled(){
     return !owned_play_mode||azruntime::capture(runtime_requested.load(),runtime_applied);
@@ -781,6 +782,7 @@ void discard_deferred_pending(){
 void apply_runtime_request(){
     if(!owned_play_mode)return;
     const auto requested=runtime_requested.load();
+    if(status_requested.exchange(false))log("FG USER_STATUS srRequested=%d fgRequested=%d applied=%d armed=%d multiplier=%u capsKnown=%d generation=%llu cancelled=%d fatal=%d qpc=%lld",azruntime::sr(requested),azruntime::fg(requested),runtime_capture_enabled(),armed,owned_multiplier,owned_caps_known,generation,burst_cancelled,fatal,qpc());
     if(requested==runtime_applied)return;
     const unsigned steps=azruntime::cycle_delta(runtime_applied,requested);
     const bool known=owned_caps_known&&owned_caps_generation==generation;
@@ -1121,6 +1123,10 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
     owned_play_mode=env(L"FH2_OWNED_PLAY");
+    wchar_t fg_start[2]{};
+    if(owned_play_mode&&GetEnvironmentVariableW(L"FH2_OWNED_FG_START",fg_start,2)==1&&fg_start[0]==L'0'){
+        runtime_applied=azruntime::initial&~azruntime::Word(2);runtime_requested.store(runtime_applied);
+    }
     transition_trace=env(L"FH2_TRANSITION_TRACE");
     native_gameplay_gate=owned_play_mode&&env(L"FH2_OWNED_SESSION")&&env(L"FH2_OWNED_NATIVE_READY");
     owned_play_compact=owned_play_mode&&!env(L"FH2_OWNED_PLAY_TRACE");
@@ -1242,6 +1248,7 @@ AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
     if(!patch(q.Get(),10,reinterpret_cast<void*>(&execute))){fatal=true;log("FG FATAL native_queue_hook_failed queue=%p",q.Get());}
     else probe_queue_hooks(q.Get());
 }
+AZEXPORT void __cdecl azslRequestStatus(){status_requested.store(true);}
 AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
     // One foreground hotkey producer; CAS also preserves ordering if
     // another request is published concurrently. No SDK/DXGI or lock.

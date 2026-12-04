@@ -3,6 +3,7 @@ name: Experimental SR FG debug and Windows build
   workflow_dispatch:
   push:
     branches:
+      - main
       - 'experiment/**'
 permissions:
   contents: read
@@ -82,11 +83,16 @@ jobs:
           python tests/test_fh2_copy_versions.py
           python tests/test_fh2_transition.py
           python tests/test_build_manifest.py
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_mod_control_policy.c -o build/test_mod_control_policy.exe
+          ./build/test_mod_control_policy.exe
+          python tests/test_mod_controls.py
+          python tests/test_release_package.py
       - name: Test automatic capture packaging
         shell: pwsh
         run: |
           ./tests/test_debug_launcher.ps1
           ./tests/test_fh2_transition_marker.ps1
+          ./tests/test_release_install.ps1
       - name: Build DXGI proxy with original Zig build
         shell: bash
         run: |
@@ -190,6 +196,7 @@ jobs:
           Copy-Item debug/Start-DebugCapture.cmd,debug/Start-DebugCapture.ps1,release/azimuth_sr.ini,docs/SR_PLAY.md,docs/SR_PROFILES.md -Destination sr-build
           Copy-Item docs/FG_OWNED_MENU_GATE.md,docs/FH2_OWNED_HANDOFF.json,docs/FH2_RACE_MOTION_TRACE.md -Destination sr-build
           Copy-Item debug/Write-FH2TransitionMarker.ps1,release/azimuth_owned_play.ini,docs/FH2_DIRECT_TRANSITION_AUDIT.md,docs/FH2_TRANSITION_TEST_PROMPT.md -Destination sr-build
+          Copy-Item release/azimuth_controls.ini,docs/CONFIGURATION.md,release/Manage-AzimuthMod.ps1,docs/FH2_INTEGRATION_STATUS.md -Destination sr-build
           git rev-parse HEAD | Set-Content -Encoding ascii sr-build/commit.txt
           git -C third_party/Streamline rev-parse HEAD | Set-Content -Encoding ascii sr-build/sdk-commit.txt
           Get-FileHash sr-build/*.dll,sr-build/azimuth_fg_replay.exe -Algorithm SHA256 | Format-Table -AutoSize | Out-String | Set-Content sr-build/SHA256.txt
@@ -199,4 +206,15 @@ jobs:
         with:
           name: azimuth-sr-experimental-windows-x64
           path: sr-build/
+          if-no-files-found: error
+
+      - name: Package minimal player candidate
+        shell: pwsh
+        run: |
+          python tools/package_release.py sr-build release-build --expected-commit $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Player package validation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Azimuth-DLSS-v0.3.0-alpha.1-windows-x64
+          path: release-build/
           if-no-files-found: error
