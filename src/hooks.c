@@ -164,7 +164,7 @@ void hooks_lod_profile_report(unsigned rw,unsigned rh,unsigned ow,unsigned oh){
         (long long)InterlockedCompareExchange64(&azlod_seen,0,0),(long long)InterlockedCompareExchange64(&azlod_main,0,0),(long long)InterlockedCompareExchange64(&azlod_changed,0,0));
 }
 /* Game PSOs we recognise, with our full-resolution variant for the motion-vector pass. */
-#define MAX_VARIANTS 32
+#define MAX_VARIANTS 128
 static struct {
     ID3D12PipelineState *original, *variant;
     int role;
@@ -297,20 +297,21 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,ID3D12Pip
 
 static void remember_pso(ID3D12PipelineState *pso, ID3D12PipelineState *variant, int role) {
     AcquireSRWLockExclusive(&pso_lock);
-    int i = 0;
-    for (; i < MAX_VARIANTS && variants[i].original; ++i) {
-    }
-    if (i < MAX_VARIANTS) {
-        variants[i].original = pso;
-        variants[i].variant = variant;
-        variants[i].role = role;
-        variant = NULL;
-    }
+    int i = 0,full=0;
+    for (; i < MAX_VARIANTS && variants[i].original && variants[i].original!=pso; ++i) {}
+    if(i<MAX_VARIANTS){
+        if(!variants[i].original){
+            /* Exact role PSOs only: keep a bounded strong identity, so an
+               unrelated PSO at a recycled address cannot inherit a role. */
+            ID3D12PipelineState_AddRef(pso);
+            variants[i].original=pso;variants[i].role=role;
+        }
+        if(!variants[i].variant&&variant){variants[i].variant=variant;variant=NULL;}
+    }else full=1;
     ReleaseSRWLockExclusive(&pso_lock);
-    if (variant) {
-        ID3D12PipelineState_Release(variant);
-        log_msg("PSO table full");
-    }
+    if(variant)ID3D12PipelineState_Release(variant);
+    if(full){static volatile LONG rows;if(InterlockedIncrement(&rows)<=8)log_msg("SR ROLE_PSO_CAPACITY capacity=%u nativeOnly=1",(unsigned)MAX_VARIANTS);}
+
 }
 
 /* The two diagnostic variants are private and never change NGX motion.
@@ -376,6 +377,7 @@ static void consider_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12P
     ID3DBlob *ps = compile(profile->mv_ps_hlsl, "main", "ps_5_0");
     if (!ps) {
         log_msg("%s motion-vector replacement shader compilation failed", profile->name);
+        remember_pso(pso,NULL,ROLE_MV);
         return;
     }
 
@@ -403,6 +405,7 @@ static void consider_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12P
     ID3D10Blob_Release(ps);
     if (FAILED(vhr) || !variant) {
         log_msg("%s motion-vector variant PSO failed 0x%08lx", profile->name, vhr);
+        remember_pso(pso,NULL,ROLE_MV);
         return;
     }
 
@@ -497,6 +500,7 @@ typedef struct {
     ID3D12RootSignature *trace_graphics_rs;
     uint64_t trace_tables_mask,trace_compute_mask,trace_graphics_cbv_mask;
     int trace_bindings_uncertain,trace_bindings_known;
+    int direct_recording; /* set only by observed successful Create/Reset */
     D3D12_GPU_DESCRIPTOR_HANDLE trace_compute_tables[AZRB_TABLES];
     D3D12_GPU_VIRTUAL_ADDRESS trace_graphics_cbv[AZRB_TABLES];
     uint64_t trace_graphics_constant_words[AZRB_TABLES];
@@ -528,6 +532,7 @@ static int mt_enabled(void){
 }
 static void mt_lifecycle(unsigned kind,ID3D12GraphicsCommandList *cl,const ListState *old,ID3D12PipelineState *pso,unsigned long long epoch);
 static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other);
+static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *count,UINT64 offset);
 static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s);
 static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *s);
 
@@ -643,6 +648,7 @@ static void STDMETHODCALLTYPE hook_CreateDepthStencilView(ID3D12Device *dev, ID3
                                                           D3D12_CPU_DESCRIPTOR_HANDLE h) {
     real_CreateDepthStencilView(dev, res, desc, h);
     view_record(h, res, desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
+    sr_trace_dsv(res,desc,h);
 }
 
 /* The scene depth buffer: depth+stencil at the scene colour's size (found at the resolve). */
@@ -696,7 +702,7 @@ static HRESULT STDMETHODCALLTYPE hook_Reset(ID3D12GraphicsCommandList *cl, ID3D1
         sr_trace_reset(cl);
         if(s){
             memset((char *)s + sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
-            s->pso=pso;s->trace_bindings_known=1;s->mt_epoch=epoch;s->mt_origin=2;
+            s->pso=pso;s->direct_recording=cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT;s->trace_bindings_known=1;s->mt_epoch=epoch;s->mt_origin=2;
             if(epoch){s->mt_bind_kind=2;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}
         }
         preview_reset(cl);
@@ -850,12 +856,12 @@ static void STDMETHODCALLTYPE hook_ClearState(ID3D12GraphicsCommandList *cl,ID3D
     if(s){
         /* ClearState does not close or reset the physical recording.
            Retain its ID but require a new Reset for replay certainty. */
-        unsigned long long recording=s->trace_recording_id;
+        unsigned long long recording=s->trace_recording_id;int direct_recording=s->direct_recording;
         unsigned long long mt_epoch=s->mt_epoch; unsigned mt_origin=s->mt_origin;
         if(mt_enabled())mt_lifecycle(7,cl,s,pso,mt_epoch);
         AzvisBufferSamples backbuffer_draws=s->trace_backbuffer_draws;
         memset((char *)s+sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
-        s->trace_recording_id=recording;s->pso=pso;s->mt_epoch=mt_epoch;s->mt_origin=mt_origin;
+        s->trace_recording_id=recording;s->direct_recording=direct_recording;s->pso=pso;s->mt_epoch=mt_epoch;s->mt_origin=mt_origin;
         if(mt_epoch){s->mt_bind_kind=4;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}
         s->trace_backbuffer_draws=backbuffer_draws;
         s->trace_bindings_uncertain=1;s->trace_query_unknown=1;
@@ -1067,10 +1073,69 @@ static void azsl_record_camera(ID3D12GraphicsCommandList *cl,ListState *s,UINT w
     azsl_camera_end(cl,id);
     log_msg("FG CAMERA_RECORD resolve=%llu packet=%llu recording=%llu mvSeq=%llu",resolve,id,recording,(uint64_t)mv_seq+1);
 }
+static int azc_motion_gate;
+static AzcMotionStamp azc_motion;
+static int azc_motion_native_verified(ListState *s){
+    if(!s||!s->trace_graphics_rs||!s->pso||s->num_rtv!=1||s->num_vp!=1||s->has_dsv||
+       s->vp[0].Width<=0||s->vp[0].Height<=0||s->vp[0].Width>16384||s->vp[0].Height>16384)return 0;
+    AcquireSRWLockShared(&azt_lock);
+    int ok=0;
+    AztPso *p=azt_pso_slot(s->pso,0);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+    AztDesc *rt=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
+    static const DWORD mvps[4]={0x8a12870f,0x60f7c6e9,0x21d28459,0x07b63a84};
+    if(azt_incomplete||!p||!azc_pso_live(p,s->pso)||memcmp(p->hash,mvps,16)||
+       !(p->vs_hash[0]|p->vs_hash[1]|p->vs_hash[2]|p->vs_hash[3])||p->rs!=s->trace_graphics_rs||
+       !r||!r->complete||!rt||!rt->simple||rt->format!=DXGI_FORMAT_R16G16_FLOAT||
+       !azt_life_live(rt->life)||rt->desc.Width!=(UINT)s->vp[0].Width||rt->desc.Height!=(UINT)s->vp[0].Height||
+       s->vp[0].Width!=(float)rt->desc.Width||s->vp[0].Height!=(float)rt->desc.Height)goto done;
+    AztDesc *inputs[2]={NULL,NULL};unsigned hits[2]={0,0};
+    for(UINT i=0;i<r->count;++i){
+        const AztRange *x=&r->ranges[i];if(x->space)continue;
+        for(UINT reg=0;reg<2;++reg)if(reg>=x->reg&&reg-x->reg<x->count){
+            ++hits[reg];inputs[reg]=azt_bound_srv(s,x,reg-x->reg);
+        }
+    }
+    for(UINT j=0;j<2;++j){
+        AztDesc *d=inputs[j];
+        if(hits[j]!=1||!d||!d->res||!azt_life_live(d->life)||d->res==rt->res||
+           d->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||d->desc.DepthOrArraySize!=1||
+           d->desc.SampleDesc.Count!=1||d->desc.Width!=2*rt->desc.Width||d->desc.Height!=2*rt->desc.Height)goto done;
+    }
+    /* Only view formats compatible with the known shader's float depth
+       and unsigned stencil loads. Observations are not a new shader role. */
+    ok=(inputs[0]->format==DXGI_FORMAT_R32_FLOAT||inputs[0]->format==DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)&&
+       (inputs[1]->format==DXGI_FORMAT_X32_TYPELESS_G8X24_UINT||inputs[1]->format==DXGI_FORMAT_R8_UINT);
+done:
+    ReleaseSRWLockShared(&azt_lock);
+    return ok;
+}
+static void azc_motion_note(ID3D12GraphicsCommandList *cl,ListState *s,LONG64 sequence){
+    if(!azc_motion_gate)return;
+    AcquireSRWLockExclusive(&azt_lock);
+    if(!s->trace_recording_id)s->trace_recording_id=++azt_generation;
+    azc_motion=(AzcMotionStamp){(uintptr_t)cl,s->trace_recording_id,azt_frame+1,(uint64_t)sequence};
+    ReleaseSRWLockExclusive(&azt_lock);
+}
+static int azc_motion_ready(ID3D12GraphicsCommandList *cl,ListState *s,LONG64 seq){
+    if(!azc_motion_gate)return 1;
+    AcquireSRWLockShared(&azt_lock);
+    int ok=azc_motion_current(azc_motion,(uintptr_t)cl,s->trace_recording_id,azt_frame+1,(uint64_t)seq);
+    ReleaseSRWLockShared(&azt_lock);
+    return ok;
+}
 static void record_mv_pass(ID3D12GraphicsCommandList *cl, ListState *s, ID3D12PipelineState *variant,
                            UINT vc, UINT ic, UINT sv, UINT si) {
     const GameProfile *profile = game_profile_active();
     if (!profile) {
+        return;
+    }
+    if(azc_motion_gate&&(ic!=1||sv||si||(vc!=3&&vc!=6)||!s->trace_bindings_known||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
+       s->trace_bindings_uncertain||s->num_rtv!=1||s->num_vp!=1||s->has_dsv||
+       s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->vp[0].Width<=0||s->vp[0].Height<=0||
+       s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||!azc_motion_native_verified(s))){
+        static volatile LONG rows;if(InterlockedIncrement(&rows)<=16)
+            log_msg("SR MV_GATE_REJECT reason=native_binding_or_draw_contract recording=%llu list=%p pso=%p nativeDrawRetained=1",
+                s->trace_recording_id,(void *)cl,(void *)s->pso);
         return;
     }
     UINT w = (UINT)(s->vp[0].Width * profile->mv_resolution_scale + 0.5f);
@@ -1097,7 +1162,8 @@ static void record_mv_pass(ID3D12GraphicsCommandList *cl, ListState *s, ID3D12Pi
         if (s->num_sc) {
             real_RSSetScissorRects(cl, s->num_sc, s->sc);
         }
-        InterlockedIncrement64(&mv_seq);
+        LONG64 produced=InterlockedIncrement64(&mv_seq);
+        azc_motion_note(cl,s,produced);
         static int once;
         if (!once) {
             once = 1;
@@ -1112,6 +1178,15 @@ static void record_mv_pass_indexed(ID3D12GraphicsCommandList *cl, ListState *s, 
                                    INT base_vertex, UINT start_instance) {
     const GameProfile *profile = game_profile_active();
     if (!profile) {
+        return;
+    }
+    if(azc_motion_gate&&(instance_count!=1||start_instance||start_index||base_vertex||(index_count!=3&&index_count!=6)||!s->trace_bindings_known||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
+       s->trace_bindings_uncertain||s->num_rtv!=1||s->num_vp!=1||s->has_dsv||
+       s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->vp[0].Width<=0||s->vp[0].Height<=0||
+       s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||!azc_motion_native_verified(s))){
+        static volatile LONG rows;if(InterlockedIncrement(&rows)<=16)
+            log_msg("SR MV_GATE_REJECT reason=native_binding_or_draw_contract recording=%llu list=%p pso=%p nativeDrawRetained=1",
+                s->trace_recording_id,(void *)cl,(void *)s->pso);
         return;
     }
     UINT w = (UINT)(s->vp[0].Width * profile->mv_resolution_scale + 0.5f);
@@ -1136,7 +1211,8 @@ static void record_mv_pass_indexed(ID3D12GraphicsCommandList *cl, ListState *s, 
         if (s->num_sc) {
             real_RSSetScissorRects(cl, s->num_sc, s->sc);
         }
-        InterlockedIncrement64(&mv_seq);
+        LONG64 produced=InterlockedIncrement64(&mv_seq);
+        azc_motion_note(cl,s,produced);
         static int once;
         if (!once) {
             once = 1;
@@ -1158,15 +1234,15 @@ static void azprod_note_mv(ListState *s,ID3D12PipelineState *variant){
 enum AzprodReason {
     AZPROD_OK=0, AZPROD_SCENE_BINDINGS, AZPROD_SCENE_VIEW_MAP, AZPROD_SCENE_FORMAT,
     AZPROD_USER_TRANSITION, AZPROD_USER_OFF, AZPROD_INPUT_MISSING,
-    AZPROD_NO_FRESH_MV, AZPROD_EVALUATE_FAILED
+    AZPROD_NO_FRESH_MV, AZPROD_EVALUATE_FAILED, AZPROD_MV_RECORDING
 };
 static void azprod_edge(ListState *s,ID3D12GraphicsCommandList *cl,enum AzprodReason why,LONG64 seq,LONG64 consumed){
     if(!azvis_owned_session)return;
     static const char *const reasons[]={"ok","scene_bindings","scene_view_map","scene_format",
-        "user_transition","user_off","input_missing","no_fresh_mv","evaluate_rejected_or_failed"};
+        "user_transition","user_off","input_missing","no_fresh_mv","evaluate_rejected_or_failed","mv_recording_unproven"};
     static volatile LONG prior=-1,reports;
     LONG old=InterlockedExchange(&prior,(LONG)why);
-    mt_result(why==AZPROD_OK?1:why==AZPROD_NO_FRESH_MV?2:(why==AZPROD_USER_OFF||why==AZPROD_USER_TRANSITION)?3:0,cl,s);
+    mt_result(why==AZPROD_OK?1:(why==AZPROD_NO_FRESH_MV||why==AZPROD_MV_RECORDING)?2:(why==AZPROD_USER_OFF||why==AZPROD_USER_TRANSITION)?3:0,cl,s);
     if(old==(LONG)why||InterlockedIncrement(&reports)>128)return;
     AcquireSRWLockShared(&azt_lock);
     unsigned long long next=azt_frame+1,gen=azt_generation;
@@ -1337,9 +1413,23 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
 
     /* DLSS records through the same (hooked) list methods, so keep the game's view of the list
        and of the scene resources' states, and put both back afterwards. */
+    if(sr_trace_enabled()&&!s->trace_recording_id){
+        AcquireSRWLockExclusive(&azt_lock);
+        if(!s->trace_recording_id)s->trace_recording_id=++azt_generation;
+        ReleaseSRWLockExclusive(&azt_lock);
+    }
     ListState saved = *s;
     LONG color_state = scene_color_state, depth_state = scene_depth_state;
     AcquireSRWLockShared(&mv_lock);
+    /* The previously sampled sequence and actual shared texture must
+       describe the same producer. Do not race a different recording. */
+    LONG64 locked_seq=InterlockedCompareExchange64(&mv_seq,0,0);
+    if(!fallback&&dlss_sr_mode()>=AZSR_PROBE&&(locked_seq!=seq||!azc_motion_ready(cl,s,seq))){
+        dlss_mv_seq=locked_seq;
+        ReleaseSRWLockShared(&mv_lock);
+        azprod_edge(s,cl,AZPROD_MV_RECORDING,locked_seq,seq);
+        dlss_end_frame(0);sr_trace_resolved(cl,scene_color,NULL);return;
+    }
 
     if (fallback) {
         /* R16G16_FLOAT zero motion is valid for a disconnected/static frame.  Clear the
@@ -1392,14 +1482,23 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     azprod_edge(s,cl,ok?AZPROD_OK:AZPROD_EVALUATE_FAILED,seq,dlss_mv_seq);
     dlss_end_frame((!fallback && ok) ? 1 : 0);
     sr_trace_resolved(cl,scene_color,(!fallback && ok && dlss_sr_mode()==AZSR_ROUTE)?dlss_sr_route_output():NULL);
+    if(!fallback&&ok)azc_scene_begin(cl,s,scene_color);
 }
 
 /* Resolve dispatch is exact-hash-specific inside the active game profile. */
 
 static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, UINT vc, UINT ic, UINT sv, UINT si) {
     ListState *s = state_for(cl);
+    if(!s||s->list!=cl||!s->direct_recording){
+        mt_draw(11,cl,s,ROLE_NONE,0,vc,ic,NULL);
+        if(azc_scene_enabled)sr_trace_write(cl,NULL);
+        real_DrawInstanced(cl,vc,ic,sv,si);return;
+    }
     ID3D12PipelineState *variant = NULL;
-    int role = s ? pso_lookup(s->pso, &variant) : ROLE_NONE;
+    int role = pso_lookup(s->pso, &variant);
+    if(role!=ROLE_NONE&&cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT){
+        mt_draw(11,cl,s,ROLE_NONE,0,vc,ic,NULL);real_DrawInstanced(cl,vc,ic,sv,si);return;
+    }
     if(role!=ROLE_RESOLVE)mt_draw(1,cl,s,role,variant!=NULL,vc,ic,NULL);
     visible_count_work(cl,s,"DrawInstanced",NULL,NULL,vc,ic,sv,si);
     debug_trace_draw(cl,s,vc,role);
@@ -1435,8 +1534,16 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
                                                         UINT instance_count, UINT start_index,
                                                         INT base_vertex, UINT start_instance) {
     ListState *s = state_for(cl);
+    if(!s||s->list!=cl||!s->direct_recording){
+        mt_draw(12,cl,s,ROLE_NONE,0,index_count,instance_count,NULL);
+        if(azc_scene_enabled)sr_trace_write(cl,NULL);
+        real_DrawIndexedInstanced(cl,index_count,instance_count,start_index,base_vertex,start_instance);return;
+    }
     ID3D12PipelineState *variant = NULL;
-    int role = s ? pso_lookup(s->pso, &variant) : ROLE_NONE;
+    int role = pso_lookup(s->pso, &variant);
+    if(role!=ROLE_NONE&&cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT){
+        mt_draw(12,cl,s,ROLE_NONE,0,index_count,instance_count,NULL);real_DrawIndexedInstanced(cl,index_count,instance_count,start_index,base_vertex,start_instance);return;
+    }
     if(role!=ROLE_RESOLVE)mt_draw(2,cl,s,role,variant!=NULL,index_count,instance_count,NULL);
     visible_count_work(cl,s,"DrawIndexedInstanced",NULL,NULL,index_count,instance_count,start_index,(UINT)base_vertex);
     debug_trace_draw(cl,s,index_count,role);
@@ -1497,15 +1604,18 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommandList(ID3D12Device *dev, UINT 
                                                         ID3D12CommandAllocator *alloc, ID3D12PipelineState *pso,
                                                         REFIID riid, void **out) {
     HRESULT hr = real_CreateCommandList(dev, mask, type, alloc, pso, riid, out);
-    if (SUCCEEDED(hr) && out && *out && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if (SUCCEEDED(hr) && out && *out && (type == D3D12_COMMAND_LIST_TYPE_DIRECT||type==D3D12_COMMAND_LIST_TYPE_BUNDLE)) {
         ID3D12GraphicsCommandList *cl = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out, &IID_ID3D12GraphicsCommandList, (void **)&cl))) {
-            hook_command_list(cl);
+            /* Do not install a distinct bundle vtable using direct-list
+               original function pointers. Clear inherited-cache state even
+               when bundles share the already hooked direct-list vtable. */
+            if(type==D3D12_COMMAND_LIST_TYPE_DIRECT)hook_command_list(cl);
             sr_trace_reset(cl);
             ListState *s = state_for(cl);
             if (s) {
                 if (sr_trace_enabled()) memset((char *)s + sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
-                s->pso = pso;s->trace_bindings_known=1;
+                s->pso = pso;s->trace_bindings_known=1;s->direct_recording=type==D3D12_COMMAND_LIST_TYPE_DIRECT;
                 if(mt_enabled()){s->mt_epoch=(unsigned long long)InterlockedIncrement64(&mt_epoch_serial);s->mt_origin=1;s->mt_bind_kind=1;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();mt_lifecycle(8,cl,s,pso,s->mt_epoch);}
             }
             ID3D12GraphicsCommandList_Release(cl);
@@ -1531,6 +1641,11 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
             azlod_hook(dev);
             fg_trace_init();
             debug_trace_init();
+            wchar_t copt[2];
+            azc_scene_enabled=GetEnvironmentVariableW(L"FH2_SCENE_COPY_LINEAGE",copt,2)==1&&copt[0]==L'1';
+            azc_motion_gate=GetEnvironmentVariableW(L"FH2_MOTION_RECORDING_GATE",copt,2)==1&&copt[0]==L'1';
+            azc_dsv_enabled=azc_motion_gate||mt_enabled();
+            if(azc_scene_enabled||azc_motion_gate)log_msg("SR INPUT_CONTRACT sceneCopy=%d motionRecording=%d experimental=1",azc_scene_enabled,azc_motion_gate);
             sr_trace_hook_device(dev);
             debug_trace_device_hook(dev);
             log_msg("D3D12 device hooked");

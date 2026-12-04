@@ -22,6 +22,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
     UINT lock_trace=GetPrivateProfileIntW(L"Play",L"LockTrace",0,ini);
     UINT motion_trace=GetPrivateProfileIntW(L"Play",L"MotionGapTrace",0,ini);
+    UINT scene_copy=GetPrivateProfileIntW(L"Play",L"SceneCopyLineage",0,ini);
+    UINT motion_recording=GetPrivateProfileIntW(L"Play",L"MotionRecordingGate",0,ini);
     UINT perf=GetPrivateProfileIntW(L"Quality",L"PerformanceProfile",0,ini);
     UINT lean_hdr=GetPrivateProfileIntW(L"Quality",L"LeanHDR",perf!=0,ini);
     UINT pool=GetPrivateProfileIntW(L"Quality",L"ResourcePool",perf!=0,ini);
@@ -37,7 +39,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT snapshot_reuse=GetPrivateProfileIntW(L"Quality",L"SnapshotReuse",1,ini);
     UINT hdr_heap_reuse=GetPrivateProfileIntW(L"Quality",L"HDRHeapReuse",1,ini);
     UINT direct_output_reuse=GetPrivateProfileIntW(L"Quality",L"DirectOutputReuse",1,ini);
-    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1){
+    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
@@ -79,6 +81,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_TRANSITION_TRACE",transition_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_LOCK_TRACE",lock_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_MOTION_GAP_TRACE",motion_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_SCENE_COPY_LINEAGE",scene_copy?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_MOTION_RECORDING_GATE",motion_recording?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_LEAN_HDR",lean_hdr?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_RESOURCE_POOL",pool?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_DIRECT_SR_OUTPUT",direct_sr?L"1":L"0");

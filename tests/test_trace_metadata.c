@@ -22,10 +22,20 @@ static HRESULT res_set_private(ID3D12Resource *r,const GUID *key,const IUnknown 
     return S_OK;
 }
 static StubHeapVtbl hv={cpu_handle,gpu_handle};static StubResVtbl rv={res_desc,res_get_private,res_set_private};
+static HRESULT pso_get_private(ID3D12PipelineState *p,const GUID *key,UINT *size,void *out){
+    assert(!memcmp(key,&azc_pso_key,sizeof(*key)));
+    if(!p->stamp)return DXGI_ERROR_NOT_FOUND;
+    assert(*size==sizeof(p->stamp));memcpy(out,&p->stamp,*size);return S_OK;
+}
+static HRESULT pso_set_private(ID3D12PipelineState *p,const GUID *key,UINT size,const void *in){
+    assert(!memcmp(key,&azc_pso_key,sizeof(*key))&&size==sizeof(p->stamp));
+    memcpy(&p->stamp,in,size);return S_OK;
+}
+static StubPsoVtbl psv={pso_get_private,pso_set_private};
 static ID3D12Resource tex(unsigned w,unsigned h){ID3D12Resource r;memset(&r,0,sizeof(r));r.lpVtbl=&rv;r.desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;r.desc.Width=w;r.desc.Height=h;r.desc.MipLevels=r.desc.DepthOrArraySize=r.desc.SampleDesc.Count=1;r.desc.Format=DXGI_FORMAT_R11G11B10_FLOAT;return r;}
 int main(void){
     ID3D12Device dev={0};ID3D12GraphicsCommandList cl={0},other={0};ID3D12CommandQueue q={0},q2={0};
-    ID3D12RootSignature rs={0};ID3D12PipelineState pso={0};
+    ID3D12RootSignature rs={0};ID3D12PipelineState pso={&psv,0};
     ID3D12DescriptorHeap host={&hv,0x1000,0},vis={&hv,0x2000,0x8000},rt={&hv,0x3000,0};
     D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,32,0};
     sr_trace_heap(&dev,&host,&hd);hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;sr_trace_heap(&dev,&vis,&hd);
@@ -39,7 +49,20 @@ int main(void){
     azt_add_range(r,0,1,2,0,0,0,&next); /* Two non-SRV descriptors preceding t7. */
     azt_add_range(r,0,D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,7,2,D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,&next);
     assert(r->count==1&&r->ranges[0].offset==2&&r->ranges[0].reg==7&&r->ranges[0].space==2);
-    AztPso *p=azt_pso_slot(&pso,1);p->rs=&rs;p->pure_candidate=1;p->hash[0]=0x1234;p->hash[1]=0x5678;p->vs_hash[0]=0x9999;
+    /* Real PSO metadata ingestion, with host-owned private-data storage. */
+    unsigned char ps[20]="DXBC",vs[20]="DXBC";
+    DWORD ph[4]={0x1234,0x5678,0,0},vh[4]={0x9999,0,0,0};
+    memcpy(ps+4,ph,16);memcpy(vs+4,vh,16);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd={0};pd.pRootSignature=&rs;
+    pd.PS.pShaderBytecode=ps;pd.PS.BytecodeLength=sizeof(ps);pd.VS.pShaderBytecode=vs;pd.VS.BytecodeLength=sizeof(vs);
+    pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R11G11B10_FLOAT;pd.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask=UINT_MAX;pd.SampleDesc.Count=1;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
+    sr_trace_pso(&pd,&pso,1);
+    AztPso *p=azt_pso_slot(&pso,0);assert(p&&p->pure_candidate&&azc_pso_live(p,&pso));
+    uint64_t original_stamp=pso.stamp;pso.stamp=0;assert(!azc_pso_live(p,&pso));
+    pso.stamp=original_stamp+1;assert(!azc_pso_live(p,&pso));pso.stamp=original_stamp;
+    assert(azc_pso_live(p,&pso));
     memcpy(azt_hash,p->hash,16);memcpy(azt_vs_hash,p->vs_hash,16);azt_confirmed=1;azt_reg=7;azt_space=2;
     D3D12_COMMAND_QUEUE_DESC qd={D3D12_COMMAND_LIST_TYPE_DIRECT};sr_trace_queue(&q,&qd);assert(sr_trace_route_ready());
     ListState s;memset(&s,0,sizeof(s));s.pso=&pso;s.trace_graphics_rs=&rs;s.trace_tables_mask=1;s.num_heaps=1;s.heaps[0]=&vis;s.tables[0].ptr=0x8000;
@@ -54,6 +77,9 @@ int main(void){
     azt_vs_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));azt_vs_hash[0]^=1;
     s.trace_tables_mask=0;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));s.trace_tables_mask=1;
     assert(!sr_trace_draw(&cl,&s,3,2,ROLE_NONE,1,0));assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,0,0));
+    pso.stamp=original_stamp+1;
+    assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0)&&stub_copies==0);
+    pso.stamp=original_stamp;
     assert(sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1&&stub_transitions==4&&stub_src==&output&&stub_dst==&target&&stub_visible);
     assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1);
     /* Regression: compact owned preview and exhausted telemetry never skip
@@ -101,6 +127,66 @@ int main(void){
         azt_budget=saved_budget;
         puts("PASS: compact and exhausted-budget write hazards, unknown/multiple RTV, route gate preserved");
     }
+    /* Exercise actual production scene tracker, state/lifetime gates and S's
+       compact hazard path, not a parallel mock of azc_input_locked. */
+    {
+        ID3D12Resource a=tex(2560,1067),c=tex(2560,1067),bad=tex(2560,1066);
+        D3D12_CPU_DESCRIPTOR_HANDLE ah={0x1020},ch={0x1040},ar={0x3040};
+        sr_trace_srv(&a,NULL,ah);sr_trace_srv(&c,NULL,ch);sr_trace_rtv(&a,NULL,ar);
+        D3D12_RESOURCE_BARRIER copy[2]={{0}};
+        copy[0].Type=copy[1].Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        copy[0].Transition.pResource=&scene;copy[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        copy[1].Transition.pResource=&a;copy[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;
+        s.trace_bindings_known=1;azc_scene_enabled=1;stub_mode=AZSR_PROBE;
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);azc_scene_begin(&cl,&s,&scene);
+        sr_trace_barriers(&cl,&s,2,copy);
+        sr_trace_write(&cl,&a);
+        azc_scene_copy(&cl,&s,&a,&scene,1,2560,1066,1); /* partial box */
+        assert(!azc_scene.aliases[0].valid);
+        s.trace_predicated=1;azc_scene_copy(&cl,&s,&a,&scene,1,0,0,0);
+        assert(!azc_scene.aliases[0].valid);s.trace_predicated=0;
+        azc_scene_copy(&other,&s,&a,&scene,1,0,0,0);assert(!azc_scene.aliases[0].valid);
+        copy[1].Flags=1;sr_trace_barriers(&cl,&s,1,&copy[1]);
+        azc_scene_copy(&cl,&s,&a,&scene,1,0,0,0);assert(!azc_scene.aliases[0].valid);
+        copy[1].Flags=0;sr_trace_barriers(&cl,&s,1,&copy[1]);
+        azc_scene_copy(&cl,&s,&a,&scene,1,0,0,0);assert(azc_scene.aliases[0].valid);
+        AztDesc *ad=azt_slot(azt_heap_for_ptr(&host),ah.ptr,0);
+        assert(!azc_input_locked(&cl,&s,ad,azt_frame)); /* still COPY_DEST */
+        copy[1].Transition.StateAfter=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        sr_trace_barriers(&cl,&s,1,&copy[1]);assert(azc_input_locked(&cl,&s,ad,azt_frame));
+        assert(!azc_input_locked(&other,&s,ad,azt_frame));
+        assert(!azc_input_locked(&cl,&s,ad,azt_frame+1));
+        ++s.trace_recording_id;assert(!azc_input_locked(&cl,&s,ad,azt_frame));--s.trace_recording_id;
+        /* Disjoint draw, even with compact logging, preserves provenance. */
+        s.rtv[0]=target_cpu;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(azc_input_locked(&cl,&s,ad,azt_frame));
+        /* Real write hazard invalidates the copy even with no budget. */
+        s.rtv[0]=ar;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(!azc_input_locked(&cl,&s,ad,azt_frame));s.rtv[0]=target_cpu;
+        copy[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;sr_trace_barriers(&cl,&s,1,&copy[1]);
+        azc_scene_copy(&cl,&s,&a,&scene,1,2560,1067,1);assert(azc_scene.aliases[0].valid);
+        copy[0].Transition.pResource=&a;copy[1].Transition.pResource=&c;
+        sr_trace_barriers(&cl,&s,2,copy);sr_trace_write(&cl,&c);
+        azc_scene_copy(&cl,&s,&c,&a,1,0,0,0);
+        copy[1].Transition.StateAfter=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        sr_trace_barriers(&cl,&s,1,&copy[1]);AztDesc *cd=azt_slot(azt_heap_for_ptr(&host),ch.ptr,0);
+        assert(azc_input_locked(&cl,&s,cd,azt_frame)); /* full copy-of-copy */
+        copy[1].Transition.pResource=&bad;copy[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;
+        sr_trace_barriers(&cl,&s,1,&copy[1]);azc_scene_copy(&cl,&s,&bad,&a,1,0,0,0);
+        assert(!azc_scene.aliases[2].valid);
+        res_destroy(&c);assert(!azc_input_locked(&cl,&s,cd,azt_frame));c=tex(2560,1067);
+        sr_trace_srv(&c,NULL,ch);cd=azt_slot(azt_heap_for_ptr(&host),ch.ptr,0);
+        copy[1].Transition.pResource=&c;copy[1].Transition.StateAfter=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        sr_trace_barriers(&cl,&s,1,&copy[1]);assert(!azc_input_locked(&cl,&s,cd,azt_frame));
+        /* An unknown write from any list cannot manufacture a proof. */
+        sr_trace_write(&other,NULL);assert(azc_scene.poisoned);
+        azc_scene_copy(&cl,&s,&a,&scene,1,0,0,0);assert(azc_scene.poisoned);
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);azc_scene_begin(&cl,&s,&scene);
+        assert(azc_scene.active&&!azc_scene.poisoned);sr_trace_reset(&cl);assert(!azc_scene.active);
+        res_destroy(&a);res_destroy(&c);res_destroy(&bad);azc_scene_enabled=0;
+        stub_mode=AZSR_ROUTE;s.rtv[0]=target_cpu;
+        puts("PASS: production copy lineage, exact full-region size, predication, same recording, state, copy chain, lifetime reuse and compact write invalidation");
+    }
     sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);sr_trace_write(&cl,&scene);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));
     sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);assert(!stub_visible);
     azt_write_desc(source_cpu.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);
@@ -116,6 +202,15 @@ int main(void){
     for(unsigned i=0;i<3;++i)sr_trace_queue(&more[i],&qd);
     assert(azt_direct_count==5&&!azt_incomplete&&!sr_trace_route_ready());
     sr_trace_queue(&more[0],&qd);assert(azt_direct_count==5);
+    /* DSV identity and descriptor copies are observed only when enabled. */
+    ID3D12DescriptorHeap dsheap={&hv,0x4000,0};D3D12_DESCRIPTOR_HEAP_DESC dsh={D3D12_DESCRIPTOR_HEAP_TYPE_DSV,32,0};
+    ID3D12Resource depth=tex(2560,1067);D3D12_CPU_DESCRIPTOR_HANDLE d1={0x4000},d2={0x4020};
+    sr_trace_heap(&dev,&dsheap,&dsh);assert(!azt_heap_for_ptr(&dsheap));
+    azc_dsv_enabled=1;sr_trace_heap(&dev,&dsheap,&dsh);sr_trace_dsv(&depth,NULL,d1);
+    sr_trace_copy_descriptors(&dev,1,&d2,NULL,1,&d1,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    AztDesc *da=azt_slot(azt_heap_for_ptr(&dsheap),d1.ptr,0),*db=azt_slot(azt_heap_for_ptr(&dsheap),d2.ptr,0);
+    assert(da&&db&&da->life==db->life&&azt_life_live(db->life));
+    res_destroy(&depth);assert(!azt_slot(azt_heap_for_ptr(&dsheap),d2.ptr,0));azc_dsv_enabled=0;
     /* Heap pointer reused: previous generation cannot resolve an old descriptor. */
     hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;sr_trace_heap(&dev,&vis,&hd);assert(!azt_slot(azt_heap_for_ptr(&vis),dest_cpu.ptr,0));
     /* Sequential aligned descriptor churn exceeded the old global capacity.
