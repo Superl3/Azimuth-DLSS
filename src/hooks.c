@@ -1351,6 +1351,19 @@ static void sr_trace_native_velocity(ListState *s) {
         s->vp[0].TopLeftX, s->vp[0].TopLeftY, s->vp[0].Width, s->vp[0].Height);
 }
 
+/* Only NativeSR skips speculative producer work once gameplay is known.
+   A fresh exact native Final can re-admit work even when SR was skipped.
+   The actual new Final, not this previous-frame hint, authorizes routing. */
+static int azn_work_requested(void){
+    if(!azp_native_sr())return 1;
+    if(!dlss_owned_sr_active())return 0;
+    if(!azvis_observing())return 1; /* preserve fresh NGX readiness warmup */
+    if(!azn_output_ready()||InterlockedCompareExchange(&azvis_chain_changed,0,0))return 0;
+    AcquireSRWLockShared(&azt_lock);
+    uint64_t prior=azt_frame;
+    ReleaseSRWLockShared(&azt_lock);
+    return aznp_recent_target(prior,(uint64_t)InterlockedCompareExchange64(&azn_last_direct_resolve,0,0));
+}
 static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     sr_trace_geometry(s);
     LONG64 seq = mv_seq;
@@ -1363,6 +1376,12 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
         azprod_edge(s,cl,AZPROD_USER_TRANSITION,seq,dlss_mv_seq);
         dlss_mv_seq=seq;dlss_end_frame(0);
         sr_trace_resolved(cl,scene_color,NULL);
+        return;
+    }
+    /* Keep the existing pre-gameplay warmup. Once gameplay is armed, an
+       unsupported physical output must not continually evaluate NGX. */
+    if(azp_native_sr()&&dlss_owned_sr_active()&&!azn_work_requested()){
+        dlss_mv_seq=seq;dlss_end_frame(0);sr_trace_resolved(cl,scene_color,NULL);
         return;
     }
     /* While paused, consume only the MV sequence number, never its data.
@@ -1514,7 +1533,7 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     } else if (role == ROLE_MV && s) {
         azprod_note_mv(s,variant);
         if(s->num_vp)sr_trace_native_velocity(s);
-        if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())) record_mv_pass(cl, s, variant, vc, ic, sv, si);
+        if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())&&azn_work_requested()) record_mv_pass(cl, s, variant, vc, ic, sv, si);
     }
     fg_trace_draw(cl,s,vc,ic,role,0);
     if (sr_trace_draw(cl,s,vc,ic,role,sv==0 && si==0,azperf_compact_owned())) return;
@@ -1562,7 +1581,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     } else if (role == ROLE_MV && s) {
         azprod_note_mv(s,variant);
         if(s->num_vp)sr_trace_native_velocity(s);
-        if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
+        if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())&&azn_work_requested()) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
     }
     fg_trace_draw(cl,s,index_count,instance_count,role,1);
     if (sr_trace_draw(cl,s,index_count,instance_count,role,start_index==0 && base_vertex==0 && start_instance==0,azperf_compact_owned())) return;
@@ -1683,9 +1702,10 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
         AzfgChain snapshot;
         fg_trace_swapchain(*sc,device,&snapshot);
         if(attempt)visible_note_chain(attempt,(uintptr_t)hwnd,(uintptr_t)*sc,&snapshot);
-        azdx_install(*sc);
+        int native_candidate=azp_native_sr()&&desc&&aznp_candidate(desc->Width,desc->Height,desc->BufferCount,(unsigned)desc->Format,(unsigned)desc->SwapEffect,!fs||fs->Windowed);
+        azdx_install(*sc,native_candidate);
         if(*sc==azsl_managed_chain&&azsl_native_chain){IDXGISwapChain1 *physical=NULL;
-            if(azsl_native_chain(*sc,&physical)&&physical){azdx_install(physical);IDXGISwapChain1_Release(physical);}}
+            if(azsl_native_chain(*sc,&physical)&&physical){azdx_install(physical,0);IDXGISwapChain1_Release(physical);}}
     }
     return hr;
 }

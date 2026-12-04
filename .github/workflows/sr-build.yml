@@ -91,6 +91,9 @@ jobs:
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_mod_control_policy.c -o build/test_mod_control_policy.exe
           ./build/test_mod_control_policy.exe
           python tests/test_mod_controls.py
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_native_sr_policy.c -o build/test_native_sr_policy.exe
+          ./build/test_native_sr_policy.exe
+          python tests/test_native_sr.py
           python tests/test_release_package.py
       - name: Test automatic capture packaging
         shell: pwsh
