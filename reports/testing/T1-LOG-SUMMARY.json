@@ -1,0 +1,380 @@
+{
+  "T03": {
+    "log_bytes": 3212187,
+    "sha256": "56780f44eb6d5274d14f8caa0c15a87ff4850cfdabe99f83a0b9be94e543ec7f",
+    "max_logged_resolve": 5511,
+    "counts": {
+      "producer_not_ready": 5053,
+      "live_loss": 1
+    },
+    "producer_not_ready_unique_resolves": 5053,
+    "producer_sample_columns": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {
+      "2,0,0,0,0,1,0": 41
+    },
+    "final_candidate_routed": {
+      "0": 41
+    },
+    "final_gpu_complete_unique_resolves": 0,
+    "first_losses": [
+      {
+        "resolve": "459",
+        "reason": "producer",
+        "preRecording": "8501",
+        "producerRecording": "8500",
+        "producerState": "2",
+        "producerCurrent": "0",
+        "finalRecording": "8501",
+        "finalMissing": "0x0"
+      }
+    ],
+    "native_output": [],
+    "native_final_match_samples": {},
+    "native_backbuffer_lifetimes": [],
+    "native_final_lifetimes": [],
+    "ngx_input_sample_rows": 16,
+    "ngx_input_ok_rows": 16,
+    "last_pool_sample": {
+      "directAlloc": "0",
+      "directReuse": "0",
+      "directRecorded": "0",
+      "fenceReuse": "0",
+      "textureReuse": "0",
+      "rtvReuse": "0",
+      "postfxReuse": "0",
+      "postfxRtvReuse": "0",
+      "srvReuse": "0"
+    },
+    "sr_applied": [],
+    "ignored_hotkeys": [],
+    "producer_edges": {
+      "no_fresh_mv": 1,
+      "ok": 1
+    },
+    "present_forward_success_rows": 0
+  },
+  "T04": {
+    "log_bytes": 1768542,
+    "sha256": "aa8fe794a26069168c727f43daa98647076c54a72d30bbaf62641d16278d9c10",
+    "max_logged_resolve": 3145,
+    "counts": {
+      "producer_not_ready": 2716,
+      "live_loss": 1
+    },
+    "producer_not_ready_unique_resolves": 2716,
+    "producer_sample_columns": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {
+      "2,0,0,0,0,1,0": 37
+    },
+    "final_candidate_routed": {
+      "0": 37
+    },
+    "final_gpu_complete_unique_resolves": 0,
+    "first_losses": [
+      {
+        "resolve": "430",
+        "reason": "producer",
+        "preRecording": "7522",
+        "producerRecording": "7521",
+        "producerState": "2",
+        "producerCurrent": "0",
+        "finalRecording": "7522",
+        "finalMissing": "0x0"
+      }
+    ],
+    "native_output": [],
+    "native_final_match_samples": {},
+    "native_backbuffer_lifetimes": [],
+    "native_final_lifetimes": [],
+    "ngx_input_sample_rows": 16,
+    "ngx_input_ok_rows": 16,
+    "last_pool_sample": {
+      "directAlloc": "1",
+      "directReuse": "2441",
+      "directRecorded": "2442",
+      "fenceReuse": "4882",
+      "textureReuse": "0",
+      "rtvReuse": "0",
+      "postfxReuse": "0",
+      "postfxRtvReuse": "0",
+      "srvReuse": "0"
+    },
+    "sr_applied": [],
+    "ignored_hotkeys": [],
+    "producer_edges": {
+      "no_fresh_mv": 1,
+      "ok": 1
+    },
+    "present_forward_success_rows": 0
+  },
+  "T06": {
+    "log_bytes": 88319,
+    "sha256": "bcd96312abd550f87fb4cf978430e3ff854a974009907841f7d8092413effbd5",
+    "max_logged_resolve": 6395,
+    "counts": {
+      "live_loss": 1
+    },
+    "producer_not_ready_unique_resolves": 0,
+    "producer_sample_columns": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {},
+    "final_candidate_routed": {
+      "0": 42
+    },
+    "final_gpu_complete_unique_resolves": 0,
+    "first_losses": [
+      {
+        "resolve": "517",
+        "reason": "no_group",
+        "finalMissing": "0x80",
+        "targetId": "115",
+        "matchedGroups": "0"
+      }
+    ],
+    "native_output": [
+      {
+        "generation": "4",
+        "accepted": "1",
+        "size": "3840x1600",
+        "format": "24",
+        "buffers": "3",
+        "colorKnown": "1",
+        "color": "12",
+        "directFinalRequired": "1",
+        "displayVerified": "0",
+        "retainedRefs": "0"
+      }
+    ],
+    "native_final_match_samples": {
+      "0": 32
+    },
+    "native_backbuffer_lifetimes": [
+      "116",
+      "117",
+      "118"
+    ],
+    "native_final_lifetimes": [
+      "114",
+      "115"
+    ],
+    "ngx_input_sample_rows": 16,
+    "ngx_input_ok_rows": 16,
+    "last_pool_sample": {
+      "directAlloc": "0",
+      "directReuse": "0",
+      "directRecorded": "0",
+      "fenceReuse": "0",
+      "textureReuse": "0",
+      "rtvReuse": "0",
+      "postfxReuse": "0",
+      "postfxRtvReuse": "0",
+      "srvReuse": "0"
+    },
+    "sr_applied": [
+      {
+        "enabled": "0",
+        "epoch": "1",
+        "reset": "1",
+        "skipTransitionResolve": "1"
+      },
+      {
+        "enabled": "1",
+        "epoch": "2",
+        "reset": "1",
+        "skipTransitionResolve": "1"
+      }
+    ],
+    "ignored_hotkeys": [
+      {
+        "action": "2",
+        "reason": "native_sr_requires_ManagedFG",
+        "restartRequired": "1"
+      }
+    ],
+    "producer_edges": {
+      "no_fresh_mv": 1,
+      "ok": 1,
+      "user_transition": 2,
+      "user_off": 1
+    },
+    "present_forward_success_rows": 0
+  },
+  "T07": {
+    "log_bytes": 5110780,
+    "sha256": "75867aa44ca8d53c2b4afc669529b911ef3c32f58504228ae78c9cc1a434e2fd",
+    "max_logged_resolve": 3355,
+    "counts": {
+      "live_loss": 1
+    },
+    "producer_not_ready_unique_resolves": 0,
+    "producer_sample_columns": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {},
+    "final_candidate_routed": {
+      "0": 2884
+    },
+    "final_gpu_complete_unique_resolves": 0,
+    "first_losses": [
+      {
+        "resolve": "472",
+        "reason": "no_group",
+        "finalMissing": "0x80",
+        "targetId": "116",
+        "matchedGroups": "0"
+      }
+    ],
+    "native_output": [
+      {
+        "generation": "4",
+        "accepted": "1",
+        "size": "3840x1600",
+        "format": "24",
+        "buffers": "3",
+        "colorKnown": "1",
+        "color": "12",
+        "directFinalRequired": "1",
+        "displayVerified": "0",
+        "retainedRefs": "0"
+      }
+    ],
+    "native_final_match_samples": {
+      "0": 32
+    },
+    "native_backbuffer_lifetimes": [
+      "117",
+      "118",
+      "119"
+    ],
+    "native_final_lifetimes": [
+      "115",
+      "116"
+    ],
+    "ngx_input_sample_rows": 16,
+    "ngx_input_ok_rows": 16,
+    "last_pool_sample": {
+      "directAlloc": "0",
+      "directReuse": "0",
+      "directRecorded": "0",
+      "fenceReuse": "0",
+      "textureReuse": "0",
+      "rtvReuse": "0",
+      "postfxReuse": "0",
+      "postfxRtvReuse": "0",
+      "srvReuse": "0"
+    },
+    "sr_applied": [],
+    "ignored_hotkeys": [],
+    "producer_edges": {
+      "no_fresh_mv": 1,
+      "ok": 1
+    },
+    "present_forward_success_rows": 0
+  },
+  "T04-diagnostic": {
+    "log_bytes": 48488107,
+    "sha256": "a526d3a4bf71b16dbb55eab9e1b4f802265ff8ad082ef95e5f3997b26009aaf2",
+    "max_logged_resolve": 15443,
+    "counts": {
+      "producer_not_ready": 8953,
+      "live_loss": 1
+    },
+    "producer_not_ready_unique_resolves": 8953,
+    "producer_sample_columns": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {
+      "2,0,0,0,0,1,0": 8953
+    },
+    "final_candidate_routed": {
+      "0": 14807
+    },
+    "final_gpu_complete_unique_resolves": 0,
+    "first_losses": [
+      {
+        "resolve": "437",
+        "reason": "producer",
+        "preRecording": "5547",
+        "producerRecording": "5546",
+        "producerState": "2",
+        "producerCurrent": "0",
+        "finalRecording": "5547",
+        "finalMissing": "0x0"
+      }
+    ],
+    "native_output": [],
+    "native_final_match_samples": {},
+    "native_backbuffer_lifetimes": [],
+    "native_final_lifetimes": [],
+    "ngx_input_sample_rows": 18,
+    "ngx_input_ok_rows": 18,
+    "last_pool_sample": {
+      "directAlloc": "1",
+      "directReuse": "8705",
+      "directRecorded": "8706",
+      "fenceReuse": "17408",
+      "textureReuse": "0",
+      "rtvReuse": "0",
+      "postfxReuse": "0",
+      "postfxRtvReuse": "0",
+      "srvReuse": "0"
+    },
+    "sr_applied": [
+      {
+        "enabled": "0",
+        "epoch": "1",
+        "reset": "1",
+        "skipTransitionResolve": "1"
+      },
+      {
+        "enabled": "1",
+        "epoch": "2",
+        "reset": "1",
+        "skipTransitionResolve": "1"
+      }
+    ],
+    "ignored_hotkeys": [],
+    "producer_edges": {
+      "no_fresh_mv": 2,
+      "ok": 3,
+      "user_transition": 2,
+      "user_off": 1
+    },
+    "present_forward_success_rows": 17087
+  }
+}
