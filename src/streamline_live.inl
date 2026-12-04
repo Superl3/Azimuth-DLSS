@@ -23,8 +23,10 @@ static int (__cdecl *azsl_wants_final)(uint64_t);
 static void (__cdecl *azsl_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t);
 static void (__cdecl *azsl_final_with_blur)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t,unsigned);
 static void azsl_final_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording,unsigned blur){
+    AzftEntry *call=azft_begin(AZFT_SDK_FINAL,target,cl,NULL,blur,recording,resolve,(uintptr_t)hudless);
     if(azsl_final_with_blur)azsl_final_with_blur(cl,target,hudless,resolve,recording,blur);
     else if(blur==1000&&azsl_final)azsl_final(cl,target,hudless,resolve,recording);
+    azft_end(call,S_OK);
 }
 static void (__cdecl *azsl_observe_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,uint64_t,uint64_t,int,unsigned);
 static int (__cdecl *azsl_before)(IDXGISwapChain1 *,UINT,uint64_t);
@@ -73,6 +75,12 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_request_status,"azslRequestStatus");
     AZSL_LOAD(azsl_blur_fg_requested,"azslBlurFGRequested");
     AZSL_LOAD(azsl_final_with_blur,"azslFinalWithBlur");
+    if(azft_enabled()){
+        void (__cdecl *set_trace)(AzftBegin,AzftEnd)=NULL;
+        AZSL_LOAD(set_trace,"azslSetBoundaryTrace");
+        if(set_trace)set_trace(azft_bridge_begin,azft_bridge_end);
+        else log_msg("FREEZE NATIVE_TRACE_UNAVAILABLE reason=sidecar_export");
+    }
     azsl_lean_fg=azsl_d61_env(L"FH2_LEAN_FG");
 #undef AZSL_LOAD
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){

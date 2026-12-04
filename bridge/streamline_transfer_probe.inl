@@ -29,7 +29,9 @@ void probe_record_open(ID3D12GraphicsCommandList *cl,unsigned origin){
     r.probe_close_seen=false;r.probe_closed_ops=0;r.probe_closed_writes=0;r.probe_origin=origin;
 }
 HRESULT STDMETHODCALLTYPE probe_close(ID3D12GraphicsCommandList *cl){
-    auto fn=original<decltype(&probe_close)>(cl,9);auto hr=fn(cl);
+    auto fn=original<decltype(&probe_close)>(cl,9);
+    FreezeBoundary call(AZFT_NATIVE_CLOSE,nullptr,cl);
+    auto hr=fn(cl);call.finish(hr);
     if(SUCCEEDED(hr)){
         std::lock_guard<MetadataMutex> g(lock);auto &r=record(cl);
         auto id=probe_private_id(cl,probe_list_guid,probe_list_serial);
@@ -395,7 +397,8 @@ azfg::Transfer d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid
 // workers must not enter the sidecar shared lock/PrivateData path.
 HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_signal)>(q,14);
-    auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
+    FreezeBoundary call(AZFT_NATIVE_SIGNAL,q,nullptr,f,value);
+    auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();call.finish(hr);
     TraceGuard g("probe_signal");
     if(uav_probe&&gameplay_gate()){
         if(owned_play_mode&&!azplay::detail(owned_play_compact,probe_sync_logs,probe_sync_limit)){
@@ -412,7 +415,8 @@ HRESULT STDMETHODCALLTYPE probe_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT
 }
 HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value){
     auto fn=original<decltype(&probe_wait)>(q,15);
-    auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();
+    FreezeBoundary call(AZFT_NATIVE_WAIT,q,nullptr,f,value);
+    auto begin=qpc();auto hr=fn(q,f,value);auto end=qpc();call.finish(hr);
     TraceGuard g("probe_wait");
     if(uav_probe&&gameplay_gate()){
         if(owned_play_mode&&!azplay::detail(owned_play_compact,probe_sync_logs,probe_sync_limit)){

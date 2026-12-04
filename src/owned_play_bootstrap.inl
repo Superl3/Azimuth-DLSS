@@ -31,7 +31,13 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT final=GetPrivateProfileIntW(L"Quality",L"ReplaceNativeFinal",perf!=0,ini);
     UINT postfx=GetPrivateProfileIntW(L"Quality",L"ReplaceNativePostFX",perf==2,ini);
     UINT gpu_timing=GetPrivateProfileIntW(L"Play",L"GPUTiming",0,ini);
-    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1){
+    UINT freeze_trace=GetPrivateProfileIntW(L"Play",L"FreezeTrace",0,ini);
+    UINT producer_wait=GetPrivateProfileIntW(L"Play",L"ProducerGPUWait",1,ini);
+    UINT fence_reuse=GetPrivateProfileIntW(L"Quality",L"FenceReuse",pool,ini);
+    UINT snapshot_reuse=GetPrivateProfileIntW(L"Quality",L"SnapshotReuse",1,ini);
+    UINT hdr_heap_reuse=GetPrivateProfileIntW(L"Quality",L"HDRHeapReuse",1,ini);
+    UINT direct_output_reuse=GetPrivateProfileIntW(L"Quality",L"DirectOutputReuse",1,ini);
+    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
@@ -50,7 +56,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
         L"FH2_DEFERRED_PHYSICAL_VERIFY",L"FH2_DEFERRED_PHYSICAL_TRACE",L"FH2_DEFERRED_WRITER_READBACK",
         L"FH2_DEFERRED_FG_BURST",L"FH2_DEFERRED_FG_RESERVE",L"AZIMUTH_DEBUG_PREVIEW_POSTFX",
         L"AZIMUTH_DEBUG_POSTFX_REPLAY",L"AZIMUTH_DEBUG_SR_REPLAY",L"AZIMUTH_DEBUG_AUTO_TEST",
-        L"AZIMUTH_DEBUG_PRODUCER_GPU_WAIT",L"AZIMUTH_DEBUG_QUEUE_TRACE",
+        L"AZIMUTH_DEBUG_QUEUE_TRACE",
         L"AZIMUTH_DEBUG_VISIBLE_SR",L"AZIMUTH_DEBUG_PRESENT_TRACE"
     };
     static const wchar_t *const disabled[]={
@@ -81,6 +87,13 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_FINAL",final?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_POSTFX",postfx?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_GPU_TIMING",gpu_timing?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_FREEZE_TRACE",freeze_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"AZIMUTH_DEBUG_PRODUCER_GPU_WAIT",producer_wait?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_FENCE_REUSE",fence_reuse?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_SNAPSHOT_REUSE",snapshot_reuse?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_HDR_HEAP_REUSE",hdr_heap_reuse?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_DIRECT_OUTPUT_REUSE",direct_output_reuse?L"1":L"0");
+    log_msg("SR LIFETIME_OPTIONS producerGPUWait=%u fenceReuse=%u snapshotReuse=%u hdrHeapReuse=%u directOutputReuse=%u freezeTrace=%u",producer_wait,fence_reuse,snapshot_reuse,hdr_heap_reuse,direct_output_reuse,freeze_trace);
     log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);
     InterlockedExchange(&azperf_compact_log,!transition_trace&&!motion_trace&&!lock_trace);
     log_msg("SR PERF_CONFIG leanHDR=%u compactLog=%d motionTrace=%u",lean_hdr,!transition_trace&&!motion_trace&&!lock_trace,motion_trace);

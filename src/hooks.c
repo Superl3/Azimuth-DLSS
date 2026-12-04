@@ -82,6 +82,7 @@ void log_msg(const char *fmt, ...) {
     LeaveCriticalSection(&log_lock);
 }
 
+#include "freeze_trace.inl"
 #include "streamline_live.inl"
 #include "owned_play_bootstrap.inl"
 
@@ -218,6 +219,7 @@ static HRESULT(WINAPI *real_D3D12CreateDevice)(IUnknown *, D3D_FEATURE_LEVEL, RE
 static HRESULT(STDMETHODCALLTYPE *real_CreateGraphicsPipelineState)(ID3D12Device *, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *, REFIID, void **);
 static HRESULT(STDMETHODCALLTYPE *real_CreateCommandList)(ID3D12Device *, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator *, ID3D12PipelineState *, REFIID, void **);
 static HRESULT(STDMETHODCALLTYPE *real_Reset)(ID3D12GraphicsCommandList *, ID3D12CommandAllocator *, ID3D12PipelineState *);
+static HRESULT(STDMETHODCALLTYPE *real_Close)(ID3D12GraphicsCommandList *);
 static void(STDMETHODCALLTYPE *real_SetPipelineState)(ID3D12GraphicsCommandList *, ID3D12PipelineState *);
 static void(STDMETHODCALLTYPE *real_OMSetRenderTargets)(ID3D12GraphicsCommandList *, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE *);
 static void(STDMETHODCALLTYPE *real_RSSetViewports)(ID3D12GraphicsCommandList *, UINT, const D3D12_VIEWPORT *);
@@ -682,18 +684,29 @@ static void apply_viewports(ID3D12GraphicsCommandList *cl, ListState *s) {
 
 static HRESULT STDMETHODCALLTYPE hook_Reset(ID3D12GraphicsCommandList *cl, ID3D12CommandAllocator *a,
                                             ID3D12PipelineState *pso) {
-    sr_trace_reset(cl);
+    AzftEntry *outer=azft_begin(AZFT_RESET_HOOK,a,cl,NULL,0,0,0,0);
     ListState *s = state_for(cl);
     unsigned long long epoch=mt_enabled()?(unsigned long long)InterlockedIncrement64(&mt_epoch_serial):0;
     if(mt_enabled())mt_lifecycle(6,cl,s,pso,epoch);
-    if (s) {
-        memset((char *)s + sizeof(s->list), 0, sizeof(*s) - sizeof(s->list));
-        s->pso = pso;
-    }
+    AzftEntry *call=azft_begin(AZFT_RESET,a,cl,NULL,0,s?s->trace_recording_id:0,0,0);
     HRESULT hr=real_Reset(cl,a,pso);
-    if(SUCCEEDED(hr)){if(s){s->trace_bindings_known=1;s->mt_epoch=epoch;s->mt_origin=2;if(epoch){s->mt_bind_kind=2;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}}preview_reset(cl);}
-    else if(mt_enabled())mt_lifecycle(9,cl,s,pso,epoch);
-    return hr;
+    azft_end(call,hr);
+    /* Failed Reset does not establish a new recording. */
+    if(SUCCEEDED(hr)){
+        sr_trace_reset(cl);
+        if(s){
+            memset((char *)s + sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
+            s->pso=pso;s->trace_bindings_known=1;s->mt_epoch=epoch;s->mt_origin=2;
+            if(epoch){s->mt_bind_kind=2;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}
+        }
+        preview_reset(cl);
+    }else if(mt_enabled())mt_lifecycle(9,cl,s,pso,epoch);
+    azft_end(outer,hr);return hr;
+}
+static HRESULT STDMETHODCALLTYPE hook_Close(ID3D12GraphicsCommandList *cl){
+    AzftEntry *call=azft_begin(AZFT_CLOSE,NULL,cl,NULL,0,0,0,0);
+    HRESULT hr=real_Close(cl);
+    azft_end(call,hr);return hr;
 }
 
 static void STDMETHODCALLTYPE hook_SetPipelineState(ID3D12GraphicsCommandList *cl, ID3D12PipelineState *pso) {
@@ -1222,7 +1235,11 @@ static void count_frame(void) {
     InterlockedIncrement64(&present_count);
     AcquireSRWLockExclusive(&mv_lock);
     for (int i = 0; i < 16; ++i) {
-        if (retired[i] && present_count - retired_at[i] > 8) {
+        /* Resolve/Present counts are not GPU completion. Keep old MV
+           generations quarantined for owned FH2 until exact producer
+           retirement is available; ensure_mv's 16 slots bound retention.
+           Legacy DLAA behavior is unchanged here. */
+        if (retired[i] && !dlss_owned_runtime_supported() && present_count - retired_at[i] > 8) {
             ID3D12Resource_Release(retired[i]);
             retired[i] = NULL;
         }
@@ -1345,9 +1362,11 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
             s->vp[0].Width == (float)resolve.w && s->vp[0].Height == (float)resolve.h &&
             s->num_sc == 1 && azsr_scissor_ok(dlss_sr_mode(),resolve,s->sc[0].left,s->sc[0].top,s->sc[0].right,s->sc[0].bottom);
     }
+    AzftEntry *resolve_call=azft_begin(AZFT_RESOLVE,NULL,cl,NULL,0,s?s->trace_recording_id:0,0,0);
     int ok = dlss_run(cl, scene_color, (D3D12_RESOURCE_STATES)color_state, scene_depth,
                      (D3D12_RESOURCE_STATES)depth_state, mv_tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                      resolve,top_left,profile && !strcmp(profile->id,"fh2"),!fallback);
+    azft_end(resolve_call,ok?S_OK:S_FALSE);
     ReleaseSRWLockShared(&mv_lock);
     InterlockedExchange(&scene_color_state, color_state);
     InterlockedExchange(&scene_depth_state, depth_state);
@@ -1448,6 +1467,11 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
 
 static void hook_command_list(ID3D12GraphicsCommandList *cl) {
     patch_slot(VT_SLOT(cl, ID3D12GraphicsCommandListVtbl, Reset), (void *)hook_Reset, (void **)&real_Reset);
+    if(azft_enabled()){
+        void **slot=VT_SLOT(cl,ID3D12GraphicsCommandListVtbl,Close);
+        if(!real_Close||*slot==(void *)real_Close||*slot==(void *)hook_Close)
+            patch_slot(slot,(void *)hook_Close,(void **)&real_Close);
+    }
     patch_slot(VT_SLOT(cl, ID3D12GraphicsCommandListVtbl, SetPipelineState), (void *)hook_SetPipelineState, (void **)&real_SetPipelineState);
     patch_slot(VT_SLOT(cl, ID3D12GraphicsCommandListVtbl, OMSetRenderTargets), (void *)hook_OMSetRenderTargets, (void **)&real_OMSetRenderTargets);
     patch_slot(VT_SLOT(cl, ID3D12GraphicsCommandListVtbl, RSSetViewports), (void *)hook_RSSetViewports, (void **)&real_RSSetViewports);
@@ -1492,6 +1516,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommandList(ID3D12Device *dev, UINT 
 
 static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void **out) {
     InitOnceExecuteOnce(&owned_bootstrap_once,owned_bootstrap,NULL,NULL);
+    InitOnceExecuteOnce(&azft_once,azft_init_once,NULL,NULL);
     HRESULT hr = real_D3D12CreateDevice(adapter, fl, riid, out);
     if (SUCCEEDED(hr) && out && *out && !g_device) {
         ID3D12Device *dev = NULL;
@@ -1531,7 +1556,9 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
     if(azsl_in_factory)return real_CreateSwapChainForHwnd(f,device,hwnd,desc,fs,out,sc);
     uint64_t attempt=visible_create_begin(hwnd,device,desc,fs);
     HRESULT hr;
+    AzftEntry *create_call=azft_begin(AZFT_SWAPCHAIN_CREATE,device,NULL,NULL,0,0,0,attempt);
     if(!azsl_chain_probe(f,device,hwnd,desc,fs,out,sc,&hr))hr=real_CreateSwapChainForHwnd(f,device,hwnd,desc,fs,out,sc);
+    azft_end(create_call,hr);
     if(attempt)log_msg("VISIBLE SWAPCHAIN_RESULT attempt=%llu hwnd=%p hr=%08lx chain=%p qpc=%lld",
         (unsigned long long)attempt,(void *)hwnd,(unsigned long)hr,SUCCEEDED(hr)&&sc?(void *)*sc:NULL,azvis_qpc());
     if (SUCCEEDED(hr) && sc && *sc) {
