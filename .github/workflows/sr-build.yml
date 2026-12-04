@@ -73,6 +73,7 @@ jobs:
           ./build/test_replay_profile.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_postfx_compiler.c -o build/test_postfx_compiler.exe
           ./build/test_postfx_compiler.exe
+          python tests/test_d_visual_quality.py
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_replay_binding_policy.c -o build/test_replay_binding_policy.exe
           ./build/test_replay_binding_policy.exe
           python tests/test_debug_capture.py

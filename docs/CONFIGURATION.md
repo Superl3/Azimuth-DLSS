@@ -37,3 +37,37 @@ F7 requires ToggleBlur=F7 or legacy KeyBlur=118 and nonbaseline blur strength.
 
 azimuth_sr.ini: standalone SR only; see SR_PLAY.md and SR_PROFILES.md.
 Runtime jitter combined with FG remains unverified and disabled.
+
+### D visual-quality experiments (startup only)
+
+All options below default to 0 independently of PerformanceProfile; existing
+profile/override meanings and F7/F10/F11 are unchanged.
+
+- `MotionBlurExactOff=1`: with `MotionBlurScale=0` only, try skipping the
+  exact private SR PostFX velocity branch. Native PSO, MV and all resource
+  bindings remain unchanged; existing FG history protection and F7 bypass
+  still apply. If exact hash/state/bytecode/velocity/history gates fail, the
+  baseline SR PostFX shader is used. The artistic no-blur path is not the
+  same as zero-attenuated velocity; neither disables unrelated effects.
+  Restart to change the option; live visual validation still required.
+- `HUDDeltaFastPath=1`: only active on the existing LeanHDR HUD Delta
+  precompute path. Skip reading native post alpha if estimated overlay alpha
+  is not positive. Preserve RGB calculation and original alpha selection.
+  Intended mathematical equivalence; GPU/compiler parity and speed unverified.
+- `HUDPrecomputeFP16=1`: request R16G16B16A16_FLOAT for the private overlay
+  (RTV, SRV, PSO and startup-only pool format agree). Fall back to FP32 if
+  format support is missing. Per-surface logical size 21.36 MiB vs 42.71 MiB
+  at 2592x1080. Reduced precision can change a quantized output code; test
+  HUD edges and HDR before using. No actual UI alpha is recovered.
+- `PostFXAreaDownsample=1`: requires ReplaceNativePostFX=1. Integrates the
+  bounded source pixel footprint in existing encoded PostFX domain, instead
+  of point-centered bilinear. May reduce resampling aliasing but costs extra
+  taps/integer math; no claim of faster rendering. No change to SR/FG MV,
+  HDR Final/LUT/exposure, or later HUD blend draws. Profile 2 still cannot
+  restore exact native PostFX after a subsequent Final routing failure.
+- `[Play] ShaderDisasm=1`: opt-in local selected shader disassembly in the
+  game directory, even in owned startup. Do not publish proprietary shader
+  contents. Keep off for timing runs.
+
+For A/B: change only one setting per restart; start with NR and FG OFF.
+Keep existing LOD off/default preset/no-jitter baseline. See D-FINAL.md.

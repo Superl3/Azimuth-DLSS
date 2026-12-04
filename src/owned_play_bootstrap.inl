@@ -31,7 +31,12 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT final=GetPrivateProfileIntW(L"Quality",L"ReplaceNativeFinal",perf!=0,ini);
     UINT postfx=GetPrivateProfileIntW(L"Quality",L"ReplaceNativePostFX",perf==2,ini);
     UINT gpu_timing=GetPrivateProfileIntW(L"Play",L"GPUTiming",0,ini);
-    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1){
+    UINT hud_fast=GetPrivateProfileIntW(L"Quality",L"HUDDeltaFastPath",0,ini);
+    UINT hud_fp16=GetPrivateProfileIntW(L"Quality",L"HUDPrecomputeFP16",0,ini);
+    UINT area_down=GetPrivateProfileIntW(L"Quality",L"PostFXAreaDownsample",0,ini);
+    UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
+    UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
+    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
@@ -81,6 +86,10 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_FINAL",final?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_POSTFX",postfx?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_GPU_TIMING",gpu_timing?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_HUD_DELTA_FAST_PATH",hud_fast?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_HUD_PRECOMPUTE_FP16",hud_fp16?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_POSTFX_AREA_DOWNSAMPLE",area_down?L"1":L"0");
+    SetEnvironmentVariableW(L"AZIMUTH_DEBUG_SHADER_DISASM",shader_disasm?L"1":L"0");
     log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);
     InterlockedExchange(&azperf_compact_log,!transition_trace&&!motion_trace&&!lock_trace);
     log_msg("SR PERF_CONFIG leanHDR=%u compactLog=%d motionTrace=%u",lean_hdr,!transition_trace&&!motion_trace&&!lock_trace,motion_trace);
@@ -100,6 +109,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     wchar_t blur[32];DWORD blur_n=GetPrivateProfileStringW(L"Quality",L"MotionBlurScale",L"1",blur,ARRAYSIZE(blur),ini);
     if(blur_n==ARRAYSIZE(blur)-1)lstrcpyW(blur,L"1");
     SetEnvironmentVariableW(L"FH2_POSTFX_BLUR_SCALE",blur);
+    SetEnvironmentVariableW(L"FH2_POSTFX_BLUR_EXACT_OFF",blur_exact_off?L"1":L"0");
     log_msg("OWNED BLUR_CONFIG requested=%ls startupOnly=1",blur);
     log_msg("OWNED QUALITY_CONFIG preset=%ls lodBias=%ls jitter=0 startupOnly=1",preset,lod);
     SetEnvironmentVariableW(L"AZIMUTH_SR_HUD",L"delta");
