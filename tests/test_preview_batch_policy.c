@@ -5,6 +5,17 @@
 #include "../src/hdr_replay_policy.h"
 #include "../src/postfx_candidate_policy.h"
 int main(void) {
+    assert(azhdr_lean_candidate(1,1,1,0,1));
+    assert(!azhdr_lean_candidate(0,1,1,0,1));
+    assert(!azhdr_lean_candidate(1,0,1,0,1));
+    assert(!azhdr_lean_candidate(1,1,0,0,1));
+    assert(!azhdr_lean_candidate(1,1,1,1,1));
+    assert(!azhdr_lean_candidate(1,1,1,0,0));
+    assert(azhdr_lean_use(1,1,0,1));
+    assert(!azhdr_lean_use(1,2,0,1));
+    assert(!azhdr_lean_use(1,1,1,1));
+    assert(!azhdr_lean_use(1,1,0,0));
+
     /* A different scene's fullscreen pass must not poison this resolve.
        The selected chain still gets exactly one attempt per stage. */
     unsigned seen=0;

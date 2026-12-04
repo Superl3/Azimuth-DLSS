@@ -5,17 +5,18 @@
 #include "visible_merge_shader.h"
 #define AZVIS_PSO_MAX 8
 #include "preview_batch_policy.h"
+#include "hdr_replay_policy.h"
 static unsigned azvis_ms=10000u;
-static int azvis_owned_session;
+static int azvis_owned_session,azvis_lean_hdr;
 #define AZPV_CAPTURE_COUNT 2u
 static int azvis_enabled,azvis_marker,azvis_hdr,azvis_hdr_live,azvis_hud_delta,azvis_fg_probe;
 static volatile LONG azvis_chain_changed;
 static SRWLOCK azvis_pso_lock=SRWLOCK_INIT;
-static struct {ID3D12PipelineState *original,*merge,*scene;} azvis_psos[AZVIS_PSO_MAX];
+static struct {ID3D12PipelineState *original,*merge,*scene,*direct;} azvis_psos[AZVIS_PSO_MAX];
 static unsigned azvis_pso_count;
 static AzrpDeferred *azvis_pending[AZVIS_PSO_MAX];
 typedef struct {
-    int enabled,pre_ready,composite_ready,routed;
+    int enabled,pre_ready,composite_ready,routed,lean_candidate;
     ID3D12GraphicsCommandList *list;
     unsigned long long recording,composite_work;
     uintptr_t target_id;
@@ -29,7 +30,9 @@ static int azvis_window_locked(void){
             (azvis_owned_session?dlss_owned_sr_active():GetTickCount64()-azdbg.started_ms<azvis_ms));
 }
 static void visible_init(void){
-    char b[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",b,sizeof(b));
+    char b[8];DWORD n=GetEnvironmentVariableA("FH2_LEAN_HDR",b,sizeof(b));
+    azvis_lean_hdr=n==1&&b[0]=='1';
+    n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",b,sizeof(b));
     int requested=n==1&&b[0]=='1';
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_HDR",b,sizeof(b));
     azvis_hdr=requested&&n==1&&b[0]=='1';
@@ -112,11 +115,12 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
     }
     for(unsigned i=0;i<azvis_pso_count;++i)if(azvis_psos[i].original==pso)goto done;
     if(azvis_pso_count>=AZVIS_PSO_MAX)goto done;
-    ID3D12PipelineState *variants[2]={NULL,NULL};
-    for(unsigned pass=0;pass<(pair==2?2u:1u);++pass){
+    ID3D12PipelineState *variants[3]={NULL,NULL,NULL};
+    unsigned passes=pair==2?(azhdr_lean_candidate(azvis_lean_hdr,azvis_hdr,azvis_hud_delta,azvis_marker,azvis_hdr_live)?3u:2u):1u;
+    for(unsigned pass=0;pass<passes;++pass){
         char marked[sizeof(azvis_merge_hlsl)+256];
-        int n=snprintf(marked,sizeof(marked),"#define AZVIS_MARKER %d\n#define AZVIS_SCENE %u\n#define AZVIS_HUD_DELTA %d\n#define AZVIS_RW %u\n#define AZVIS_RH %u\n#define AZVIS_OW %u\n#define AZVIS_OH %u\n%s",
-            azvis_marker,pass,azvis_hud_delta,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azvis_merge_hlsl);
+        int n=snprintf(marked,sizeof(marked),"#define AZVIS_MARKER %d\n#define AZVIS_SCENE %u\n#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_DELTA %d\n#define AZVIS_RW %u\n#define AZVIS_RH %u\n#define AZVIS_OW %u\n#define AZVIS_OH %u\n%s",
+            azvis_marker,pass==1,pass==2,azvis_hud_delta,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azvis_merge_hlsl);
         if(n<0||(size_t)n>=sizeof(marked))break;
         ID3DBlob *shader=compile(marked,"main","ps_5_0");
         if(!shader){log_msg("VISIBLE PSO SKIP reason=merge_compile pass=%u",pass);break;}
@@ -136,7 +140,8 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
         goto done;
     }
     ID3D12PipelineState_AddRef(pso);unsigned i=azvis_pso_count++;
-    azvis_psos[i].original=pso;azvis_psos[i].merge=variants[0];azvis_psos[i].scene=variants[1];
+    azvis_psos[i].original=pso;azvis_psos[i].merge=variants[0];azvis_psos[i].scene=variants[1];azvis_psos[i].direct=variants[2];
+    if(passes==3)log_msg("SR LEAN_HDR_PSO original=%p ready=%d",(void *)pso,variants[2]!=NULL);
     log_msg("VISIBLE PSO READY original=%p merge=%p native_final_lut=1 hdr=%d sceneMerge=%p",(void *)pso,(void *)variants[0],pair==2,(void *)variants[1]);
 done: ReleaseSRWLockExclusive(&azvis_pso_lock);
 }
@@ -174,15 +179,18 @@ static void azvis_copy_layer_state(ID3D12GraphicsCommandList *cl,ID3D12Resource 
 static void azvis_copy_layer(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,UINT layer,ID3D12Resource *src){
     azvis_copy_layer_state(cl,dst,layer,src,D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
-static void visible_begin(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,unsigned long long resolve){
+static void visible_begin(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,unsigned long long resolve,int live){
     if(!v->enabled||!real_CopyTextureRegion||!azvis_texture(native,azrp_profile.rw,azrp_profile.rh)||!azvis_texture(v->sr_surface.image,azrp_profile.ow,azrp_profile.oh)){
         log_msg("VISIBLE SKIP resolve=%llu stage=srpostfx reason=native_or_sr_surface",resolve);return;
     }
-    v->layers=azvis_new_texture(3,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
-    if(!v->layers){log_msg("VISIBLE SKIP resolve=%llu stage=srpostfx reason=layer_allocation",resolve);return;}
+    v->lean_candidate=azhdr_lean_candidate(azvis_lean_hdr,azvis_hdr&&azvis_hdr_live,azvis_hud_delta,azvis_marker,live);
+    if(!v->lean_candidate){
+        v->layers=azvis_new_texture(3,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
+        if(!v->layers){log_msg("VISIBLE SKIP resolve=%llu stage=srpostfx reason=layer_allocation",resolve);return;}
+        azvis_copy_layer(cl,v->layers,0,v->sr_surface.image);
+        if(!azvis_hdr)azvis_copy_layer(cl,v->layers,1,native);
+    }
     v->list=cl;v->recording=s->trace_recording_id;
-    azvis_copy_layer(cl,v->layers,0,v->sr_surface.image);
-    if(!azvis_hdr)azvis_copy_layer(cl,v->layers,1,native);
     v->pre_ready=1;
     log_msg("VISIBLE SRPOSTFX_READY resolve=%llu list=%p recording=%llu scene=%p native=%p",resolve,(void *)cl,v->recording,(void *)v->sr_surface.image,(void *)native);
 }
@@ -320,12 +328,12 @@ static void azvis_set_tables(ID3D12GraphicsCommandList *cl,const AzrpBindings *b
     for(UINT i=0;i<AZRB_TABLES;++i)if(b->mask&azrb_bit(i))real_SetGraphicsRootDescriptorTable(cl,i,b->tables[i]);
 }
 /* Private final-domain HUD-less image, without changing native Present. */
-static void azvis_fg_draw(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,const AzrpBindings *f,D3D12_CPU_DESCRIPTOR_HANDLE rtv,unsigned long long resolve){
+static void azvis_fg_draw(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,const AzrpBindings *f,D3D12_CPU_DESCRIPTOR_HANDLE rtv,unsigned long long resolve,int already_readable){
     if(!v->fg_hudless)return;
-    hooks_transition(cl,v->sr_surface.image,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if(!already_readable)hooks_transition(cl,v->sr_surface.image,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     azvis_set_tables(cl,f);real_SetPipelineState(cl,s->pso);
     real_OMSetRenderTargets(cl,1,&rtv,FALSE,NULL);real_DrawInstanced(cl,3,1,0,0);
-    hooks_transition(cl,v->sr_surface.image,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if(!already_readable)hooks_transition(cl,v->sr_surface.image,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
     log_msg("FG HUDLESS_RECORDED resolve=%llu list=%p recording=%llu size=%ux%u hdr=%d nativeFinalShader=1 blurPermille=%u qpc=%lld",resolve,(void *)cl,v->recording,azrp_profile.ow,azrp_profile.oh,azvis_hdr,v->sr_surface.blur_permille,azt_life_qpc());
 }
 static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,ID3D12Resource *target,unsigned long long resolve,int allow_probe){
@@ -385,7 +393,7 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     if(probe)real_OMSetRenderTargets(cl,1,&probe_rtv,FALSE,NULL);
     else real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,NULL);
     real_DrawInstanced(cl,3,1,0,0);
-    if(v->fg_hudless)azvis_fg_draw(v,cl,s,&f,fg_rtv,resolve);
+    if(v->fg_hudless)azvis_fg_draw(v,cl,s,&f,fg_rtv,resolve,0);
     if(probe||v->fg_hudless)real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,NULL);
     real_SetDescriptorHeaps(cl,s->num_heaps,s->heaps);
     for(UINT i=0;i<AZRB_TABLES;++i){

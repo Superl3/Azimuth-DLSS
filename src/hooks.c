@@ -26,8 +26,27 @@ HMODULE proxy_system_dxgi(void);
 
 static CRITICAL_SECTION log_lock;
 static HANDLE log_file = INVALID_HANDLE_VALUE;
+static volatile LONG azperf_compact_log;
+static int azperf_log_detail(const char *fmt){
+    static const char *const prefixes[]={
+        "POSTFX HDR_REQ ","POSTFX HDR_CONTRACT ","PREVIEW POSTFX_GATE ",
+        "PREVIEW BATCH ","PREVIEW SUBMITTED ","VISIBLE FINAL_CANDIDATE ",
+        "VISIBLE TARGET_SUBMITTED ","POSTFX REPLAY RECORDED ",
+        "POSTFX SR_PRODUCER ","VISIBLE HDR_BINDINGS ","PREVIEW GROUP "
+    };
+    static volatile LONG64 rows[ARRAYSIZE(prefixes)];
+    if(!InterlockedCompareExchange(&azperf_compact_log,0,0))return 1;
+    for(unsigned i=0;i<ARRAYSIZE(prefixes);++i){
+        if(!strncmp(fmt,prefixes[i],strlen(prefixes[i]))){
+            LONG64 n=InterlockedIncrement64(&rows[i]);
+            return n<=32||(n%512)==0;
+        }
+    }
+    return 1;
+}
 
 void log_msg(const char *fmt, ...) {
+    if(!azperf_log_detail(fmt))return;
     /* The play path keeps summary telemetry without gigabytes of per-draw logs.
        Retain an initial sample and periodic samples, never suppress SR PLAY_*.
        Bounded debug/AutoTest logs are unchanged. */

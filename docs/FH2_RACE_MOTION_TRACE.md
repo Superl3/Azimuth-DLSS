@@ -4,7 +4,7 @@ PID 14044 Resolve 69001 no recognized MV; recover at 69070 and SDK reset tag 690
 Later independent state collision at 23:00:12. User did not perceive recovery.
 No inference about a missing engine velocity pass from the role counter alone.
 
-MotionGapTrace=1 (owned play, default in this build). CPU-only, bounded first 8 /
+MotionGapTrace=1 (explicit diagnostic opt-in in the lean performance candidate). CPU-only, bounded first 8 /
 last 24 events per lane for two adjacent CPU recording intervals, emit on
 successful SR -> no_fresh_mv and first successful evaluation recovery, max 12
 edges/process. No per-draw file IO, no new GPU commands or replay permission.

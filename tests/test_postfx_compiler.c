@@ -17,6 +17,21 @@ int main(void) {
     CompileFn compile=(CompileFn)(void *)GetProcAddress(mod,"D3DCompile");
     DisasmFn disasm=(DisasmFn)(void *)GetProcAddress(mod,"D3DDisassemble");
     assert(compile&&disasm);
+    for(unsigned direct=0;direct<2;++direct){
+        char shader[sizeof(azvis_merge_hlsl)+256];
+        int len=snprintf(shader,sizeof(shader),"#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_DELTA 1\n#define AZVIS_SCENE 0\n#define AZVIS_RW 2592\n#define AZVIS_RH 1080\n#define AZVIS_OW 3840\n#define AZVIS_OH 1600\n%s",direct,azvis_merge_hlsl);
+        assert(len>0&&(size_t)len<sizeof(shader));
+        ID3DBlob *m=NULL,*e=NULL,*a=NULL;
+        HRESULT h=compile(shader,(size_t)len,"hdr_merge_fixture",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&m,&e);
+        if(FAILED(h)&&e)fprintf(stderr,"%s\n",(const char *)ID3D10Blob_GetBufferPointer(e));
+        assert(SUCCEEDED(h)&&m);if(e)ID3D10Blob_Release(e);
+        assert(SUCCEEDED(disasm(ID3D10Blob_GetBufferPointer(m),ID3D10Blob_GetBufferSize(m),0,NULL,&a))&&a);
+        const char *asm_text=(const char *)ID3D10Blob_GetBufferPointer(a);
+        if(direct)assert(strstr(asm_text,"dcl_resource_texture2d")&&strstr(asm_text,"t1")&&strstr(asm_text,"t2"));
+        else assert(strstr(asm_text,"dcl_resource_texture2darray"));
+        ID3D10Blob_Release(a);ID3D10Blob_Release(m);
+    }
+    puts("PASS: array and direct HDR delta shader compiler fixtures");
     const char *source="Texture2D<float4> t:register(t0); float4 main(float4 p:SV_Position):SV_Target { return t.Load(int3(int2(p.xy),0)); }";
     ID3DBlob *code=NULL,*err=NULL,*asm0=NULL,*asm1=NULL;
     HRESULT hr=compile(source,strlen(source),"fixture",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);

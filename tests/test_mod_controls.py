@@ -28,7 +28,7 @@ class Controls(unittest.TestCase):
         self.assertIn('L"FrameGeneration",1,ini',boot)
         self.assertIn('L"FH2_OWNED_FG_START"',boot)
         template=(ROOT/"release/azimuth_owned_play.ini").read_text()
-        for s in ("Enabled=0","FrameGeneration=0","Multiplier=2","MotionGapTrace=1","MotionBlurScale=1","KeyBlur=0"):
+        for s in ("Enabled=0","FrameGeneration=0","Multiplier=2","MotionGapTrace=0","MotionBlurScale=1","KeyBlur=0"):
             self.assertIn(s,template)
         controls=(ROOT/"release/azimuth_controls.ini").read_text()
         self.assertIn("ToggleBlur=None",controls)

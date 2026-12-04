@@ -61,6 +61,8 @@ static unsigned azpv_producer_wait_ms;
 static int azpv_gpu_wait;
 /* Reuse only private immutable snapshots after all recording fences retire. */
 static ID3D12Resource *azpv_snapshot_cache[AZPV_TOTAL];
+static uint64_t azpv_owned_snapshot_alloc,azpv_owned_snapshot_reuse,azpv_owned_snapshot_stats_ms;
+static int azpv_snapshot_reuse_enabled(void){return dlss_sr_play_mode()||azvis_owned_session;}
 /* One shader-visible HDR heap per live group, owned for the lifetime of
    g_device. A live group cannot be allocated again until preview_reap_live
    has observed every recording reset and completed submission fence. */
@@ -168,11 +170,14 @@ static ID3D12Resource *preview_sr_snapshot(ID3D12GraphicsCommandList *cl,ID3D12R
     rd.Flags=D3D12_RESOURCE_FLAG_NONE;
     D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
     ID3D12Resource *copy=NULL;
-    if(dlss_sr_play_mode()&&group>=AZPV_GROUPS&&group<AZPV_TOTAL&&azpv_snapshot_cache[group]){
+    if(azpv_snapshot_reuse_enabled()&&group>=AZPV_GROUPS&&group<AZPV_TOTAL&&azpv_snapshot_cache[group]){
         copy=azpv_snapshot_cache[group];azpv_snapshot_cache[group]=NULL;
         hooks_transition(cl,copy,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
-        ++azpv_play_reuse;
-    }else if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,(void **)&copy))||!copy)return NULL;
+        ++azpv_play_reuse;if(azvis_owned_session)++azpv_owned_snapshot_reuse;
+    }else{
+        if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,(void **)&copy))||!copy)return NULL;
+        if(azvis_owned_session)++azpv_owned_snapshot_alloc;
+    }
     hooks_transition(cl,out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
     real_CopyResource(cl,copy,out);
     hooks_transition(cl,out,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -243,7 +248,7 @@ static void preview_reap_live(unsigned long long retire_before){
         if(dlss_sr_play_mode()){if(p->visible.routed)++azpv_play_completed;else {++azpv_play_native;dlss_sr_play_miss();}}
         if(p->scene)ID3D12Resource_Release(p->scene);
         if(p->sr_snapshot){
-            if(dlss_sr_play_mode()&&!azpv_snapshot_cache[g])azpv_snapshot_cache[g]=p->sr_snapshot;
+            if(azpv_snapshot_reuse_enabled()&&!azpv_snapshot_cache[g])azpv_snapshot_cache[g]=p->sr_snapshot;
             else ID3D12Resource_Release(p->sr_snapshot);
         }
         visible_release(&p->visible);
@@ -536,7 +541,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                         }
                         if(capture&&!preview_add(batch,image,D3D12_RESOURCE_STATE_RENDER_TARGET,"srpostfx"))
                             log_msg("POSTFX SR_REPLAY SKIP resolve=%llu reason=readback path=%u",resolve,bindings.path);
-                        if(g->visible.enabled){if(chain&&!missing&&target)visible_begin(&g->visible,cl,s,target,resolve);else log_msg("VISIBLE SKIP resolve=%llu stage=srpostfx reason=original_state",resolve);}
+                        if(g->visible.enabled){if(chain&&!missing&&target)visible_begin(&g->visible,cl,s,target,resolve,i>=AZPV_GROUPS);else log_msg("VISIBLE SKIP resolve=%llu stage=srpostfx reason=original_state",resolve);}
                     }
                 }
             }
@@ -770,7 +775,16 @@ static void preview_poll(void) {
         }
         goto done;
     }
-    if(azvis_owned_session||azpv_done)goto done;
+    if(azvis_owned_session){
+        uint64_t now=GetTickCount64();
+        if(now-azpv_owned_snapshot_stats_ms>=5000u){
+            azpv_owned_snapshot_stats_ms=now;
+            log_msg("SR PERF_SNAPSHOT allocated=%llu reused=%llu resolve=%llu",
+                (unsigned long long)azpv_owned_snapshot_alloc,(unsigned long long)azpv_owned_snapshot_reuse,retire_before);
+        }
+        goto done;
+    }
+    if(azpv_done)goto done;
     unsigned pending=0,files=0,good_groups=0,failed_groups=0;
     unsigned saved_mask[AZPV_GROUPS]={0};
     uint64_t now=GetTickCount64();

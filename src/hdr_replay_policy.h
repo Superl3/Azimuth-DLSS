@@ -14,4 +14,13 @@ static inline int azhdr_route_mode(int requested,int selected,int contract,int c
     if(!contract||!copy||!recording||!draw)return 0;
     return requested?1:selected?2:0;
 }
+/* The direct path reads the exact same three texel inputs as the array
+   shader. The clean scene shader is an identity only for HUD Delta,
+   with the debug marker disabled. Captures retain their original resources. */
+static inline int azhdr_lean_candidate(int requested,int hdr,int delta,int marker,int live){
+    return requested&&hdr&&delta&&!marker&&live;
+}
+static inline int azhdr_lean_use(int candidate,int mode,int capture,int direct_pso){
+    return candidate&&mode==1&&!capture&&direct_pso;
+}
 #endif
