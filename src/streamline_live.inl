@@ -3,7 +3,7 @@
    Borrowed chain identity only; no permanent swapchain/backbuffer refs. */
 #include "native_sr_policy.h"
 static AzPresentationMode azp_mode=AZP_LEGACY;
-static int azp_hdr;
+static int azp_hdr,azn_output_trace_requested;
 static int azp_native_sr(void){return azp_mode==AZP_NATIVE_SR;}
 /* Native output proof is independent of SR request/epoch. Values only; no
    retained COM references. Never call COM or acquire azt_lock under azn_lock. */

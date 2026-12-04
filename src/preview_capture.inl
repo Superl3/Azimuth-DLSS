@@ -21,7 +21,9 @@ typedef struct {
 typedef struct {
     ID3D12GraphicsCommandList *list;
     ID3D12Fence *fence,*producer_dependency; /* owned until this batch retires */
-    UINT64 fence_value,dependency_value;
+    ID3D12CommandQueue *queue_ref; /* exact submitted queue; pins identity until group retirement */
+    ID3D12CommandQueue *dependency_queue; /* borrowed from the core batch of this pinned group */
+    UINT64 fence_value,dependency_value,dependency_recording;
     ID3D12QueryHeap *timing_heap;
     ID3D12Resource *timing_readback;
     UINT64 timing_frequency;
@@ -32,6 +34,7 @@ typedef struct {
     AzpvBatchLife life;
     unsigned long long recording;
     unsigned group;
+    int close_state,dependency_kind;
     uintptr_t queue;
     uint64_t started;
     AzpvShot shots[AZPV_SHOTS];
@@ -77,7 +80,10 @@ static UINT64 preview_completed(AzpvBatch *b){
     UINT64 value=b->fence->lpVtbl->GetCompletedValue(b->fence);
     return azpv_fence_complete(value,b->fence_value);
 }
-static int azpv_gpu_wait;
+static int azpv_gpu_wait,azpv_queue_order;
+static uint64_t azpv_order_admitted,azpv_order_rejected,azpv_order_untrusted;
+static uint64_t azpv_final_candidates,azpv_final_routed,azpv_final_submitted,azpv_final_retired;
+static volatile LONG64 azpv_order_same,azpv_order_complete,azpv_order_wait,azpv_order_removed;
 /* Reuse only private immutable snapshots after all recording fences retire. */
 static ID3D12Resource *azpv_snapshot_cache[AZPV_TOTAL];
 static uint64_t azpv_owned_snapshot_alloc,azpv_owned_snapshot_reuse,azpv_owned_snapshot_stats_ms;
@@ -124,7 +130,8 @@ static void preview_init(void) {
     if(azt_env_uint("AZIMUTH_DEBUG_PRODUCER_WAIT_MS",&wait_ms)&&wait_ms<=12)azpv_producer_wait_ms=wait_ms;
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PRODUCER_GPU_WAIT",b,sizeof(b));
     azpv_gpu_wait=n==1&&b[0]=='1';
-    log_msg("PREVIEW PRODUCER_CONFIG waitMs=%u gpuWait=%d policy=submitted_retired_private_fence_only",azpv_producer_wait_ms,azpv_gpu_wait);
+    azpv_queue_order=azvis_owned_session&&azsl_d61_env(L"FH2_PRODUCER_QUEUE_ORDER");
+    log_msg("PREVIEW PRODUCER_CONFIG waitMs=%u gpuWait=%d queueOrder=%d policy=submitted_retired_private_fence_only",azpv_producer_wait_ms,azpv_gpu_wait,azpv_queue_order);
     azpv_enabled=GetModuleHandleW(L"renderdoc.dll")==NULL;
     if(dlss_sr_play_mode()){
         azpv_done=1;
@@ -283,7 +290,13 @@ static int preview_sr_ready(const AzpvGroup *g,ID3D12GraphicsCommandList *cl,uns
        submitted and on a successfully retired recording. No queue Wait,
        no guessed ordering, no source reuse. A timeout leaves native
        rendering untouched. The batch owns the event until completion. */
-    if(!ready&&draw_ready&&azpv_source_defer(b->life,value,b->recording,recording,b->queue!=0,azpv_gpu_wait))*deferred=1;
+    if(!ready&&draw_ready&&azpv_source_queue_order(b->life,value,b->recording,recording,
+           b->list==cl,b->queue_ref!=NULL,b->group>=AZPV_GROUPS,azpv_queue_order))*deferred=2;
+    else if(!ready&&draw_ready&&azpv_source_defer(b->life,value,b->recording,recording,b->queue!=0,azpv_gpu_wait))*deferred=1;
+    if(draw_ready&&azpv_queue_order){
+        if(*deferred==2)++azpv_order_admitted;
+        else if(!ready&&!*deferred)++azpv_order_rejected;
+    }
     if(!ready&&!*deferred&&draw_ready&&azpv_producer_wait_ms&&b->queue&&azpv_source_waitable(b->life,value)){
         attempted=1;
         if(!b->ready_event){
@@ -339,6 +352,7 @@ static void preview_reap_live(unsigned long long retire_before){
             preview_timing_retire(b);
             if(b->ready_event)CloseHandle(b->ready_event);
             if(b->producer_dependency)ID3D12Fence_Release(b->producer_dependency);
+            if(b->queue_ref)ID3D12CommandQueue_Release(b->queue_ref);
             if(azpv_fence_pool&&b->life.state==PV_SUBMITTED&&!azpv_fence_cache[i]&&azpv_next_fence_value(b->fence_value)){
                 azpv_fence_cache[i]=b->fence;azpv_fence_last[i]=b->fence_value;
             }else ID3D12Fence_Release(b->fence);
@@ -346,7 +360,10 @@ static void preview_reap_live(unsigned long long retire_before){
             azft_end(batch_call,S_OK);
         }
         if(!cache_ok)log_msg("PREVIEW GROUP_DISCARDED resolve=%llu slot=%u cache=0",p->resolve,g);
-        if(cache_ok&&p->visible.routed)log_msg("VISIBLE FINAL_GPU_COMPLETE resolve=%llu target=%p liveSlot=%u",p->resolve,(void *)p->visible.target_id,g);
+        if(cache_ok&&p->visible.routed){
+            ++azpv_final_retired;
+            log_msg("VISIBLE FINAL_GPU_COMPLETE resolve=%llu target=%p liveSlot=%u",p->resolve,(void *)p->visible.target_id,g);
+        }
         if(dlss_sr_play_mode()){if(cache_ok&&p->visible.routed)++azpv_play_completed;else {++azpv_play_native;dlss_sr_play_miss();}}
         if(p->scene)ID3D12Resource_Release(p->scene);
         if(p->direct_output){
@@ -680,6 +697,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
             }
             if(found!=1)missing|=64u;
             if(azp_native_sr()&&!missing&&!small_aux&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)){
+                azno_final(s,resolve,identity,target_id,hash,t->desc.Width,t->desc.Height,(UINT)t->format);
                 int native_target=azn_note_direct(identity,target_id,resolve);
                 static volatile LONG native_rows;
                 if(InterlockedIncrement(&native_rows)<=32)
@@ -790,6 +808,9 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                         if(deferred){
                             batch->producer_dependency=g->core_batch->fence;
                             batch->dependency_value=g->core_batch->fence_value;
+                            batch->dependency_kind=deferred;
+                            batch->dependency_queue=deferred==2?g->core_batch->queue_ref:NULL;
+                            batch->dependency_recording=g->core_batch->recording;
                             ID3D12Fence_AddRef(batch->producer_dependency);
                             log_msg("POSTFX SR_DEPENDENCY resolve=%llu producer=%llu consumer=%llu fence=%p value=%llu submittedProducer=1",resolve,g->core_batch->recording,batch->recording,(void *)batch->producer_dependency,(unsigned long long)batch->dependency_value);
                         }
@@ -882,6 +903,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     /* Final is an observation boundary even when candidate claim failed.
        Bypass sampled PREVIEW/POSTFX/VISIBLE rows only for bounded loss evidence. */
     if((dlss_sr_play_mode()||azvis_owned_session)&&dlss_owned_sr_active()&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)){
+        if(azvis_owned_session){++azpv_final_candidates;if(routed)++azpv_final_routed;}
         static unsigned loss_rows;static int in_gap;
         if(!routed&&!in_gap&&loss_rows<32u){
             ++loss_rows;
@@ -926,6 +948,18 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     if(hdr.scene_ref)ID3D12Resource_Release(hdr.scene_ref);
     if(hdr.image_ref)ID3D12Resource_Release(hdr.image_ref);
 }
+/* Close is tracked only for the experimental owned queue-order path.
+   A successful Reset never transfers a Close observation to another recording. */
+static void preview_close(ID3D12GraphicsCommandList *cl,uint64_t recording,HRESULT hr){
+    if(!azpv_queue_order||!azpv_enabled||!recording)return;
+    AcquireSRWLockExclusive(&azpv_lock);
+    for(unsigned i=0;i<azpv_batch_count;++i){
+        AzpvBatch *b=&azpv_batches[i];
+        if(b->list==cl&&b->recording==recording&&b->life.current&&b->life.state==PV_RECORDED)
+            b->close_state=SUCCEEDED(hr)?1:-1;
+    }
+    ReleaseSRWLockExclusive(&azpv_lock);
+}
 static void preview_reset(ID3D12GraphicsCommandList *cl) {
     if(!azpv_enabled)return;
     AcquireSRWLockExclusive(&azpv_lock);
@@ -940,14 +974,42 @@ static void preview_reset(ID3D12GraphicsCommandList *cl) {
 /* A recorded deferred read cannot be undone after Close. Never forward an
    unsynchronized read on a live device. Queue Wait failure is exceptional:
    bound the CPU recovery, and fail-stop if the producer cannot be proven
-   complete. ProducerGPUWait=0 prevents recording this speculative path. */
-static void preview_submit_dependency(ID3D12CommandQueue *q,AzpvBatch *b){
+   complete. ProducerQueueOrder is separately opt-in: prior submission
+   + retained queue identity + a retired producer recording permit a
+   zero-Wait fast path, but an unexpected actual queue still requires
+   the real private-fence Wait. No claim of native rollback after Close. */
+/* azpv_lock held. The group owns the source and all producer/consumer
+   batches until every recording is discarded or fence-complete. A retired
+   producer cannot be submitted again through the same Reset recording. */
+static int preview_dependency_proven(const AzpvBatch *b){
+    if(!b->producer_dependency)return 0;
+    const AzpvGroup *g=&azpv_groups[b->group];
+    const AzpvBatch *p=g->core_batch;
+    return g->resolve==b->resolve&&g->sr_snapshot&&p&&p!=b&&p->group==b->group&&
+        p->resolve==b->resolve&&!p->life.current&&
+        p->recording&&p->recording==b->dependency_recording&&p->recording!=b->recording&&
+        p->fence==b->producer_dependency&&p->fence_value==b->dependency_value&&
+        p->queue&&
+        (b->dependency_kind==2?
+            (p->queue_ref&&p->queue_ref==b->dependency_queue&&p->close_state==1&&p->life.state==PV_SUBMITTED):
+            (b->dependency_kind==1&&!b->dependency_queue&&
+             (p->life.state==PV_SUBMITTED||p->life.state==PV_SAVED||p->life.state==PV_FAILED)));
+}
+static void preview_submit_dependency(ID3D12CommandQueue *q,AzpvBatch *b,int prior_submission){
     ID3D12Fence *f=b->producer_dependency;if(!f)return;
     UINT64 expected=b->dependency_value;
     UINT64 completed=f->lpVtbl->GetCompletedValue(f);
     HRESULT hr=S_OK;const char *mode="already_complete";long long start=azvis_qpc();
-    if(completed==UINT64_MAX)mode="device_removed";
-    else if(completed<expected){
+    int order=azpv_submit_order(completed,expected,(uintptr_t)b->dependency_queue,(uintptr_t)q,prior_submission);
+    if(order==PV_ORDER_REMOVED){mode="device_removed";InterlockedIncrement64(&azpv_order_removed);}
+    else if(order==PV_ORDER_SAME_QUEUE){
+        /* The producer's separate Execute AND private Signal returned before
+           this consumer was recorded. The exact queue is still retained.
+           D3D12 orders separate Execute calls, unlike lists in one call. */
+        mode="same_queue_order";InterlockedIncrement64(&azpv_order_same);
+    }else if(order==PV_ORDER_COMPLETE)InterlockedIncrement64(&azpv_order_complete);
+    else if(order==PV_ORDER_WAIT){
+        InterlockedIncrement64(&azpv_order_wait);
         AzftEntry *wait=azft_begin(AZFT_QUEUE_WAIT,q,b->list,f,expected,b->recording,b->resolve,0);
         hr=q->lpVtbl->Wait(q,f,expected);azft_end(wait,hr);
         if(SUCCEEDED(hr))mode="queue_wait";
@@ -983,21 +1045,30 @@ static void preview_submit_dependency(ID3D12CommandQueue *q,AzpvBatch *b){
             azft_end(recovery,recovery_hr);
         }
     }
+    else{
+        log_msg("PREVIEW FATAL_DEPENDENCY resolve=%llu recording=%llu reason=invalid_dependency_identity",b->resolve,b->recording);
+        RaiseFailFastException(NULL,NULL,0);
+        TerminateProcess(GetCurrentProcess(),ERROR_INVALID_STATE);
+        abort();
+    }
     log_msg("POSTFX SR_DEPENDENCY_SUBMIT resolve=%llu recording=%llu queue=%p fence=%p mode=%s hr=%08lx completedBeforeOrFallback=%llu qpcStart=%lld qpcEnd=%lld",b->resolve,b->recording,(void *)q,(void *)f,mode,(unsigned long)hr,(unsigned long long)completed,start,azvis_qpc());
 }
 typedef void (STDMETHODCALLTYPE *AzpvExecute)(ID3D12CommandQueue *,UINT,ID3D12CommandList *const *);
 static void preview_forward_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists,AzpvExecute original){
     AzftEntry *call=azft_begin(AZFT_EXECUTE,q,lists&&n?lists[0]:NULL,NULL,n,0,0,0);
+    uint64_t native_trace=azno_submit_begin(q,n,lists);
     original(q,n,lists);azft_end(call,S_OK);
+    azno_submit_end(native_trace);
 }
 static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists,AzpvExecute original) {
     if(!azpv_enabled){preview_forward_execute(q,n,lists,original);return;}
     AzftEntry *lock=azft_begin(AZFT_PREVIEW_LOCK,q,NULL,NULL,0,0,0,1);
     AcquireSRWLockExclusive(&azpv_lock);
     azft_end(lock,S_OK);
-    unsigned matches[AZPV_BATCHES]={0},reserved[AZPV_BATCHES]={0},timed[AZPV_BATCHES]={0},any=0;
+    unsigned matches[AZPV_BATCHES]={0},reserved[AZPV_BATCHES]={0},timed[AZPV_BATCHES]={0},proven[AZPV_BATCHES]={0},strict[AZPV_BATCHES]={0},closed[AZPV_BATCHES]={0},any=0;
     HRESULT signals[AZPV_BATCHES]={0};
     UINT64 frequencies[AZPV_BATCHES]={0};
+    ID3D12CommandQueue *queue_refs[AZPV_BATCHES]={0};
     const unsigned limit=azpv_batch_count;
     for(unsigned i=0;i<limit;++i){
         AzpvBatch *b=&azpv_batches[i];if(!b->life.current)continue;
@@ -1007,6 +1078,9 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
         const int was_failed=b->life.state==PV_FAILED;
         reserved[i]=azpv_begin_submit(&b->life,matches[i]);
         timed[i]=b->timing_done!=0;
+        strict[i]=azpv_queue_order&&b->group>=AZPV_GROUPS;
+        closed[i]=b->close_state==1;
+        proven[i]=preview_dependency_proven(b);
         if(!reserved[i]&&!was_failed)log_msg("PREVIEW FAILED resolve=%llu batch=%u reason=repeated_submission",b->resolve,i+1);
     }
     /* A reserved (SUBMITTING) or failed batch cannot be reaped, even if
@@ -1018,7 +1092,7 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
     for(unsigned i=0;i<limit;++i)if(matches[i]){
         AzpvBatch *b=&azpv_batches[i];
         batch_calls[i]=azft_begin(AZFT_EXEC_BATCH,q,b->list,b->fence,b->fence_value,b->recording,b->resolve,i+1);
-        preview_submit_dependency(q,b);
+        preview_submit_dependency(q,b,proven[i]);
     }
     preview_forward_execute(q,n,lists,original);
     for(unsigned i=0;i<limit;++i)if(reserved[i]){
@@ -1026,25 +1100,44 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
         AzftEntry *signal=azft_begin(AZFT_QUEUE_SIGNAL,q,b->list,b->fence,b->fence_value,b->recording,b->resolve,i+1);
         signals[i]=q->lpVtbl->Signal(q,b->fence,b->fence_value);
         azft_end(signal,signals[i]);
-        if(SUCCEEDED(signals[i])&&timed[i]&&FAILED(ID3D12CommandQueue_GetTimestampFrequency(q,&frequencies[i])))frequencies[i]=0;
+        if(SUCCEEDED(signals[i])){
+            if(timed[i]&&FAILED(ID3D12CommandQueue_GetTimestampFrequency(q,&frequencies[i])))frequencies[i]=0;
+            if(strict[i]&&azpv_order_submission_trusted(closed[i],1,
+                    g_device&&SUCCEEDED(g_device->lpVtbl->GetDeviceRemovedReason(g_device)))){
+                ID3D12CommandQueue_AddRef(q);queue_refs[i]=q;
+            }
+        }
     }
     lock=azft_begin(AZFT_PREVIEW_LOCK,q,NULL,NULL,0,0,0,2);
     AcquireSRWLockExclusive(&azpv_lock);
     azft_end(lock,S_OK);
     for(unsigned i=0;i<limit;++i){
         AzpvBatch *b=&azpv_batches[i];if(!reserved[i])continue;
-        azpv_finish_submit(&b->life,SUCCEEDED(signals[i]));
+        /* Signal returning success is insufficient if Close was unobserved,
+           failed, or the device was removed. Keep such batches quarantined. */
+        if(strict[i]&&!queue_refs[i]){
+            ++azpv_order_untrusted;
+            log_msg("PREVIEW ORDER_UNTRUSTED resolve=%llu recording=%llu close=%d signal=%08lx",b->resolve,b->recording,closed[i],(unsigned long)signals[i]);
+        }
+        azpv_finish_submit(&b->life,SUCCEEDED(signals[i])&&(!strict[i]||queue_refs[i]!=NULL));
         if(b->life.state!=PV_SUBMITTED)log_msg("PREVIEW FAILED resolve=%llu batch=%u reason=signal_or_repeat",b->resolve,i+1);
         else{
             b->queue=(uintptr_t)q;
+            b->queue_ref=queue_refs[i];queue_refs[i]=NULL;
             b->timing_frequency=frequencies[i];
             log_msg("PREVIEW SUBMITTED resolve=%llu queue=%p list=%p batch=%u recording=%llu",b->resolve,(void *)q,(void *)b->list,i+1,b->recording);
             AzvisFrame *v=&azpv_groups[b->group].visible;
-            if(v->routed&&v->recording==b->recording&&v->list==b->list)log_msg("VISIBLE FINAL_SUBMITTED resolve=%llu target=%p queue=%p list=%p recording=%llu fence=%p qpc=%lld",b->resolve,(void *)v->target_id,(void *)q,(void *)b->list,b->recording,(void *)b->fence,azvis_qpc());
+            if(v->routed&&v->recording==b->recording&&v->list==b->list){
+                if(b->group>=AZPV_GROUPS)++azpv_final_submitted;
+                log_msg("VISIBLE FINAL_SUBMITTED resolve=%llu target=%p queue=%p list=%p recording=%llu fence=%p qpc=%lld",b->resolve,(void *)v->target_id,(void *)q,(void *)b->list,b->recording,(void *)b->fence,azvis_qpc());
+            }
         }
     }
     ReleaseSRWLockExclusive(&azpv_lock);
-    for(unsigned i=0;i<limit;++i)if(matches[i])azft_end(batch_calls[i],reserved[i]?signals[i]:E_FAIL);
+    for(unsigned i=0;i<limit;++i){
+        if(queue_refs[i])ID3D12CommandQueue_Release(queue_refs[i]);
+        if(matches[i])azft_end(batch_calls[i],reserved[i]?signals[i]:E_FAIL);
+    }
 }
 static int preview_dir(void) {
     if(azpv_dirname[0])return 1;
@@ -1105,6 +1198,16 @@ static void preview_poll(void) {
         uint64_t now=GetTickCount64();
         if(now-azpv_owned_snapshot_stats_ms>=5000u){
             azpv_owned_snapshot_stats_ms=now;
+            if(azpv_queue_order||azpv_gpu_wait)
+                log_msg("SR PRODUCER_ORDER admitted=%llu rejected=%llu sameQueue=%lld alreadyComplete=%lld queueWait=%lld removed=%lld untrustedSubmit=%llu",
+                    (unsigned long long)azpv_order_admitted,(unsigned long long)azpv_order_rejected,
+                    (long long)InterlockedCompareExchange64(&azpv_order_same,0,0),(long long)InterlockedCompareExchange64(&azpv_order_complete,0,0),
+                    (long long)InterlockedCompareExchange64(&azpv_order_wait,0,0),(long long)InterlockedCompareExchange64(&azpv_order_removed,0,0),
+                    (unsigned long long)azpv_order_untrusted);
+            log_msg("SR FINAL_COUNTS candidates=%llu routed=%llu nativeFallback=%llu submitted=%llu retiredAllFences=%llu displayVerified=0",
+                (unsigned long long)azpv_final_candidates,(unsigned long long)azpv_final_routed,
+                (unsigned long long)(azpv_final_candidates-azpv_final_routed),
+                (unsigned long long)azpv_final_submitted,(unsigned long long)azpv_final_retired);
             log_msg("SR PERF_SNAPSHOT allocated=%llu reused=%llu resolve=%llu",
                 (unsigned long long)azpv_owned_snapshot_alloc,(unsigned long long)azpv_owned_snapshot_reuse,retire_before);
             log_msg("SR PERF_POOL directAlloc=%llu directReuse=%llu directRecorded=%llu fenceReuse=%llu textureReuse=%llu rtvReuse=%llu postfxReuse=%llu postfxRtvReuse=%llu srvReuse=%llu",

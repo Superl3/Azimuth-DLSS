@@ -66,6 +66,8 @@ jobs:
           ./build/test_debug_capture_policy.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_preview_batch_policy.c -o build/test_preview_batch_policy.exe
           ./build/test_preview_batch_policy.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_producer_queue_order_warp.c -o build/warp-tests/test_producer_queue_order_warp.exe -ld3d12 -ldxgi
+          ./build/warp-tests/test_producer_queue_order_warp.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_freeze_trace.c -o build/test_freeze_trace.exe
           ./build/test_freeze_trace.exe
           python tests/test_freeze_trace_reader.py
@@ -96,6 +98,8 @@ jobs:
           python tests/test_mod_controls.py
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_native_sr_policy.c -o build/test_native_sr_policy.exe
           ./build/test_native_sr_policy.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_native_output_trace_policy.c -o build/test_native_output_trace_policy.exe
+          ./build/test_native_output_trace_policy.exe
           python tests/test_native_sr.py
           python tests/test_e_integration.py
           python tests/test_release_package.py

@@ -44,8 +44,12 @@ warmup if no recent direct Final exists; fresh direct evidence permits retry.
 Resize/fullscreen/color changes after proof block SR output until restart.
 No native output or displayed-FPS claim is made for a 2592x1080 actual chain,
 unknown colorspace, or unverified intermediate/copy path. Use TransitionTrace=1
-for a short capture of the actual native Present calls and Final-to-output
-edges, and inspect SR NATIVE_CHAIN/OUTPUT/BUFFER/FINAL_TARGET rows.
+for a short capture of the actual native Present calls, and inspect
+SR NATIVE_CHAIN/OUTPUT/BUFFER/FINAL_TARGET rows. E2 adds NativeOutputTrace=1
+for a bounded, native-only capture starting at the first recognized Final
+with qualified output. See reports/testing/T2-HANDOFF.md. The exact
+direct-backbuffer requirement remains; observed copies and bound SRVs
+do not establish a safe indirect replacement.
 PerformanceProfile and overrides remain; ReplaceNativePostFX is explicitly
 blocked in NativeSR pending a current-frame downstream Final proof. In ManagedFG
 it requires explicit ReplaceNativePostFX=1, even for profile 2. Other profile
@@ -71,6 +75,32 @@ are unchanged. In E, ProducerGPUWait=0 is the safe owned default: a consumer
 requiring an unfinished cross-recording producer is rejected before it is recorded.
 Explicit ProducerGPUWait=1 is diagnostic-only, with B's bounded recovery and
 fail-stop on a live device when already-recorded reads cannot be rolled back.
+
+E2 startup options, independent of profiles (both default OFF):
+
+- [Play] ProducerQueueOrder=1: owned live groups only. Incomplete producers
+  are eligible only after a successful, observed Close, returned Execute,
+  successful private Signal, observed live device, successful Reset of the
+  old recording, and same-list/new-recording identity. Retains the exact
+  submitted queue and immutable group. The actual consumer queue decides:
+  identical retained queue needs no additional Wait; different queue must
+  enqueue the exact private-fence Wait. ProducerGPUWait remains 0 for the
+  initial T2 comparison. Missing Close/Signal/device evidence quarantines
+  the batch; do not combine experiments in the first run. This is not a
+  complete native rollback mechanism: failure after a consumer was recorded
+  can still fail-stop. WARP verification is not RTX/game verification.
+- [Play] NativeOutputTrace=1: NativeSR only, bounded first 16 resolve
+  intervals / 384 events / 32 ordinary Presents / 5 seconds. Captures
+  observed Final, copy/resolve parameters, draw bindings, candidate writes,
+  barriers, exact recording/queue submission and live presented buffer
+  identity. No GPU commands or route relaxation; unknown/omitted access and
+  saturation are explicitly limitations. Keep OFF for performance runs.
+
+SR FINAL_COUNTS is cumulative CPU candidate/routed/fallback and submitted/
+all-batch-fence-retired observations, not displayed FPS. SR PRODUCER_ORDER
+reports admissions, rejection, sameQueue, alreadyComplete, queueWait,
+removed and untrustedSubmit. Do not infer unique displayed frames or
+success from these totals alone.
 
 - `MotionBlurExactOff=1`: with `MotionBlurScale=0` only, try skipping the
   exact private SR PostFX velocity branch. Native PSO, MV and all resource

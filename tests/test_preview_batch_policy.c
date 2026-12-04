@@ -141,6 +141,34 @@ int main(void) {
     assert(!azpv_source_defer((AzpvBatchLife){PV_SUBMITTED,0},0,0,6,1,1));
     assert(!azpv_source_defer((AzpvBatchLife){PV_SUBMITTED,0},0,5,6,0,1));
     assert(!azpv_source_defer((AzpvBatchLife){PV_SUBMITTED,0},0,5,6,1,0));
+    /* T1-R: retired submitted producer recording 5023, consumer 5025;
+       retain both queue and group. This is admission, not completion. */
+    AzpvBatchLife old={PV_SUBMITTED,0};
+    assert(azpv_source_queue_order(old,0,5023,5025,1,1,1,1));
+    assert(!azpv_source_queue_order(old,0,5023,5023,1,1,1,1));
+    assert(!azpv_source_queue_order(old,0,5023,5025,0,1,1,1));
+    assert(!azpv_source_queue_order(old,0,5023,5025,1,0,1,1));
+    assert(!azpv_source_queue_order(old,0,5023,5025,1,1,0,1));
+    assert(!azpv_source_queue_order(old,0,5023,5025,1,1,1,0));
+    assert(!azpv_source_queue_order((AzpvBatchLife){PV_SUBMITTED,1},0,5023,5025,1,1,1,1));
+    assert(!azpv_source_queue_order((AzpvBatchLife){PV_SUBMITTING,0},0,5023,5025,1,1,1,1));
+    assert(!azpv_source_queue_order((AzpvBatchLife){PV_FAILED,0},0,5023,5025,1,1,1,1));
+    assert(!azpv_source_queue_order(old,UINT64_MAX,5023,5025,1,1,1,1));
+    assert(azpv_order_submission_trusted(1,1,1));
+    assert(!azpv_order_submission_trusted(0,1,1));
+    assert(!azpv_order_submission_trusted(-1,1,1));
+    assert(!azpv_order_submission_trusted(1,0,1));
+    assert(!azpv_order_submission_trusted(1,1,0));
+    assert(azpv_submit_order(0,17,100,100,1)==PV_ORDER_SAME_QUEUE);
+    assert(azpv_submit_order(0,17,100,200,1)==PV_ORDER_WAIT);
+    assert(azpv_submit_order(0,17,0,200,1)==PV_ORDER_WAIT);
+    assert(azpv_submit_order(17,17,100,200,1)==PV_ORDER_COMPLETE);
+    assert(azpv_submit_order(16,17,100,200,1)==PV_ORDER_WAIT);
+    assert(azpv_submit_order(UINT64_MAX,17,100,100,1)==PV_ORDER_REMOVED);
+    assert(azpv_submit_order(0,17,100,100,0)==PV_ORDER_INVALID);
+    assert(azpv_submit_order(0,0,100,100,1)==PV_ORDER_INVALID);
+    assert(!azpv_can_retire(old,0)); /* consumer can only share a pinned group */
+    assert(!azpv_can_retire((AzpvBatchLife){PV_RECORDED,1},1));
     AzvisTail tail={0};
     azvis_tail_begin(&tail,210,1);
     azvis_tail_barrier(&tail,210,1,1,1,4,128);

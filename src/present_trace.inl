@@ -33,6 +33,7 @@ done:
 }
 typedef struct {
     uintptr_t resource,hwnd;
+    uint64_t lifetime;
     unsigned index,w,h,format,desc_w,desc_h,desc_format,buffer_count;
     int buffer_ok;
 } AzdxObservation;
@@ -53,6 +54,11 @@ static AzdxObservation azdx_observe(IDXGISwapChain1 *sc){
     if(v.index<v.buffer_count&&SUCCEEDED(s3->lpVtbl->GetBuffer(s3,v.index,&IID_ID3D12Resource,(void **)&r))&&r){
         D3D12_RESOURCE_DESC rd;r->lpVtbl->GetDesc(r,&rd);
         v.resource=(uintptr_t)r;v.w=(unsigned)rd.Width;v.h=rd.Height;v.format=(unsigned)rd.Format;v.buffer_ok=1;
+        if(azno_live()){
+            AcquireSRWLockExclusive(&azt_lock);
+            v.lifetime=azno_resource(r).lifetime;
+            ReleaseSRWLockExclusive(&azt_lock);
+        }
         ID3D12Resource_Release(r);
     }
     s3->lpVtbl->Release(s3);
@@ -64,12 +70,13 @@ static unsigned long long azdx_begin(IDXGISwapChain1 *sc,const char *method,UINT
     // Keep call/parent identities and callbacks; omit redundant tracing QI/GetBuffer in compact mode.
     if(azsl_owned_play_compact&&azsl_managed_chain)return id;
     AzdxObservation v=azdx_observe(sc);
+    azno_present((uintptr_t)sc,id,(AzNativeBuffer){v.resource,v.lifetime},v.index,flags);
     log_msg("DXGI PRESENT_BEGIN call=%llu method=%s chain=%p hwnd=%p tid=%lu sync=%u flags=%u test=%d index=%u buffer=%p bufferOK=%d size=%ux%u fmt=%u descSize=%ux%u descFmt=%u buffers=%u qpc=%lld noRetainedRefs=1 parentCall=%llu",
         id,method,(void *)sc,(void *)v.hwnd,(unsigned long)GetCurrentThreadId(),sync,flags,(flags&DXGI_PRESENT_TEST)!=0,v.index,(void *)v.resource,v.buffer_ok,v.w,v.h,v.format,v.desc_w,v.desc_h,v.desc_format,v.buffer_count,azvis_qpc(),azdx_parent_call);
     return id;
 }
 static void azdx_end(unsigned long long id,HRESULT hr){
-    if(id&&(!azsl_owned_play_compact||hr!=S_OK||(azp_native_sr()&&azsl_transition_trace)))log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
+    if(id&&(!azsl_owned_play_compact||hr!=S_OK||(azp_native_sr()&&(azsl_transition_trace||azn_output_trace_requested))))log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
 }
 static void azdx_d61_phase(unsigned long long id,const char *phase,HRESULT hr){
     log_msg("DXGI D61_PRESENT_PHASE call=%llu phase=%s hr=%08lx tid=%lu qpc=%lld",id,phase,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
@@ -82,7 +89,7 @@ static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT
     if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     if(azp_native_sr()){
         uint64_t generation=azn_present_begin(sc,flags);
-        unsigned long long id=azsl_transition_trace?azdx_begin(sc,"Present",sync,flags):0;
+        unsigned long long id=(azsl_transition_trace||azno_live())?azdx_begin(sc,"Present",sync,flags):0;
         AzftEntry *forward=azft_begin(AZFT_PRESENT,sc,NULL,NULL,flags,0,0,id);
         HRESULT hr=original(sc,sync,flags);azft_end(forward,hr);
         azn_present_end(sc,generation,hr);
@@ -124,7 +131,7 @@ static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UIN
     if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     if(azp_native_sr()){
         uint64_t generation=azn_present_begin(sc,flags);
-        unsigned long long id=azsl_transition_trace?azdx_begin(sc,"Present1",sync,flags):0;
+        unsigned long long id=(azsl_transition_trace||azno_live())?azdx_begin(sc,"Present1",sync,flags):0;
         AzftEntry *forward=azft_begin(AZFT_PRESENT1,sc,NULL,NULL,flags,0,0,id);
         HRESULT hr=original(sc,sync,flags,params);azft_end(forward,hr);
         azn_present_end(sc,generation,hr);
