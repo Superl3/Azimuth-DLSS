@@ -37,7 +37,8 @@ static int azperf_log_detail(const char *fmt){
         "POSTFX HDR_REQ ","POSTFX HDR_CONTRACT ","PREVIEW POSTFX_GATE ",
         "PREVIEW BATCH ","PREVIEW SUBMITTED ","VISIBLE FINAL_CANDIDATE ",
         "VISIBLE TARGET_SUBMITTED ","POSTFX REPLAY RECORDED ",
-        "POSTFX SR_PRODUCER ","VISIBLE HDR_BINDINGS ","PREVIEW GROUP "
+        "POSTFX SR_PRODUCER ","POSTFX SR_DEPENDENCY ","POSTFX SR_DEPENDENCY_SUBMIT ",
+        "VISIBLE HDR_BINDINGS ","PREVIEW GROUP "
     };
     static volatile LONG64 rows[ARRAYSIZE(prefixes)];
     if(!InterlockedCompareExchange(&azperf_compact_log,0,0))return 1;
@@ -671,8 +672,12 @@ static HRESULT STDMETHODCALLTYPE hook_Reset(ID3D12GraphicsCommandList *cl, ID3D1
 }
 static HRESULT STDMETHODCALLTYPE hook_Close(ID3D12GraphicsCommandList *cl){
     AzftEntry *call=azft_begin(AZFT_CLOSE,NULL,cl,NULL,0,0,0,0);
+    ListState *s=azpv_queue_order?state_for(cl):NULL;
+    uint64_t recording=s?s->trace_recording_id:0;
     HRESULT hr=real_Close(cl);
-    azft_end(call,hr);return hr;
+    azft_end(call,hr);
+    if(recording)preview_close(cl,recording,hr);
+    return hr;
 }
 
 static void STDMETHODCALLTYPE hook_SetPipelineState(ID3D12GraphicsCommandList *cl, ID3D12PipelineState *pso) {
@@ -1578,7 +1583,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
 
 static void hook_command_list(ID3D12GraphicsCommandList *cl) {
     patch_slot(VT_SLOT(cl, ID3D12GraphicsCommandListVtbl, Reset), (void *)hook_Reset, (void **)&real_Reset);
-    if(azft_enabled()){
+    if(azft_enabled()||azpv_queue_order){
         void **slot=VT_SLOT(cl,ID3D12GraphicsCommandListVtbl,Close);
         if(!real_Close||*slot==(void *)real_Close||*slot==(void *)hook_Close)
             patch_slot(slot,(void *)hook_Close,(void **)&real_Close);

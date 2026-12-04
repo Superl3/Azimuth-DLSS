@@ -8,6 +8,7 @@
 #include "preview_batch_policy.h"
 #include "fh2_lifecycle_policy.h"
 #include "visible_sr.inl"
+#include "native_output_trace.inl"
 #include "visible_trace.inl"
 #include "hdr_contract.inl"
 #include "hdr_replay.inl"

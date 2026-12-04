@@ -39,6 +39,7 @@ static int visible_work_detail_enabled(void){return !azsl_owned_play_compact&&!d
 static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const char *method,ID3D12Resource *dst,ID3D12Resource *src,UINT a,UINT b,UINT c,UINT d){
     if(!azvis_observing()||!s)return;
     ++s->trace_work_seq;
+    if(azn_output_trace_requested)azno_work(s,method,dst);
     if(s->trace_watch_active){
         unsigned kind=AZTAIL_OTHER;uintptr_t target=0;
         if(!strcmp(method,"ClearRenderTargetView")&&d==1){kind=AZTAIL_CLEAR;target=(uintptr_t)dst;}
@@ -193,6 +194,7 @@ static void visible_trace_copy(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst
     ReleaseSRWLockExclusive(&azvis_trace_lock);
 }
 static void visible_trace_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UINT n,const D3D12_RESOURCE_BARRIER *b){
+    azno_barriers(s,n,b);
     if(dlss_sr_play_mode()||!azvis_observing()||!s||!s->trace_recording_id||!b)return;
     AcquireSRWLockShared(&azt_lock);
     int active=azdbg.id==1&&GetTickCount64()-azdbg.started_ms<azvis_ms+1000u;
@@ -252,6 +254,7 @@ static void visible_trace_submit(ID3D12CommandQueue *q,UINT n,ID3D12CommandList 
     ReleaseSRWLockExclusive(&azvis_trace_lock);
 }
 static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int indexed,UINT first,INT base,UINT first_instance){
+    azno_draw(cl,s,count,instances,indexed);
     if(dlss_sr_play_mode()||!azvis_observing()||!s||s->num_rtv!=1)return;
     uintptr_t hud=0;unsigned long long hud_resolve=0;
     uintptr_t sources[AZVIS_EVENTS];unsigned long long resolves[AZVIS_EVENTS];unsigned source_count=0;

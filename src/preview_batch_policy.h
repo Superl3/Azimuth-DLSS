@@ -74,6 +74,29 @@ static inline int azpv_source_waitable(AzpvBatchLife b,uint64_t completed){
 static inline int azpv_source_defer(AzpvBatchLife b,uint64_t completed,uint64_t producer,uint64_t consumer,int submitted_queue,int enabled){
     return enabled&&submitted_queue&&producer&&consumer&&producer!=consumer&&azpv_source_waitable(b,completed);
 }
+/* The producer Execute and private Signal have both returned before the
+   retired producer can be selected. Same-list reuse is an admission filter,
+   not a queue proof. At consumer submission the actual queue must be checked.
+   Keep the independent legacy GPU-wait override for other recordings. */
+static inline int azpv_source_queue_order(AzpvBatchLife b,uint64_t completed,
+        uint64_t producer,uint64_t consumer,int same_list,int owned_queue,int live_group,int enabled){
+    return same_list&&owned_queue&&live_group&&
+        azpv_source_defer(b,completed,producer,consumer,owned_queue,enabled);
+}
+/* ExecuteCommandLists has no HRESULT. Close success and a live device
+   after Signal are necessary observations, not proof of all GPU validation. */
+static inline int azpv_order_submission_trusted(int close_state,int signaled,int device_alive){
+    return close_state==1&&signaled&&device_alive;
+}
+enum {PV_ORDER_INVALID,PV_ORDER_REMOVED,PV_ORDER_COMPLETE,PV_ORDER_SAME_QUEUE,PV_ORDER_WAIT};
+static inline int azpv_submit_order(uint64_t completed,uint64_t expected,
+        uintptr_t producer_queue,uintptr_t consumer_queue,int prior_submission){
+    if(completed==UINT64_MAX)return PV_ORDER_REMOVED;
+    if(!expected||!consumer_queue||!prior_submission)return PV_ORDER_INVALID;
+    if(completed>=expected)return PV_ORDER_COMPLETE;
+    if(producer_queue&&producer_queue==consumer_queue)return PV_ORDER_SAME_QUEUE;
+    return PV_ORDER_WAIT;
+}
 /* A completed core fence alone must not retire a group still waiting
    for its consumer recording. Old groups cannot acquire more work
    once the global resolve has advanced; closed groups have seen final. */
