@@ -115,7 +115,8 @@ class VisualQuality(unittest.TestCase):
         for key, env in (("HUDDeltaFastPath","FH2_HUD_DELTA_FAST_PATH"),
                          ("HUDPrecomputeFP16","FH2_HUD_PRECOMPUTE_FP16"),
                          ("PostFXAreaDownsample","FH2_POSTFX_AREA_DOWNSAMPLE"),
-                         ("ShaderDisasm","AZIMUTH_DEBUG_SHADER_DISASM")):
+                         ("ShaderDisasm","AZIMUTH_DEBUG_SHADER_DISASM"),
+                         ("MotionBlurExactOff","FH2_POSTFX_BLUR_EXACT_OFF")):
             self.assertIn(key+"=0",ini)
             self.assertIn('L"'+key+'",0,ini',boot)
             self.assertIn('L"'+env+'"',boot)

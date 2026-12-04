@@ -7,6 +7,7 @@
 #include "fh2_blur_policy.h"
 #include "fh2_blur_dxbc.h"
 static unsigned azrp_blur_mode=AZBLUR_NATIVE;
+static int azrp_blur_exact_off;
 static volatile LONG azrp_blur_bypass;
 /* Foreground hotkey publishes only a CPU flag; variants were created at PSO
    creation. No GPU, PSO construction or SDK work on the hotkey thread. */
@@ -49,7 +50,8 @@ static void postfx_replay_init(void) {
         char blur[32]={0};DWORD bn=GetEnvironmentVariableA("FH2_POSTFX_BLUR_SCALE",blur,sizeof(blur));
         azrp_blur_mode=bn>=sizeof(blur)?AZBLUR_INVALID:azblur_parse(blur);
         if(azrp_blur_mode==AZBLUR_INVALID){log_msg("SR BLUR_CONFIG invalid=1 fallback=1000");azrp_blur_mode=AZBLUR_NATIVE;}
-        log_msg("SR BLUR_CONFIG mode=%u variant=%u nativePreserved=1 velocitySampleOnly=1",azrp_blur_mode,azblur_variant(azrp_blur_mode));
+        azrp_blur_exact_off=azrp_blur_mode==0&&azsl_d61_env(L"FH2_POSTFX_BLUR_EXACT_OFF");
+        log_msg("SR BLUR_CONFIG mode=%u variant=%u nativePreserved=1 velocitySampleOnly=%d exactOff=%d",azrp_blur_mode,azblur_variant(azrp_blur_mode),!azrp_blur_exact_off,azrp_blur_exact_off);
         log_msg("POSTFX REPLAY CONFIG native t0 render=%ux%u output=%ux%u scale=%.7f,%.7f wide=%d offscreen=1",azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,(double)azrp_profile.rw/azrp_profile.ow,(double)azrp_profile.rh/azrp_profile.oh,azrp_profile.wide);
         azrp_shadow_init();
     }
@@ -109,13 +111,19 @@ static void postfx_replay_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12
            checked above; patch a private PS and preserve every native draw. */
         size_t bc=d->PS.BytecodeLength+320,pc=bc+80;
         void *attenuated=HeapAlloc(GetProcessHeap(),0,bc),*remapped=HeapAlloc(GetProcessHeap(),0,pc);
-        unsigned reads=0;size_t bs=attenuated?azblur_patch(d->PS.pShaderBytecode,d->PS.BytecodeLength,attenuated,bc,(float)strength/1000.0f,&reads):0;
+        unsigned reads=0;size_t bs=0;
+        if(attenuated){
+            if(azrp_blur_exact_off){
+                bs=azblur_skip_branch(d->PS.pShaderBytecode,d->PS.BytecodeLength,attenuated,bc);
+                reads=bs?1u:0u;
+            }else bs=azblur_patch(d->PS.pShaderBytecode,d->PS.BytecodeLength,attenuated,bc,(float)strength/1000.0f,&reads);
+        }
         size_t rs=bs&&remapped?azdx_patch_positions(attenuated,bs,remapped,pc,(float)azrp_profile.rw/(float)azrp_profile.ow,(float)azrp_profile.rh/(float)azrp_profile.oh,2):0;
         HRESULT bhr=E_FAIL;ID3D12PipelineState *bp=NULL;
         if(rs){desc.PS.pShaderBytecode=remapped;desc.PS.BytecodeLength=rs;bhr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&bp);}
         if(SUCCEEDED(bhr)&&bp)azrp_psos[slot].blur=bp;
         else if(bp)ID3D12PipelineState_Release(bp);
-        log_msg("SR BLUR_PSO original=%p requested=%u samples=%u bytecode=%d ready=%d hr=%08lx nativePreserved=1",(void *)pso,strength,reads,rs!=0,azrp_psos[slot].blur!=NULL,(unsigned long)bhr);
+        log_msg("SR BLUR_PSO original=%p requested=%u samples=%u bytecode=%d ready=%d hr=%08lx nativePreserved=1 exactOff=%d",(void *)pso,strength,reads,rs!=0,azrp_psos[slot].blur!=NULL,(unsigned long)bhr,azrp_blur_exact_off);
         if(attenuated)HeapFree(GetProcessHeap(),0,attenuated);
         if(remapped)HeapFree(GetProcessHeap(),0,remapped);
     }
@@ -202,7 +210,7 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
         LONG key=(LONG)(desired*2048u+applied+(bindings->blur_velocity_ok?1024u:0u));
         LONG old=InterlockedExchange(&previous,key);
         LONG row=InterlockedIncrement(&rows);
-        if(old!=key||row<=4||row%120==0)log_msg("SR BLUR_REPLAY resolve=%llu requested=%u applied=%u t3Format=%u t3Compatible=%u variant=%d fgRequestKnown=%d historySupported=%d bypass=%d nativePreserved=1 qpc=%lld",resolve,desired,applied,bindings->blur_velocity_format,bindings->blur_velocity_ok,blur_variant!=NULL,fg_known,history_supported,bypass,azt_life_qpc());
+        if(old!=key||row<=4||row%120==0)log_msg("SR BLUR_REPLAY resolve=%llu requested=%u applied=%u t3Format=%u t3Compatible=%u variant=%d fgRequestKnown=%d historySupported=%d bypass=%d nativePreserved=1 qpc=%lld exactOff=%d",resolve,desired,applied,bindings->blur_velocity_format,bindings->blur_velocity_ok,blur_variant!=NULL,fg_known,history_supported,bypass,azt_life_qpc(),azrp_blur_exact_off&&applied==0);
     }
     return image;
 }

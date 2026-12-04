@@ -40,9 +40,16 @@ Runtime jitter combined with FG remains unverified and disabled.
 
 ### D visual-quality experiments (startup only)
 
-All three options default to 0 independently of PerformanceProfile; existing
+All options below default to 0 independently of PerformanceProfile; existing
 profile/override meanings and F7/F10/F11 are unchanged.
 
+- `MotionBlurExactOff=1`: with `MotionBlurScale=0` only, try skipping the
+  exact private SR PostFX velocity branch. Native PSO, MV and all resource
+  bindings remain unchanged; existing FG history protection and F7 bypass
+  still apply. If exact hash/state/bytecode/velocity/history gates fail, the
+  baseline SR PostFX shader is used. The artistic no-blur path is not the
+  same as zero-attenuated velocity; neither disables unrelated effects.
+  Restart to change the option; live visual validation still required.
 - `HUDDeltaFastPath=1`: only active on the existing LeanHDR HUD Delta
   precompute path. Skip reading native post alpha if estimated overlay alpha
   is not positive. Preserve RGB calculation and original alpha selection.

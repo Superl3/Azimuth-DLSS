@@ -86,6 +86,30 @@ int main(void) {
     assert(n==size+40&&reads==1&&SUCCEEDED(disasm(out,n,0,NULL,&asm1))&&asm1);
     ID3D10Blob_Release(asm1);ID3D10Blob_Release(asm0);ID3D10Blob_Release(code);HeapFree(GetProcessHeap(),0,out);
     puts("PASS: compiler-generated t3 sample attenuation and disassembly");
+    /* Generated rather than proprietary: retain a real dynamic IF and the
+       pre-existing unblurred color in its single-MOV ELSE arm. */
+    const char *branch_source=
+        "Texture2D<float2> v:register(t3); Texture2D<float4> c:register(t0); SamplerState s:register(s0);"
+        "float4 main(float2 uv:TEXCOORD0):SV_Target {"
+        " float4 base=c.SampleLevel(s,uv,0), result;"
+        " [branch] if(asuint(base.a+uv.x)!=0){ float2 motion=v.SampleLevel(s,uv,0);"
+        " result=c.SampleLevel(s,uv+motion,0); }else{ result=base; }"
+        " return result+base*0.1; }";
+    code=NULL;err=NULL;asm0=NULL;asm1=NULL;
+    hr=compile(branch_source,strlen(branch_source),"blur_branch_fixture",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);
+    assert(SUCCEEDED(hr)&&code);if(err)ID3D10Blob_Release(err);
+    bytes=(const unsigned char *)ID3D10Blob_GetBufferPointer(code);size=ID3D10Blob_GetBufferSize(code);
+    assert(SUCCEEDED(disasm(bytes,size,0,NULL,&asm0))&&asm0);
+    out=HeapAlloc(GetProcessHeap(),0,size);assert(out);
+    n=azblur_skip_branch(bytes,size,out,size);
+    if(!n)fprintf(stderr,"Unsupported branch fixture:\n%s\n",(const char *)ID3D10Blob_GetBufferPointer(asm0));
+    assert(n==size);
+    assert(SUCCEEDED(disasm(out,n,0,NULL,&asm1))&&asm1);
+    assert(strstr((const char *)ID3D10Blob_GetBufferPointer(asm1),"if_nz l(0)"));
+    azdx_retail((const unsigned char *)out+20,n-20,hash);
+    assert(!memcmp((const unsigned char *)out+4,hash,16));
+    ID3D10Blob_Release(asm1);ID3D10Blob_Release(asm0);ID3D10Blob_Release(code);HeapFree(GetProcessHeap(),0,out);
+    puts("PASS: compiler-generated exact-off branch patch and disassembly");
     code=NULL;err=NULL;
     hr=compile(azvis_merge_hlsl,strlen(azvis_merge_hlsl),"visible_merge",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);
     if(FAILED(hr)&&err)fprintf(stderr,"Visible shader: %s\n",(const char *)ID3D10Blob_GetBufferPointer(err));
