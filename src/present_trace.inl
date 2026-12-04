@@ -69,15 +69,23 @@ static unsigned long long azdx_begin(IDXGISwapChain1 *sc,const char *method,UINT
     return id;
 }
 static void azdx_end(unsigned long long id,HRESULT hr){
-    if(id&&(!azsl_owned_play_compact||hr!=S_OK))log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
+    if(id&&(!azsl_owned_play_compact||hr!=S_OK||(azp_native_sr()&&azsl_transition_trace)))log_msg("DXGI PRESENT_END call=%llu hr=%08lx tid=%lu qpc=%lld",id,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
 }
 static void azdx_d61_phase(unsigned long long id,const char *phase,HRESULT hr){
     log_msg("DXGI D61_PRESENT_PHASE call=%llu phase=%s hr=%08lx tid=%lu qpc=%lld",id,phase,(unsigned long)hr,(unsigned long)GetCurrentThreadId(),azvis_qpc());
 }
+#include "native_sr_dxgi.inl"
 static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT flags){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present));
     if(!original)return E_UNEXPECTED;
+    if(azp_native_sr()){
+        uint64_t generation=azn_present_begin(sc,flags);
+        unsigned long long id=azsl_transition_trace?azdx_begin(sc,"Present",sync,flags):0;
+        HRESULT hr=original(sc,sync,flags);
+        azn_present_end(sc,generation,hr);
+        azdx_end(id,hr);return hr;
+    }
     unsigned long long id=azdx_begin(sc,"Present",sync,flags);
     unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
     int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
@@ -105,6 +113,13 @@ static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UIN
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT,const DXGI_PRESENT_PARAMETERS *);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1));
     if(!original)return E_UNEXPECTED;
+    if(azp_native_sr()){
+        uint64_t generation=azn_present_begin(sc,flags);
+        unsigned long long id=azsl_transition_trace?azdx_begin(sc,"Present1",sync,flags):0;
+        HRESULT hr=original(sc,sync,flags,params);
+        azn_present_end(sc,generation,hr);
+        azdx_end(id,hr);return hr;
+    }
     unsigned long long id=azdx_begin(sc,"Present1",sync,flags);
     unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
     int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
@@ -128,7 +143,7 @@ static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UIN
 }
 static void azdx_resize_guard(const char *method,void *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt){
     if(azsl_managed_chain){if(sc==(void *)azsl_managed_chain&&azsl_change){InterlockedExchange(&azsl_profile_ready,0);azsl_change(azsl_managed_chain,0,0,S_OK);}}
-    else if(azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("swapchain_resize");}
+    else if(!azp_native_sr()&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("swapchain_resize");}
     log_msg("DXGI RESIZE_BEGIN method=%s chain=%p size=%ux%u buffers=%u fmt=%u trialDisabled=%d qpc=%lld",
         method,sc,w,h,count,(unsigned)fmt,azvis_observing(),azvis_qpc());
 }
@@ -136,8 +151,10 @@ static HRESULT STDMETHODCALLTYPE azdx_resize(IDXGISwapChain1 *sc,UINT count,UINT
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT,UINT,DXGI_FORMAT,UINT);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeBuffers));
     if(!original)return E_UNEXPECTED;
+    uint64_t generation=azn_change_begin(sc,1,0);
     azdx_resize_guard("ResizeBuffers",(void *)sc,count,w,h,fmt);
     HRESULT hr=original(sc,count,w,h,fmt,flags);
+    azn_change_end(generation,1,0,hr);
     if(sc==azsl_managed_chain&&azsl_change){azsl_change(sc,1,0,hr);azsl_update_ready();}
     log_msg("DXGI RESIZE_END method=ResizeBuffers chain=%p hr=%08lx qpc=%lld",(void *)sc,(unsigned long)hr,azvis_qpc());
     return hr;
@@ -146,8 +163,10 @@ static HRESULT STDMETHODCALLTYPE azdx_resize1(IDXGISwapChain3 *sc,UINT count,UIN
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain3 *,UINT,UINT,UINT,DXGI_FORMAT,UINT,const UINT *,IUnknown *const *);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain3Vtbl,ResizeBuffers1));
     if(!original)return E_UNEXPECTED;
+    uint64_t generation=azn_change_begin(sc,1,0);
     azdx_resize_guard("ResizeBuffers1",(void *)sc,count,w,h,fmt);
     HRESULT hr=original(sc,count,w,h,fmt,flags,masks,queues);
+    azn_change_end(generation,1,0,hr);
     if((void *)sc==(void *)azsl_managed_chain&&azsl_change){azsl_change(azsl_managed_chain,1,0,hr);azsl_update_ready();}
     log_msg("DXGI RESIZE_END method=ResizeBuffers1 chain=%p hr=%08lx qpc=%lld",(void *)sc,(unsigned long)hr,azvis_qpc());
     return hr;
@@ -161,24 +180,38 @@ static HRESULT STDMETHODCALLTYPE azdx_color(IDXGISwapChain3 *sc,DXGI_COLOR_SPACE
         azsl_change(azsl_managed_chain,3,(unsigned)color,E_PENDING);
         azsl_update_ready();
     }
+    uint64_t generation=azn_change_begin(sc,0,(unsigned)color);
     HRESULT hr=original(sc,color);
+    azn_change_end(generation,0,(unsigned)color,hr);
     if(managed){azsl_change(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}
-    else if(!azsl_managed_chain&&SUCCEEDED(hr)&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("colorspace_change");}
+    else if(!azp_native_sr()&&!azsl_managed_chain&&SUCCEEDED(hr)&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("colorspace_change");}
     log_msg("DXGI COLORSPACE chain=%p value=%u hr=%08lx trialDisabled=%d qpc=%lld",(void *)sc,(unsigned)color,(unsigned long)hr,SUCCEEDED(hr)&&azvis_observing(),azvis_qpc());
     return hr;
 }
-static void azdx_install(IDXGISwapChain1 *sc){
+/* Native mode changes invalidate proof before forwarding. Legacy and
+   ManagedFG keep their existing hooks and behavior. */
+static HRESULT STDMETHODCALLTYPE azdx_native_fullscreen(IDXGISwapChain1 *sc,BOOL fullscreen,IDXGIOutput *output){
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,BOOL,IDXGIOutput *);
+    Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState));
+    if(!original)return E_UNEXPECTED;
+    uint64_t generation=azn_change_begin(sc,1,0);
+    HRESULT hr=original(sc,fullscreen,output);
+    azn_change_end(generation,1,0,hr);return hr;
+}
+static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     char value[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PRESENT_TRACE",value,sizeof(value));
     int play=dlss_sr_play_mode();
-    if(!sc||(!play&&!azsl_requested()&&(n!=1||value[0]!='1')))return;
+    if(!sc||(!native_candidate&&!play&&!azsl_requested()&&(n!=1||value[0]!='1')))return;
     int p=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present),(void *)azdx_present);
     int p1=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1),(void *)azdx_present1);
     int r=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeBuffers),(void *)azdx_resize);
-    int p3=0,p13=0,r3=0,r1=0,color=0;
+    int p3=0,p13=0,r3=0,r1=0,color=0,fullscreen=0,fullscreen3=0;
+    if(native_candidate)fullscreen=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState),(void *)azdx_native_fullscreen);
     uintptr_t id3=0;
     IDXGISwapChain3 *s3=NULL;
     if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)sc,&IID_IDXGISwapChain3,(void **)&s3))&&s3){
         id3=(uintptr_t)s3;
+        if(native_candidate)fullscreen3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetFullscreenState),(void *)azdx_native_fullscreen);
         p3=play?0:azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,Present),(void *)azdx_present);
         p13=play?0:azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,Present1),(void *)azdx_present1);
         r3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeBuffers),(void *)azdx_resize);
@@ -186,6 +219,7 @@ static void azdx_install(IDXGISwapChain1 *sc){
         color=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetColorSpace1),(void *)azdx_color);
         s3->lpVtbl->Release(s3);
     }
+    if(native_candidate)azn_register_chain(sc,id3,p&&p1&&p3&&p13&&r&&r3&&r1&&color&&fullscreen&&fullscreen3);
     if(play&&(!r||!r3||!r1||!color))dlss_sr_play_disable("resize_colorspace_hook_unavailable");
     log_msg("DXGI TRACE_INSTALL chain=%p chain3=%p present=%d present1=%d resize=%d present3=%d present13=%d resize3=%d resize1=%d color=%d noRetainedRefs=1 qpc=%lld",
         (void *)sc,(void *)id3,p,p1,r,p3,p13,r3,r1,color,azvis_qpc());

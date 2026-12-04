@@ -107,6 +107,10 @@ static void preview_init(void) {
     azpv_direct_enabled=azvis_owned_session&&azsl_d61_env(L"FH2_DIRECT_SR_OUTPUT");
     azpv_replace_final=azvis_owned_session&&azsl_d61_env(L"FH2_REPLACE_NATIVE_FINAL");
     azpv_replace_postfx=azvis_owned_session&&azsl_d61_env(L"FH2_REPLACE_NATIVE_POSTFX");
+    if(azp_native_sr()&&azpv_replace_postfx){
+        azpv_replace_postfx=0;
+        log_msg("SR NATIVE_OPTION_BLOCK option=ReplaceNativePostFX reason=downstream_native_final_not_proven");
+    }
     azpv_timing=azvis_owned_session&&azsl_d61_env(L"FH2_GPU_TIMING");
     UINT wait_ms=0;
     if(azt_env_uint("AZIMUTH_DEBUG_PRODUCER_WAIT_MS",&wait_ms)&&wait_ms<=12)azpv_producer_wait_ms=wait_ms;
@@ -619,6 +623,13 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                     if(a&&a->res){input=a->res;input_id=a->life?a->life->identity:0;++found;}
                 }
             if(found!=1)missing|=64u;
+            if(azp_native_sr()&&!missing&&!small_aux&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)){
+                int native_target=azn_note_direct(identity,target_id,resolve);
+                static volatile LONG native_rows;
+                if(InterlockedIncrement(&native_rows)<=32)
+                    log_msg("SR NATIVE_FINAL_TARGET resolve=%llu target=%p lifetime=%llu size=%llux%u outputReady=%d matched=%d displayVerified=0",resolve,(void *)identity,target_id,(unsigned long long)t->desc.Width,t->desc.Height,azn_output_ready(),native_target);
+                if(!native_target)missing|=128u;
+            }
             if(!missing){target=t->res;ID3D12Resource_AddRef(target);}
             if(!small_aux&&hash==0x577d52ef&&(azrp_profile.wide||azvis_hdr)&&azrp_sr_enabled)hdr=azhdr_inspect(cl,s,resolve,identity);
         }
@@ -756,7 +767,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
         if(bit==4)g->closed=1;
         if(g->visible.enabled&&bit==4){
             if(capture)g->requested_mask|=1536u;
-            if(hash==0x577d52ef&&azvis_hdr&&chain&&!missing&&target){
+            if(hash==0x577d52ef&&azvis_hdr&&chain&&!missing&&target&&azn_target_ok((uintptr_t)target,target_id)){
                 AzpvBatch *batch=preview_batch(i,cl,s->trace_recording_id);
                 ID3D12DescriptorHeap **live_heap=i<AZPV_GROUPS?NULL:&azpv_hdr_heaps[i-AZPV_GROUPS];
                 int timed=preview_timing_begin(batch,2);
@@ -780,7 +791,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                         log_msg("VISIBLE HDR_SKIP resolve=%llu reason=final_readback",resolve);
                 }
             }else if(hash==0x577d52ef)log_msg("VISIBLE SKIP resolve=%llu stage=final reason=hdr_mode_or_draw_gate missing=0x%x chain=%d",resolve,missing,chain);
-            else if(hash==0xa93721c4&&!azvis_hdr&&chain&&!missing&&target&&g->visible.pre_ready&&g->visible.composite_ready&&
+            else if(hash==0xa93721c4&&!azvis_hdr&&chain&&!missing&&target&&azn_target_ok((uintptr_t)target,target_id)&&g->visible.pre_ready&&g->visible.composite_ready&&
                g->visible.list==cl&&g->visible.recording==s->trace_recording_id){
                 AzpvBatch *batch=preview_batch(i,cl,s->trace_recording_id);
                 int timed=preview_timing_begin(batch,2);
