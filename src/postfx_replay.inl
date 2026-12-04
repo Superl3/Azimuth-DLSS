@@ -147,7 +147,7 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
     for(unsigned i=0;i<AZRP_MAX;++i)if(azrp_psos[i].original==s->pso){variant=azrp_psos[i].variant;blur_variant=azrp_psos[i].blur;break;}
     ReleaseSRWLockShared(&azrp_lock);
     int fg_request=-1;
-    if(bindings&&azrp_blur_mode==AZBLUR_AUTO&&azsl_managed_chain&&azsl_blur_fg_requested)fg_request=azsl_blur_fg_requested();
+    if(bindings&&azrp_blur_mode==AZBLUR_AUTO)fg_request=azsl_fg_requested_for_blur();
     int fg_known=fg_request==0||fg_request==1;
     int bypass=InterlockedCompareExchange(&azrp_blur_bypass,0,0)!=0;
     unsigned desired=bindings&&!bypass?azblur_effective(azrp_blur_mode,fg_known,fg_request==1):AZBLUR_NATIVE;

@@ -61,7 +61,7 @@ static void visible_init(void){
     if(requested)log_msg("VISIBLE CONFIG enabled=%d durationMs=%u mode=native_hud_region_retention sdr=%d hdr=%d hdrLive=%d presentVerified=0 swapchainRefs=0",azvis_enabled,azvis_ms,!azvis_hdr,azvis_hdr,azvis_hdr_live);
     if(azvis_owned_session)log_msg("VISIBLE OWNED_SESSION_CONFIG duration=process capture=0");
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_FG_INPUT",b,sizeof(b));
-    azvis_fg_probe=azvis_enabled&&!dlss_sr_play_mode()&&n==1&&b[0]=='1';
+    azvis_fg_probe=azvis_enabled&&!azp_native_sr()&&!dlss_sr_play_mode()&&n==1&&b[0]=='1';
     if(azvis_fg_probe)log_msg("FG INPUT_CONFIG groups=2 captureOnly=1 nativePresentUnchanged=1");
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_MARKER",b,sizeof(b));
     azvis_marker=azvis_enabled&&n==1&&b[0]=='1';

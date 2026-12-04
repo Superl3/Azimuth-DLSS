@@ -17,7 +17,7 @@ typedef struct {
 static AzfgChain azfg_chain[AZFG_CHAINS];
 
 static void fg_trace_init(void) {
-    if(dlss_sr_play_mode())return;
+    if(dlss_sr_play_mode()||azp_native_sr())return;
     char yes[8];
     DWORD n=GetEnvironmentVariableA("AZIMUTH_FG_TRACE",yes,sizeof(yes));
     if (!dlss_sr_debug_mode() && (!dlss_sr_trace_only() || n!=1 || yes[0]!='1')) return;
@@ -30,11 +30,11 @@ static void fg_trace_init(void) {
 }
 static void fg_trace_swapchain(IDXGISwapChain1 *sc,IUnknown *device,AzfgChain *snapshot) {
     if(snapshot)memset(snapshot,0,sizeof(*snapshot));
-    if (!azfg_trace || !sc) return;
+    if ((!azfg_trace && !(azp_native_sr()&&snapshot)) || !sc) return;
     DXGI_SWAP_CHAIN_DESC1 d;
     memset(&d,0,sizeof(d));
     if (FAILED(sc->lpVtbl->GetDesc1(sc,&d))) {
-        log_msg("FG TRACE swapchain desc unavailable");
+        log_msg("%s swapchain desc unavailable",azp_native_sr()?"NATIVE OUTPUT":"FG TRACE");
         return;
     }
     AzfgChain v;
@@ -55,6 +55,7 @@ static void fg_trace_swapchain(IDXGISwapChain1 *sc,IUnknown *device,AzfgChain *s
         }
     }
     if(snapshot)*snapshot=v;
+    if(!azfg_trace)return;
     AcquireSRWLockExclusive(&azt_lock);
     unsigned slot=azfg_chains;
     for (unsigned i=0;i<azfg_chains;++i) if (azfg_chain[i].chain==v.chain) {slot=i;break;}

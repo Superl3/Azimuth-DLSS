@@ -24,6 +24,31 @@ Default status and blur keys are disabled. Input thread never calls SDK.
 
 azimuth_owned_play.ini [Play]: Enabled=0, HDR=1, Multiplier=2, FrameGeneration=0
 in the shipped template. A missing FrameGeneration retains legacy ON behavior.
+
+**PresentationMode (startup only):**
+- ManagedFG (default, including older INIs): existing Streamline-managed chain,
+  even if FrameGeneration=0. F10 and multiplier requests retain runtime behavior.
+- NativeSR (experimental): no Streamline sidecar/interposer dependency or FG
+  camera/core/final/SDK dispatch by this proxy. FrameGeneration is ignored.
+  F11 and configured F7 remain independent; F10 and multiplier requests log
+  restartRequired. FGStatus reports SR epoch and native output state.
+
+NativeSR does not change the game's creation/resize parameters. It accepts the
+known FH2 three-buffer RGB10 flip-discard windowed candidate only after a
+successful non-test Present, explicit matching SetColorSpace1 (PQ for HDR,
+P709 for SDR), actual 3840x1600 dimensions and matching live buffer descriptors.
+Final must independently match a live backbuffer and its lifetime identity.
+Prior direct-target evidence only admits producer work; it never bypasses
+the current exact Final/recording/input gates. NGX and MV replay suspend after
+warmup if no recent direct Final exists; fresh direct evidence permits retry.
+Resize/fullscreen/color changes after proof block SR output until restart.
+No native output or displayed-FPS claim is made for a 2592x1080 actual chain,
+unknown colorspace, or unverified intermediate/copy path. Use TransitionTrace=1
+for a short capture of the actual native Present calls and Final-to-output
+edges, and inspect SR NATIVE_CHAIN/OUTPUT/BUFFER/FINAL_TARGET rows.
+PerformanceProfile and overrides remain; ReplaceNativePostFX is explicitly
+blocked in NativeSR pending a current-frame downstream Final proof. It stays
+unchanged in ManagedFG. Other profile optimizations remain available.
 Enable only for 2592x1080 -> 3840x1600 Quality/HUD Delta/no jitter. Explicit
 Multiplier=3 for the existing test baseline. TransitionTrace=1 for short tests;
 LockTrace=0 and MotionGapTrace=0 normally; enable MotionGapTrace=1 for bounded CPU observations. All trace options off selects compact informational logging.
