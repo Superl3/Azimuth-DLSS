@@ -1,0 +1,312 @@
+{
+  "R01-trace": {
+    "log_bytes": 99375,
+    "log_sha256": "f5c357f4afd03a2a6c4a28cbfb5a2d6dd0ffd01a31f0f563da3c498928a5b4e1",
+    "trace_only": 1,
+    "trace_scene_sizes": {
+      "3840x1600,26,0": 64
+    },
+    "native_velocity_sizes": {
+      "1920x800,34": 64
+    },
+    "observed_swapchain_sizes": {
+      "3840x1600": 2
+    },
+    "resize_requests": {},
+    "resize_results": {},
+    "colorspace": {
+      "0,00000000": 1,
+      "12,00000000": 1
+    },
+    "ngx_success_cpu_api_samples": 0,
+    "ngx_input_samples": {},
+    "sr_input_dimensions": {},
+    "producer_sample_fields": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {},
+    "producer_consumer_submit_queue_comparison": {},
+    "producer_not_ready": 0,
+    "producer_not_ready_distinct_resolves": 0,
+    "first_losses": [],
+    "live_recovery_count": 0,
+    "final_candidate_routed": {},
+    "final_gpu_complete": 0,
+    "native_output": [],
+    "native_final_samples": {},
+    "native_backbuffer_lifetimes": [],
+    "native_final_lifetimes": [],
+    "qualified_buffer_pointer_overlap_count": 0,
+    "observed_present_buffer_pointer_overlap_count": 0,
+    "present_begin_samples": {},
+    "present_end_hr": {},
+    "pool_last": [],
+    "mod_streamline_sidecar_loaded": false,
+    "streamline_interposer_loaded": false,
+    "reshade_child_proxy_loaded": false,
+    "renodx_addons_loaded": false,
+    "freeze_reader": null
+  },
+  "R02-trace": {
+    "log_bytes": 81428,
+    "log_sha256": "2341b60e5a2e3f064b8bf9fccc2c3d0dc94300e73724d4890146ba886d638e24",
+    "trace_only": 1,
+    "trace_scene_sizes": {
+      "2592x1080,26,0": 64
+    },
+    "native_velocity_sizes": {
+      "1296x540,34": 64
+    },
+    "observed_swapchain_sizes": {
+      "3840x1600": 1,
+      "2592x1080": 1
+    },
+    "resize_requests": {
+      "3840x1600": 1
+    },
+    "resize_results": {
+      "00000000": 1
+    },
+    "colorspace": {
+      "0,00000000": 1,
+      "12,00000000": 2
+    },
+    "ngx_success_cpu_api_samples": 0,
+    "ngx_input_samples": {},
+    "sr_input_dimensions": {},
+    "producer_sample_fields": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {},
+    "producer_consumer_submit_queue_comparison": {},
+    "producer_not_ready": 0,
+    "producer_not_ready_distinct_resolves": 0,
+    "first_losses": [],
+    "live_recovery_count": 0,
+    "final_candidate_routed": {},
+    "final_gpu_complete": 0,
+    "native_output": [],
+    "native_final_samples": {},
+    "native_backbuffer_lifetimes": [],
+    "native_final_lifetimes": [],
+    "qualified_buffer_pointer_overlap_count": 0,
+    "observed_present_buffer_pointer_overlap_count": 0,
+    "present_begin_samples": {},
+    "present_end_hr": {},
+    "pool_last": [],
+    "mod_streamline_sidecar_loaded": false,
+    "streamline_interposer_loaded": false,
+    "reshade_child_proxy_loaded": false,
+    "renodx_addons_loaded": false,
+    "freeze_reader": null
+  },
+  "R04-direct": {
+    "log_bytes": 25573702,
+    "log_sha256": "43cc9141e8689a4120fd9195306138b7400a3f7b018096a4de2774a210a8e662",
+    "trace_only": 0,
+    "trace_scene_sizes": {},
+    "native_velocity_sizes": {},
+    "observed_swapchain_sizes": {
+      "3840x1600": 1,
+      "2592x1080": 1
+    },
+    "resize_requests": {
+      "3840x1600": 2
+    },
+    "resize_results": {
+      "00000000": 2
+    },
+    "colorspace": {
+      "0,00000000": 1,
+      "12,00000000": 4
+    },
+    "ngx_success_cpu_api_samples": 12,
+    "ngx_input_samples": {
+      "2592x1080,3840x1600,1,1": 16
+    },
+    "sr_input_dimensions": {
+      "2592x1080,2592x1080,2592x1080,2592x1080,3840x1600": 12
+    },
+    "producer_sample_fields": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {
+      "2,0,0,0,0,1,0": 5921
+    },
+    "producer_consumer_submit_queue_comparison": {
+      "consumer_submit_same_queue": 5921
+    },
+    "producer_not_ready": 5921,
+    "producer_not_ready_distinct_resolves": 5921,
+    "first_losses": [
+      {
+        "resolve": "447",
+        "reason": "producer",
+        "producerRecording": "5023",
+        "preRecording": "5025",
+        "finalRecording": "5025",
+        "producerState": "2",
+        "producerCurrent": "0",
+        "finalMissing": "0x0"
+      }
+    ],
+    "live_recovery_count": 0,
+    "final_candidate_routed": {
+      "0": 5921
+    },
+    "final_gpu_complete": 0,
+    "native_output": [],
+    "native_final_samples": {},
+    "native_backbuffer_lifetimes": [],
+    "native_final_lifetimes": [],
+    "qualified_buffer_pointer_overlap_count": 0,
+    "observed_present_buffer_pointer_overlap_count": 0,
+    "present_begin_samples": {},
+    "present_end_hr": {},
+    "pool_last": [
+      {
+        "directAlloc": "1",
+        "directReuse": "5614",
+        "directRecorded": "5615",
+        "fenceReuse": "11227",
+        "postfxReuse": "0"
+      }
+    ],
+    "mod_streamline_sidecar_loaded": true,
+    "streamline_interposer_loaded": true,
+    "reshade_child_proxy_loaded": false,
+    "renodx_addons_loaded": false,
+    "freeze_reader": {
+      "begun": 2210391,
+      "completed_reservations": 2210391,
+      "dropped": 0,
+      "unstable_rows": 0,
+      "outstanding_count": 0
+    }
+  },
+  "R07-direct": {
+    "log_bytes": 11064346,
+    "log_sha256": "e9911b875d438bd3a01839e564e80c23ea009326a5d608b2cde853b60fcbe3f0",
+    "trace_only": 0,
+    "trace_scene_sizes": {},
+    "native_velocity_sizes": {},
+    "observed_swapchain_sizes": {
+      "3840x1600": 1,
+      "2592x1080": 1
+    },
+    "resize_requests": {
+      "3840x1600": 1
+    },
+    "resize_results": {
+      "00000000": 1
+    },
+    "colorspace": {
+      "0,00000000": 1,
+      "12,00000000": 2
+    },
+    "ngx_success_cpu_api_samples": 12,
+    "ngx_input_samples": {
+      "2592x1080,3840x1600,1,1": 16
+    },
+    "sr_input_dimensions": {
+      "2592x1080,2592x1080,2592x1080,2592x1080,3840x1600": 12
+    },
+    "producer_sample_fields": [
+      "state",
+      "current",
+      "completed",
+      "ready",
+      "gpuDeferred",
+      "sameList",
+      "waitAttempted"
+    ],
+    "producer_samples": {},
+    "producer_consumer_submit_queue_comparison": {},
+    "producer_not_ready": 0,
+    "producer_not_ready_distinct_resolves": 0,
+    "first_losses": [
+      {
+        "resolve": "459",
+        "reason": "no_group",
+        "targetId": "113",
+        "finalMissing": "0x80"
+      }
+    ],
+    "live_recovery_count": 0,
+    "final_candidate_routed": {
+      "0": 6266
+    },
+    "final_gpu_complete": 0,
+    "native_output": [
+      {
+        "generation": "4",
+        "accepted": "1",
+        "size": "3840x1600",
+        "format": "24",
+        "buffers": "3",
+        "colorKnown": "1",
+        "color": "12",
+        "displayVerified": "0",
+        "retainedRefs": "0"
+      }
+    ],
+    "native_final_samples": {
+      "3840x1600,1,0": 32
+    },
+    "native_backbuffer_lifetimes": [
+      "116",
+      "118",
+      "119"
+    ],
+    "native_final_lifetimes": [
+      "113",
+      "115"
+    ],
+    "qualified_buffer_pointer_overlap_count": 0,
+    "observed_present_buffer_pointer_overlap_count": 0,
+    "present_begin_samples": {
+      "3840x1600,24,1,3,0": 6265
+    },
+    "present_end_hr": {
+      "00000000": 6265
+    },
+    "pool_last": [
+      {
+        "directAlloc": "0",
+        "directReuse": "0",
+        "directRecorded": "0",
+        "fenceReuse": "0",
+        "postfxReuse": "0"
+      }
+    ],
+    "mod_streamline_sidecar_loaded": false,
+    "streamline_interposer_loaded": false,
+    "reshade_child_proxy_loaded": false,
+    "renodx_addons_loaded": false,
+    "freeze_reader": {
+      "begun": 1034012,
+      "completed_reservations": 1034012,
+      "dropped": 0,
+      "unstable_rows": 0,
+      "outstanding_count": 0
+    }
+  }
+}
