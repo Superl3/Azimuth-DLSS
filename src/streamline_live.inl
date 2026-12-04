@@ -1,6 +1,39 @@
 /* Explicit FH2 Streamline managed-chain opt-in. The SDK stays in an
    independently compiled MSVC sidecar; the normal ReShade proxy is untouched.
    Borrowed chain identity only; no permanent swapchain/backbuffer refs. */
+#include "native_sr_policy.h"
+static AzPresentationMode azp_mode=AZP_LEGACY;
+static int azp_hdr;
+static int azp_native_sr(void){return azp_mode==AZP_NATIVE_SR;}
+/* Native output proof is independent of SR request/epoch. Values only; no
+   retained COM references. Never call COM or acquire azt_lock under azn_lock. */
+static SRWLOCK azn_lock=SRWLOCK_INIT;
+static AzNativeOutput azn_output;
+static volatile LONG azn_ready,azn_probe_pending;
+static volatile LONG64 azn_last_direct_resolve;
+static int azn_output_ready(void){return !azp_native_sr()||InterlockedCompareExchange(&azn_ready,0,0)!=0;}
+static void azn_publish_locked(void){
+    if(!azn_output.ready||azn_output.blocked)InterlockedExchange64(&azn_last_direct_resolve,0);
+    InterlockedExchange(&azn_ready,azn_output.ready&&!azn_output.blocked);
+    InterlockedExchange(&azn_probe_pending,aznp_probe_needed(&azn_output));
+}
+static int azn_target_ok(uintptr_t target,uint64_t lifetime){
+    if(!azp_native_sr())return 1;
+    if(!azn_output_ready())return 0;
+    AcquireSRWLockShared(&azn_lock);
+    int ok=aznp_target(&azn_output,target,lifetime);
+    ReleaseSRWLockShared(&azn_lock);return ok;
+}
+/* Called at the exact native Final observation, including when NGX was
+   skipped. This is a work-admission hint only, never a routing proof. */
+static int azn_note_direct(uintptr_t target,uint64_t lifetime,uint64_t resolve){
+    if(!azn_output_ready())return 0;
+    AcquireSRWLockExclusive(&azn_lock);
+    int ok=aznp_target(&azn_output,target,lifetime);
+    if(ok&&resolve>(uint64_t)InterlockedCompareExchange64(&azn_last_direct_resolve,0,0))
+        InterlockedExchange64(&azn_last_direct_resolve,(LONG64)resolve);
+    ReleaseSRWLockExclusive(&azn_lock);return ok;
+}
 typedef HRESULT (__cdecl *AzslCreate)(IDXGIFactory2 *,IUnknown *,HWND,const DXGI_SWAP_CHAIN_DESC1 *,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *,IDXGIOutput *,IDXGISwapChain1 **);
 static _Thread_local int azsl_in_factory;
@@ -23,8 +56,10 @@ static int (__cdecl *azsl_wants_final)(uint64_t);
 static void (__cdecl *azsl_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t);
 static void (__cdecl *azsl_final_with_blur)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t,unsigned);
 static void azsl_final_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording,unsigned blur){
+    AzftEntry *call=azft_begin(AZFT_SDK_FINAL,target,cl,NULL,blur,recording,resolve,(uintptr_t)hudless);
     if(azsl_final_with_blur)azsl_final_with_blur(cl,target,hudless,resolve,recording,blur);
     else if(blur==1000&&azsl_final)azsl_final(cl,target,hudless,resolve,recording);
+    azft_end(call,S_OK);
 }
 static void (__cdecl *azsl_observe_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,uint64_t,uint64_t,int,unsigned);
 static int (__cdecl *azsl_before)(IDXGISwapChain1 *,UINT,uint64_t);
@@ -39,21 +74,27 @@ static int azsl_d61_active_trace(void){
     return n&&n<ARRAYSIZE(path)&&GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
 }
 static int azsl_requested(void){
+    if(!azp_managed_allowed(azp_mode))return 0;
     wchar_t path[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_CHAIN_PROBE",path,ARRAYSIZE(path));
     return n&&n<ARRAYSIZE(path);
 }
 static int azsl_lean_fg;
 static int azsl_fg_work_requested(void){
-    return !azsl_lean_fg||!azsl_blur_fg_requested||azsl_blur_fg_requested()!=0;
+    return azp_managed_allowed(azp_mode)&&(!azsl_lean_fg||!azsl_blur_fg_requested||azsl_blur_fg_requested()!=0);
 }
-static int azsl_live_available(void){return azsl_managed_chain&&InterlockedCompareExchange(&azsl_profile_ready,0,0);}
+static int azsl_live_available(void){return azp_managed_allowed(azp_mode)&&azsl_managed_chain&&InterlockedCompareExchange(&azsl_profile_ready,0,0);}
+static int azsl_fg_requested_for_blur(void){
+    return azp_native_sr()?0:azsl_managed_chain&&azsl_blur_fg_requested?azsl_blur_fg_requested():-1;
+}
 static void azsl_update_ready(void){InterlockedExchange(&azsl_profile_ready,azsl_ready&&azsl_ready());}
 static void azsl_note_gameplay_ready(void){
     InterlockedExchange(&azsl_gameplay_ready,1);
-    if(azsl_set_gameplay_ready)azsl_set_gameplay_ready();
+    if(azp_native_sr())log_msg("SR NATIVE_GAMEPLAY_READY");
+    else if(azsl_set_gameplay_ready)azsl_set_gameplay_ready();
 }
 static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,const DXGI_SWAP_CHAIN_DESC1 *desc,
                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen,IDXGIOutput *output,IDXGISwapChain1 **chain,HRESULT *result){
+    if(!azp_managed_allowed(azp_mode))return 0;
     if(!desc||!queue||!hwnd||!chain||desc->Width!=2592||desc->Height!=1080||desc->BufferCount!=3||
        desc->Format!=DXGI_FORMAT_R10G10B10A2_UNORM||desc->SwapEffect!=DXGI_SWAP_EFFECT_FLIP_DISCARD||
        (fullscreen&&!fullscreen->Windowed))return 0;
@@ -73,6 +114,12 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_request_status,"azslRequestStatus");
     AZSL_LOAD(azsl_blur_fg_requested,"azslBlurFGRequested");
     AZSL_LOAD(azsl_final_with_blur,"azslFinalWithBlur");
+    if(azft_enabled()){
+        void (__cdecl *set_trace)(AzftBegin,AzftEnd)=NULL;
+        AZSL_LOAD(set_trace,"azslSetBoundaryTrace");
+        if(set_trace)set_trace(azft_bridge_begin,azft_bridge_end);
+        else log_msg("FREEZE NATIVE_TRACE_UNAVAILABLE reason=sidecar_export");
+    }
     azsl_lean_fg=azsl_d61_env(L"FH2_LEAN_FG");
 #undef AZSL_LOAD
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){

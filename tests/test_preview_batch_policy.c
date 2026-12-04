@@ -80,7 +80,37 @@ int main(void) {
     azpv_on_submit(&repeat,1,1);azpv_on_submit(&repeat,1,1);azpv_on_reset(&repeat);
     assert(repeat.state==PV_FAILED&&!azpv_can_map(repeat,1));
     AzpvBatchLife abandoned={PV_RECORDED,1};azpv_on_reset(&abandoned);
-    assert(abandoned.state==PV_FAILED);
+    assert(abandoned.state==PV_ABANDONED);
+    assert(azpv_can_retire(abandoned,0)&&!azpv_can_cache(abandoned,0));
+    assert(!azpv_source_ready(abandoned,5,6,1,1));
+    assert(!azpv_can_retire((AzpvBatchLife){PV_FAILED,0},1));
+    assert(!azpv_can_retire((AzpvBatchLife){PV_SUBMITTING,0},1));
+    assert(!azpv_can_retire((AzpvBatchLife){PV_SUBMITTED,0},UINT64_MAX));
+    assert(azpv_next_fence_value(0)==1&&azpv_next_fence_value(99)==100);
+    assert(!azpv_next_fence_value(UINT64_MAX-1)&&!azpv_next_fence_value(UINT64_MAX));
+    assert(azpv_dependency_recovery(1,2,1,0)==PV_DEP_RETRY);
+    assert(azpv_dependency_recovery(1,2,1,1)==PV_DEP_FATAL);
+    assert(azpv_dependency_recovery(2,2,1,1)==PV_DEP_READY);
+    assert(azpv_dependency_recovery(UINT64_MAX,2,1,1)==PV_DEP_REMOVED);
+    assert(azpv_dependency_recovery(2,2,0,0)==PV_DEP_REMOVED);
+    assert(azpv_dependency_recovery(100,0,1,0)==PV_DEP_FATAL);
+    /* Reset may finish while Execute/Signal is outside the metadata lock.
+       It cannot retire a SUBMITTING slot or falsely mark it abandoned. */
+    AzpvBatchLife pending={PV_RECORDED,1};
+    assert(azpv_begin_submit(&pending,1));
+    azpv_on_reset(&pending);
+    assert(pending.state==PV_SUBMITTING&&!pending.current&&!azpv_can_retire(pending,1));
+    azpv_finish_submit(&pending,1);
+    assert(azpv_can_cache(pending,1));
+    AzpvBatchLife overlapping={PV_RECORDED,1};
+    assert(azpv_begin_submit(&overlapping,1));
+    assert(!azpv_begin_submit(&overlapping,1));
+    azpv_finish_submit(&overlapping,1);azpv_on_reset(&overlapping);
+    assert(overlapping.state==PV_FAILED&&!azpv_can_retire(overlapping,1));
+    AzpvBatchLife failed_signal={PV_RECORDED,1};
+    assert(azpv_begin_submit(&failed_signal,1));azpv_on_reset(&failed_signal);
+    azpv_finish_submit(&failed_signal,0);
+    assert(failed_signal.state==PV_FAILED&&!azpv_can_retire(failed_signal,1));
     AzpvBatchLife signal={PV_RECORDED,1};azpv_on_submit(&signal,1,0);
     assert(signal.state==PV_FAILED);
     AzpvBatchLife multiple={PV_RECORDED,1};azpv_on_submit(&multiple,2,1);

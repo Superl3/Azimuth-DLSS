@@ -62,20 +62,28 @@ static void azhk_poll(void){
         if(fired[HK_SR]&&!dlss_sr_trace_only()&&!dlss_sr_preview_mode())dlss_toggle();
         if(fired[HK_DEBUG]&&dlss_sr_debug_mode())debug_trace_toggle();
     }
-    if(!dlss_owned_runtime_supported()||!azvis_owned_session||!azsl_managed_chain||!azsl_request_runtime)return;
+    if(!dlss_owned_runtime_supported()||!azvis_owned_session)return;
+    const int native=azp_native_sr();
+    const int managed=!native&&azsl_managed_chain&&azsl_request_runtime;
+    if(!native&&!managed)return;
     const int ready=InterlockedCompareExchange(&azvis_trace_active,0,0)!=0;
     const unsigned ids[]={HK_SR,HK_FG,HK_MULT,HK_BLUR,HK_STATUS};
     for(unsigned j=0;j<ARRAYSIZE(ids);++j){
         unsigned i=ids[j];if(!fired[i])continue;
+        if(native&&(i==HK_FG||i==HK_MULT)){
+            log_msg("HOTKEY IGNORED action=%u reason=native_sr_requires_ManagedFG restartRequired=1",j+1);
+            continue;
+        }
         if(!ready){log_msg("HOTKEY IGNORED action=%u reason=initial_scene_not_ready",j+1);continue;}
         if(i==HK_BLUR){
             int mode=azrp_request_blur_toggle();
             log_msg("SR BLUR_HOTKEY action=%s key=%u qpc=%lld",mode==1?"configured":mode==2?"native":"ignored_no_configured_variant",azhk_keys[i].key,azvis_qpc());
         }else if(i==HK_STATUS){
-            if(azsl_request_status)azsl_request_status();
+            if(managed&&azsl_request_status)azsl_request_status();
+            else log_msg("SR STATUS mode=NativeSR srEpochActive=%d srEpoch=%lu outputReady=%d directResolve=%llu fgAvailable=0",dlss_owned_sr_active(),dlss_owned_sr_epoch(),azn_output_ready(),(unsigned long long)InterlockedCompareExchange64(&azn_last_direct_resolve,0,0));
         }else{
             if(i==HK_SR)dlss_owned_request_sr();
-            azsl_request_runtime(j+1); /* atomic mailbox only */
+            if(managed)azsl_request_runtime(j+1); /* atomic mailbox only */
             log_msg("HOTKEY REQUEST action=%u key=%u qpc=%lld",j+1,azhk_keys[i].key,azvis_qpc());
         }
     }

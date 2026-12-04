@@ -24,11 +24,37 @@ Default status and blur keys are disabled. Input thread never calls SDK.
 
 azimuth_owned_play.ini [Play]: Enabled=0, HDR=1, Multiplier=2, FrameGeneration=0
 in the shipped template. A missing FrameGeneration retains legacy ON behavior.
+
+**PresentationMode (startup only):**
+- ManagedFG (default, including older INIs): existing Streamline-managed chain,
+  even if FrameGeneration=0. F10 and multiplier requests retain runtime behavior.
+- NativeSR (experimental): no Streamline sidecar/interposer dependency or FG
+  camera/core/final/SDK dispatch by this proxy. FrameGeneration is ignored.
+  F11 and configured F7 remain independent; F10 and multiplier requests log
+  restartRequired. FGStatus reports SR epoch and native output state.
+
+NativeSR does not change the game's creation/resize parameters. It accepts the
+known FH2 three-buffer RGB10 flip-discard windowed candidate only after a
+successful non-test Present, explicit matching SetColorSpace1 (PQ for HDR,
+P709 for SDR), actual 3840x1600 dimensions and matching live buffer descriptors.
+Final must independently match a live backbuffer and its lifetime identity.
+Prior direct-target evidence only admits producer work; it never bypasses
+the current exact Final/recording/input gates. NGX and MV replay suspend after
+warmup if no recent direct Final exists; fresh direct evidence permits retry.
+Resize/fullscreen/color changes after proof block SR output until restart.
+No native output or displayed-FPS claim is made for a 2592x1080 actual chain,
+unknown colorspace, or unverified intermediate/copy path. Use TransitionTrace=1
+for a short capture of the actual native Present calls and Final-to-output
+edges, and inspect SR NATIVE_CHAIN/OUTPUT/BUFFER/FINAL_TARGET rows.
+PerformanceProfile and overrides remain; ReplaceNativePostFX is explicitly
+blocked in NativeSR pending a current-frame downstream Final proof. In ManagedFG
+it requires explicit ReplaceNativePostFX=1, even for profile 2. Other profile
+optimizations remain available. This prevents an implicit non-native fallback.
 Enable only for 2592x1080 -> 3840x1600 Quality/HUD Delta/no jitter. Explicit
 Multiplier=3 for the existing test baseline. TransitionTrace=1 for short tests;
 LockTrace=0 and MotionGapTrace=0 normally; enable MotionGapTrace=1 for bounded CPU observations. All trace options off selects compact informational logging.
 [Quality] SRPreset=default, SRLodBias=off, MotionBlurScale=1 (baseline).
-PerformanceProfile=0 retains baseline replay with compact logging and retired snapshot reuse. PerformanceProfile=1 enables direct HDR, resource pools, direct SR output, lean FG, HUD precompute and exact native Final replacement. PerformanceProfile=2 additionally enables experimental native PostFX substitution. Individual flags override profile defaults; remove old explicit overrides for profile-only testing. GPUTiming=1 in [Play] samples GPU stage intervals. Restart required. See FH2_SR_COST_AUDIT.md for limitations.
+PerformanceProfile=0 retains baseline replay with compact logging and retired snapshot reuse. PerformanceProfile=1 enables direct HDR, resource pools, direct SR output, lean FG, HUD precompute and exact native Final replacement. PerformanceProfile=2 retains the profile 1 optimizations; experimental native PostFX substitution requires explicit ReplaceNativePostFX=1. Individual flags override profile defaults; remove old explicit overrides for profile-only testing. GPUTiming=1 in [Play] samples GPU stage intervals. Restart required. See FH2_SR_COST_AUDIT.md for limitations.
 Scale 0, .25, .33, .5, .75, 1 or auto as documented in FH2_RACE_MOTION_TRACE.md
 (use leading zero for decimals). Scale 0 is a private sampled XY experiment,
 not a guarantee of all blur removal. Test separately from LOD/preset.
@@ -37,3 +63,40 @@ F7 requires ToggleBlur=F7 or legacy KeyBlur=118 and nonbaseline blur strength.
 
 azimuth_sr.ini: standalone SR only; see SR_PLAY.md and SR_PROFILES.md.
 Runtime jitter combined with FG remains unverified and disabled.
+
+### D visual-quality experiments (startup only)
+
+All options below default to 0 independently of PerformanceProfile; F7/F10/F11
+are unchanged. In E, ProducerGPUWait=0 is the safe owned default: a consumer
+requiring an unfinished cross-recording producer is rejected before it is recorded.
+Explicit ProducerGPUWait=1 is diagnostic-only, with B's bounded recovery and
+fail-stop on a live device when already-recorded reads cannot be rolled back.
+
+- `MotionBlurExactOff=1`: with `MotionBlurScale=0` only, try skipping the
+  exact private SR PostFX velocity branch. Native PSO, MV and all resource
+  bindings remain unchanged; existing FG history protection and F7 bypass
+  still apply. If exact hash/state/bytecode/velocity/history gates fail, the
+  baseline SR PostFX shader is used. The artistic no-blur path is not the
+  same as zero-attenuated velocity; neither disables unrelated effects.
+  Restart to change the option; live visual validation still required.
+- `HUDDeltaFastPath=1`: only active on the existing LeanHDR HUD Delta
+  precompute path. Skip reading native post alpha if estimated overlay alpha
+  is not positive. Preserve RGB calculation and original alpha selection.
+  Intended mathematical equivalence; GPU/compiler parity and speed unverified.
+- `HUDPrecomputeFP16=1`: request R16G16B16A16_FLOAT for the private overlay
+  (RTV, SRV, PSO and startup-only pool format agree). Fall back to FP32 if
+  format support is missing. Per-surface logical size 21.36 MiB vs 42.71 MiB
+  at 2592x1080. Reduced precision can change a quantized output code; test
+  HUD edges and HDR before using. No actual UI alpha is recovered.
+- `PostFXAreaDownsample=1`: requires ReplaceNativePostFX=1. Integrates the
+  bounded source pixel footprint in existing encoded PostFX domain, instead
+  of point-centered bilinear. May reduce resampling aliasing but costs extra
+  taps/integer math; no claim of faster rendering. No change to SR/FG MV,
+  HDR Final/LUT/exposure, or later HUD blend draws. Profile 2 still cannot
+  restore exact native PostFX after a subsequent Final routing failure.
+- `[Play] ShaderDisasm=1`: opt-in local selected shader disassembly in the
+  game directory, even in owned startup. Do not publish proprietary shader
+  contents. Keep off for timing runs.
+
+For A/B: change only one setting per restart; start with NR and FG OFF.
+Keep existing LOD off/default preset/no-jitter baseline. See D-FINAL.md.
