@@ -1,4 +1,5 @@
 /* Additional opt-in vtable interceptors; included after sr_route.inl. */
+static HRESULT(STDMETHODCALLTYPE *real_CreateCommandSignature)(ID3D12Device *,const D3D12_COMMAND_SIGNATURE_DESC *,ID3D12RootSignature *,REFIID,void **);
 static HRESULT(STDMETHODCALLTYPE *real_CreateCommandQueue)(ID3D12Device *,const D3D12_COMMAND_QUEUE_DESC *,REFIID,void **);
 static HRESULT(STDMETHODCALLTYPE *real_CreateRootSignature)(ID3D12Device *,UINT,const void *,SIZE_T,REFIID,void **);
 static void(STDMETHODCALLTYPE *real_CopyDescriptors)(ID3D12Device *,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE *,const UINT *,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE *,const UINT *,D3D12_DESCRIPTOR_HEAP_TYPE);
@@ -17,6 +18,30 @@ static void(STDMETHODCALLTYPE *real_IASetPrimitiveTopology)(ID3D12GraphicsComman
 static void(STDMETHODCALLTYPE *real_SetPredication)(ID3D12GraphicsCommandList *,ID3D12Resource *,UINT64,D3D12_PREDICATION_OP);
 static void(STDMETHODCALLTYPE *real_BeginQuery)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT);
 
+typedef struct { UINT stride,count,draws,indexed,dispatch,other; } AzcIndirect;
+static const GUID azc_indirect_key={0x69ce0104,0xa385,0x42e1,{0x92,0x03,0x1d,0x95,0x7a,0x21,0x6f,0x4b}};
+static HRESULT STDMETHODCALLTYPE trace_CreateCommandSignature(ID3D12Device *dev,const D3D12_COMMAND_SIGNATURE_DESC *d,ID3D12RootSignature *root,REFIID iid,void **out){
+    HRESULT hr=real_CreateCommandSignature(dev,d,root,iid,out);
+    if(SUCCEEDED(hr)&&d&&d->pArgumentDescs&&out&&*out){
+        ID3D12CommandSignature *sig=NULL;
+        if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out,&IID_ID3D12CommandSignature,(void **)&sig))){
+            AzcIndirect v={d->ByteStride,d->NumArgumentDescs,0,0,0,0};
+            for(UINT i=0;i<d->NumArgumentDescs;++i)switch(d->pArgumentDescs[i].Type){
+                case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:++v.draws;break;
+                case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:++v.indexed;break;
+                case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:++v.dispatch;break;
+                default:++v.other;break;
+            }
+            sig->lpVtbl->SetPrivateData(sig,&azc_indirect_key,(UINT)sizeof(v),&v);
+            sig->lpVtbl->Release(sig);
+        }
+    }
+    return hr;
+}
+static int azc_indirect_info(ID3D12CommandSignature *sig,AzcIndirect *v){
+    memset(v,0,sizeof(*v));UINT bytes=(UINT)sizeof(*v);
+    return sig&&SUCCEEDED(sig->lpVtbl->GetPrivateData(sig,&azc_indirect_key,&bytes,v))&&bytes==sizeof(*v);
+}
 static HRESULT STDMETHODCALLTYPE trace_CreateCommandQueue(ID3D12Device *dev,const D3D12_COMMAND_QUEUE_DESC *d,REFIID riid,void **out) {
     HRESULT hr=real_CreateCommandQueue(dev,d,riid,out);
     if(SUCCEEDED(hr)&&out&&*out){ID3D12CommandQueue *q=NULL;if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out,&IID_ID3D12CommandQueue,(void **)&q))){sr_trace_queue(q,d);debug_trace_queue_hook(q,d);ID3D12CommandQueue_Release(q);}}
@@ -37,8 +62,12 @@ static void STDMETHODCALLTYPE trace_CreateUnorderedAccessView(ID3D12Device *dev,
 static void STDMETHODCALLTYPE trace_CreateConstantBufferView(ID3D12Device *dev,const D3D12_CONSTANT_BUFFER_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateConstantBufferView(dev,d,h);azt_write_desc(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);azrp_shadow_cbv(dev,d,h);}
 static void STDMETHODCALLTYPE trace_CopyDescriptors(ID3D12Device *dev,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *dst,const UINT *ds,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *src,const UINT *ss,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptors(dev,nd,dst,ds,ns,src,ss,type);sr_trace_copy_descriptors(dev,nd,dst,ds,ns,src,ss,type);}
 static void STDMETHODCALLTYPE trace_CopyDescriptorsSimple(ID3D12Device *dev,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptorsSimple(dev,n,dst,src,type);sr_trace_copy_descriptors(dev,1,&dst,&n,1,&src,&n,type);}
-static void STDMETHODCALLTYPE trace_CopyResource(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,ID3D12Resource *src){visible_count_work(cl,state_for(cl),"CopyResource",dst,src,0,0,0,0);debug_trace_copy(cl,dst,src,"resource");sr_trace_write(cl,dst);real_CopyResource(cl,dst,src);visible_trace_copy(cl,dst,src,1);}
-static void STDMETHODCALLTYPE trace_CopyTextureRegion(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *box){visible_count_work(cl,state_for(cl),"CopyTextureRegion",dst?dst->pResource:NULL,src?src->pResource:NULL,x,y,z,box!=NULL);if(dst&&src)debug_trace_copy(cl,dst->pResource,src->pResource,"region");if(dst)sr_trace_write(cl,dst->pResource);real_CopyTextureRegion(cl,dst,x,y,z,src,box);preview_hdr_copy(cl,dst,x,y,z,src,box);if(dst&&src)visible_trace_copy(cl,dst->pResource,src->pResource,!x&&!y&&!z&&!box&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&!dst->SubresourceIndex&&!src->SubresourceIndex);}
+static void STDMETHODCALLTYPE trace_CopyResource(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,ID3D12Resource *src){visible_count_work(cl,state_for(cl),"CopyResource",dst,src,0,0,0,0);debug_trace_copy(cl,dst,src,"resource");sr_trace_write(cl,dst);real_CopyResource(cl,dst,src);if(azc_scene_enabled&&cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT)azc_scene_copy(cl,state_for(cl),dst,src,1,0,0,0);visible_trace_copy(cl,dst,src,1);}
+static void STDMETHODCALLTYPE trace_CopyTextureRegion(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *box){visible_count_work(cl,state_for(cl),"CopyTextureRegion",dst?dst->pResource:NULL,src?src->pResource:NULL,x,y,z,box!=NULL);if(dst&&src)debug_trace_copy(cl,dst->pResource,src->pResource,"region");if(dst)sr_trace_write(cl,dst->pResource);real_CopyTextureRegion(cl,dst,x,y,z,src,box);if(azc_scene_enabled&&dst&&src&&cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT){
+    int full=!x&&!y&&!z&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
+        !dst->SubresourceIndex&&!src->SubresourceIndex&&(!box||(!box->left&&!box->top&&!box->front&&box->right&&box->bottom&&box->back));
+    azc_scene_copy(cl,state_for(cl),dst->pResource,src->pResource,full,box?box->right:0,box?box->bottom:0,box?box->back:0);
+}preview_hdr_copy(cl,dst,x,y,z,src,box);if(dst&&src)visible_trace_copy(cl,dst->pResource,src->pResource,!x&&!y&&!z&&!box&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&!dst->SubresourceIndex&&!src->SubresourceIndex);}
 static void STDMETHODCALLTYPE trace_ResolveSubresource(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,UINT di,ID3D12Resource *src,UINT si,DXGI_FORMAT fmt){visible_count_work(cl,state_for(cl),"ResolveSubresource",dst,src,di,si,(UINT)fmt,0);debug_trace_copy(cl,dst,src,"resolve");sr_trace_write(cl,dst);real_ResolveSubresource(cl,dst,di,src,si,fmt);}
 static void STDMETHODCALLTYPE trace_ClearRenderTargetView(ID3D12GraphicsCommandList *cl,D3D12_CPU_DESCRIPTOR_HANDLE h,const FLOAT *rgba,UINT n,const D3D12_RECT *rect){
     ListState *s=state_for(cl);
@@ -73,13 +102,13 @@ static void STDMETHODCALLTYPE trace_ResolveQueryData(ID3D12GraphicsCommandList *
     visible_count_work(cl,state_for(cl),"ResolveQueryData",dst,NULL,(UINT)type,start,count,(UINT)offset);real_ResolveQueryData(cl,heap,type,start,count,dst,offset);
 }
 static void STDMETHODCALLTYPE trace_CopyTiles(ID3D12GraphicsCommandList *cl,ID3D12Resource *tiled,const D3D12_TILED_RESOURCE_COORDINATE *coord,const D3D12_TILE_REGION_SIZE *size,ID3D12Resource *buffer,UINT64 offset,D3D12_TILE_COPY_FLAGS flags){
-    visible_count_work(cl,state_for(cl),"CopyTiles",tiled,buffer,(UINT)flags,(UINT)offset,0,0);real_CopyTiles(cl,tiled,coord,size,buffer,offset,flags);
+    visible_count_work(cl,state_for(cl),"CopyTiles",tiled,buffer,(UINT)flags,(UINT)offset,0,0);sr_trace_write(cl,tiled);real_CopyTiles(cl,tiled,coord,size,buffer,offset,flags);
 }
 static void STDMETHODCALLTYPE trace_ClearUnorderedAccessViewUint(ID3D12GraphicsCommandList *cl,D3D12_GPU_DESCRIPTOR_HANDLE gh,D3D12_CPU_DESCRIPTOR_HANDLE ch,ID3D12Resource *res,const UINT *values,UINT n,const D3D12_RECT *rect){visible_count_work(cl,state_for(cl),"ClearUnorderedAccessViewUint",res,NULL,n,0,0,0);sr_trace_write(cl,res);real_ClearUnorderedAccessViewUint(cl,gh,ch,res,values,n,rect);}
 static void STDMETHODCALLTYPE trace_ClearUnorderedAccessViewFloat(ID3D12GraphicsCommandList *cl,D3D12_GPU_DESCRIPTOR_HANDLE gh,D3D12_CPU_DESCRIPTOR_HANDLE ch,ID3D12Resource *res,const FLOAT *values,UINT n,const D3D12_RECT *rect){visible_count_work(cl,state_for(cl),"ClearUnorderedAccessViewFloat",res,NULL,n,0,0,0);sr_trace_write(cl,res);real_ClearUnorderedAccessViewFloat(cl,gh,ch,res,values,n,rect);}
 static void STDMETHODCALLTYPE trace_Dispatch(ID3D12GraphicsCommandList *cl,UINT x,UINT y,UINT z){ListState *mt=state_for(cl);mt_draw(10,cl,mt,0,0,x,y,NULL);visible_count_work(cl,mt,"Dispatch",NULL,NULL,x,y,z,0);debug_trace_dispatch(cl,x,y,z);sr_trace_write(cl,NULL);real_Dispatch(cl,x,y,z);}
-static void STDMETHODCALLTYPE trace_ExecuteIndirect(ID3D12GraphicsCommandList *cl,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 co){ListState *mt=state_for(cl);mt_draw(3,cl,mt,0,0,max,0,sig);visible_count_work(cl,mt,"ExecuteIndirect",count,arg,max,(UINT)ao,(UINT)co,0);sr_trace_write(cl,NULL);if(azrp_sr_enabled){ListState *s=state_for(cl);if(s){s->trace_graphics_cbv_mask=0;memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));}}real_ExecuteIndirect(cl,sig,max,arg,ao,count,co);}
-static void STDMETHODCALLTYPE trace_ExecuteBundle(ID3D12GraphicsCommandList *cl,ID3D12GraphicsCommandList *bundle){ListState *mt=state_for(cl);mt_draw(4,cl,mt,0,0,0,0,bundle);visible_count_work(cl,mt,"ExecuteBundle",NULL,NULL,0,0,0,0);sr_trace_write(cl,NULL);ListState *s=state_for(cl);if(s){s->trace_tables_mask=0;s->trace_compute_mask=0;s->trace_graphics_cbv_mask=0;s->trace_bindings_uncertain=1;s->trace_graphics_rs=NULL;s->trace_topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;s->trace_query_unknown=1;}real_ExecuteBundle(cl,bundle);}
+static void STDMETHODCALLTYPE trace_ExecuteIndirect(ID3D12GraphicsCommandList *cl,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 co){ListState *mt=state_for(cl);mt_indirect(cl,mt,sig,max,count,co);visible_count_work(cl,mt,"ExecuteIndirect",count,arg,max,(UINT)ao,(UINT)co,0);sr_trace_write(cl,NULL);if(azrp_sr_enabled){ListState *s=state_for(cl);if(s){s->trace_graphics_cbv_mask=0;memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));}}real_ExecuteIndirect(cl,sig,max,arg,ao,count,co);}
+static void STDMETHODCALLTYPE trace_ExecuteBundle(ID3D12GraphicsCommandList *cl,ID3D12GraphicsCommandList *bundle){ListState *mt=state_for(cl);mt_draw(4,cl,mt,0,0,0,0,bundle);visible_count_work(cl,mt,"ExecuteBundle",NULL,NULL,0,0,0,0);sr_trace_write(cl,NULL);ListState *s=state_for(cl);if(s){s->trace_tables_mask=0;s->trace_compute_mask=0;s->trace_graphics_cbv_mask=0;s->trace_bindings_uncertain=1;s->pso=NULL;s->trace_graphics_rs=NULL;s->trace_topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;s->trace_query_unknown=1;}real_ExecuteBundle(cl,bundle);}
 static void STDMETHODCALLTYPE trace_DiscardResource(ID3D12GraphicsCommandList *cl,ID3D12Resource *res,const D3D12_DISCARD_REGION *region){visible_count_work(cl,state_for(cl),"DiscardResource",res,NULL,0,0,0,0);sr_trace_write(cl,res);real_DiscardResource(cl,res,region);}
 static void STDMETHODCALLTYPE trace_IASetPrimitiveTopology(ID3D12GraphicsCommandList *cl,D3D_PRIMITIVE_TOPOLOGY topology){ListState *s=state_for(cl);if(s)s->trace_topology=topology;real_IASetPrimitiveTopology(cl,topology);}
 static void STDMETHODCALLTYPE trace_SetPredication(ID3D12GraphicsCommandList *cl,ID3D12Resource *res,UINT64 offset,D3D12_PREDICATION_OP op){ListState *s=state_for(cl);if(s)s->trace_predicated=res!=NULL;real_SetPredication(cl,res,offset,op);}
@@ -90,6 +119,7 @@ static void STDMETHODCALLTYPE trace_EndQuery(ID3D12GraphicsCommandList *cl,ID3D1
 static void sr_trace_hook_device(ID3D12Device *dev){
     if(!sr_trace_enabled())return;
     sr_trace_init();
+    if(mt_enabled()){AZT_HOOK_DEV(CreateCommandSignature);}
     AZT_HOOK_DEV(CreateCommandQueue);AZT_HOOK_DEV(CreateDescriptorHeap);AZT_HOOK_DEV(CreateRootSignature);AZT_HOOK_DEV(CreateShaderResourceView);
     AZT_HOOK_DEV(CreateUnorderedAccessView);AZT_HOOK_DEV(CreateConstantBufferView);AZT_HOOK_DEV(CopyDescriptors);AZT_HOOK_DEV(CopyDescriptorsSimple);
 }
@@ -101,6 +131,7 @@ static void sr_trace_hook_list(ID3D12GraphicsCommandList *cl){
     AZT_HOOK_CL(ClearUnorderedAccessViewUint);AZT_HOOK_CL(ClearUnorderedAccessViewFloat);AZT_HOOK_CL(Dispatch);
     AZT_HOOK_CL(ExecuteIndirect);AZT_HOOK_CL(ExecuteBundle);AZT_HOOK_CL(DiscardResource);AZT_HOOK_CL(IASetPrimitiveTopology);
     AZT_HOOK_CL(SetPredication);AZT_HOOK_CL(BeginQuery);AZT_HOOK_CL(EndQuery);
-    if(azvis_enabled){AZT_HOOK_CL(CopyBufferRegion);AZT_HOOK_CL(ClearDepthStencilView);AZT_HOOK_CL(ResolveQueryData);AZT_HOOK_CL(CopyTiles);}
+    if(azvis_enabled){AZT_HOOK_CL(CopyBufferRegion);AZT_HOOK_CL(ClearDepthStencilView);AZT_HOOK_CL(ResolveQueryData);}
+    if(azvis_enabled||azc_scene_enabled){AZT_HOOK_CL(CopyTiles);}
 }
 #undef AZT_HOOK_CL

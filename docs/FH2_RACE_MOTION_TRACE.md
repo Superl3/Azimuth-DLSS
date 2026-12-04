@@ -6,7 +6,7 @@ No inference about a missing engine velocity pass from the role counter alone.
 
 MotionGapTrace=1 (explicit diagnostic opt-in in the lean performance candidate). CPU-only, bounded first 8 /
 last 24 events per lane for two adjacent CPU recording intervals, emit on
-successful SR -> no_fresh_mv and first successful evaluation recovery, max 12
+successful SR -> no_fresh_mv / mv_recording_unproven and first successful evaluation recovery, max 12
 edges/process. No per-draw file IO, no new GPU commands or replay permission.
 Lane 0 recognized MV, 1 matching RT or t0/t1 shapes, 2 indirect/bundle/dispatch,
 3 missing state/PSO or exact hash not classified plus list eviction/reset failure,
@@ -26,9 +26,17 @@ with concurrent command recording. Ordinary metadata inspection capped at 512
 per interval; recognized MV and matching target/viewport retain priority.
 metadataLimited counts skipped detailed metadata; lane loss and filtering are
 explicitly distinguished.
-Hash/PSO metadata is observational and pointer-keyed. Indirect signature
-contents, bundle body, UAV writes, GPU submission/order, unhooked PSO paths and
-filtered draw classes remain blind spots. Binding match is not semantic proof.
+C adds a private-data PSO identity stamp before using a pointer-keyed
+metadata row. DSV heap, view and descriptor-copy lifetime tracking is enabled
+with MotionGapTrace or MotionRecordingGate. If no stable DSV metadata exists,
+the legacy view-map observation remains explicitly id=0. Kind 11/12 denotes
+a draw from an unconfirmed/non-direct recording; never classify it as a
+native MV producer. Indirect signature argument classes, stride, maximum
+count and optional count buffer are preserved in the same bounded edge
+window (SR MV_INDIRECT_SIGNATURE). The executed count is unknown; the GPU
+argument buffer is never read. SR MV_BUNDLE identifies type, not body.
+Bundle body, GPU execution/order, unhooked PSO paths and filtered draw
+classes remain blind spots. Binding match is not semantic proof.
 If lost>0, filtered>0, metadataLimited>0 or metadata incomplete, no exhaustive absence claim.
 Fresh-to-stale and recovery must be correlated to native/SDK evidence and video;
 do not enable stale/zero motion, alternate PSO replay or forced FG on this basis.

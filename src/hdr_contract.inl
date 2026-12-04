@@ -4,6 +4,7 @@
    Only the exact t2 resource may be retained for bounded readback. */
 typedef struct {
     uintptr_t scene,curve,image;
+    uint64_t scene_id,image_id;
     D3D12_RESOURCE_STATES scene_state,image_state;
     int scene_readable,inputs_ok,replay_inputs_ok;
     ID3D12Resource *scene_ref,*image_ref;
@@ -77,6 +78,8 @@ static AzHdrContract azhdr_inspect(ID3D12GraphicsCommandList *cl,ListState *s,un
         else{AztDesc *x=azhdr_table_desc(s,&cb);cbok=x&&x->shadow_valid&&x->shadow_type==AZRB_CBV;}
     }
     c.image=d[0]?(uintptr_t)d[0]->res:0;c.curve=d[1]?(uintptr_t)d[1]->res:0;c.scene=d[2]?(uintptr_t)d[2]->res:0;
+    c.image_id=d[0]&&azt_life_live(d[0]->life)?d[0]->life->identity:0;
+    c.scene_id=d[2]&&azt_life_live(d[2]->life)?d[2]->life->identity:0;
     c.scene_state=state[2];c.scene_readable=!azt_incomplete&&shape[2]&&read[2]&&c.scene&&c.scene!=target&&c.scene!=c.image;
     if(c.scene_readable){c.scene_ref=d[2]->res;ID3D12Resource_AddRef(c.scene_ref);}
     c.inputs_ok=!azt_incomplete&&shape[0]&&shape[1]&&shape[2]&&read[0]&&read[1]&&read[2]&&sok&&cbok&&c.scene!=c.image&&c.scene!=target&&c.image!=target;

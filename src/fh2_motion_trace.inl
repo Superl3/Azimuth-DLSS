@@ -11,6 +11,8 @@ typedef struct {
     uintptr_t list,pso,other,old_list,old_pso;
     AzmtRes rt,ds,t0,t1;
     uintptr_t rt_handle,ds_handle;
+    AzcIndirect indirect;unsigned indirect_known,bundle_type;
+    uintptr_t count_buffer;uint64_t count_offset;
     float vp[4]; LONG sc[4];
 } MtEvent;
 typedef struct {
@@ -43,7 +45,7 @@ static void mt_lifecycle(unsigned kind,ID3D12GraphicsCommandList *cl,const ListS
     e.qpc=azvis_qpc();e.tid=GetCurrentThreadId();
     AcquireSRWLockExclusive(&mt_lock);mt_store(kind==5||kind==9?3:4,&e);ReleaseSRWLockExclusive(&mt_lock);
 }
-static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other){
+static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other,ID3D12Resource *count,UINT64 offset){
     if(!mt_enabled())return;
     const int direct=kind==1||kind==2;
     const int unknown=!s||s->list!=cl||!s->pso||!s->mt_origin;
@@ -64,6 +66,8 @@ static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int
     }
     MtEvent e={0};e.kind=kind;e.role=(unsigned)role;e.variant=(unsigned)variant;e.n=n;e.instances=instances;
     e.list=(uintptr_t)cl;e.other=(uintptr_t)other;e.qpc=azvis_qpc();e.tid=GetCurrentThreadId();
+    if(kind==3){e.indirect_known=azc_indirect_info((ID3D12CommandSignature *)other,&e.indirect);e.count_buffer=(uintptr_t)count;e.count_offset=offset;}
+    if(kind==4&&other)e.bundle_type=(unsigned)((ID3D12GraphicsCommandList *)other)->lpVtbl->GetType((ID3D12GraphicsCommandList *)other)+1u;
     /* Exact recognized MV and matching target geometry get priority. Other
        candidates remain counted even when detailed metadata is limited. */
     const int detail=role==ROLE_MV||samert||samevp||InterlockedIncrement(&mt_details)<=MT_DETAIL_LIMIT;
@@ -80,12 +84,13 @@ static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int
         AcquireSRWLockShared(&azt_lock);
         e.resolve=azt_frame+1;
         AztPso *p=azt_pso_slot(s->pso,0);
-        if(p){e.meta=1;e.origin=p->origin;memcpy(e.ps,p->hash,16);memcpy(e.vs,p->vs_hash,16);
+        if(p&&azc_pso_live(p,s->pso)){e.meta=1;e.origin=p->origin;memcpy(e.ps,p->hash,16);memcpy(e.vs,p->vs_hash,16);
             e.expected=e.ps[0]==0x8a12870f&&e.ps[1]==0x60f7c6e9&&e.ps[2]==0x21d28459&&e.ps[3]==0x07b63a84;}
         if(s->num_rtv==1)e.rt=mt_res(azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0));
-        /* Existing view map tracks DSV creation but not stable DSV lifetime
-           or descriptor copy lineage. Expose pointer/geometry, id=0. */
-        if(s->has_dsv){const ViewEntry *v=view_find(s->dsv.ptr);if(v)e.ds=(AzmtRes){0,(uintptr_t)v->resource,v->width,v->height,(unsigned)v->format};}
+        if(s->has_dsv){
+            e.ds=mt_res(azt_slot(azt_heap_for_cpu(s->dsv.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_DSV),s->dsv.ptr,0));
+            if(!e.ds.id){const ViewEntry *v=view_find(s->dsv.ptr);if(v)e.ds=(AzmtRes){0,(uintptr_t)v->resource,v->width,v->height,(unsigned)v->format};}
+        }
         AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
         unsigned hits[2]={0};
         if(root&&p&&p->rs==s->trace_graphics_rs&&!s->trace_bindings_uncertain)
@@ -116,6 +121,12 @@ static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int
     else mt_store(4,&e);
     ReleaseSRWLockExclusive(&mt_lock);
 }
+static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other){
+    mt_draw_ex(kind,cl,s,role,variant,n,instances,other,NULL,0);
+}
+static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *count,UINT64 offset){
+    mt_draw_ex(3,cl,s,0,0,max,0,sig,count,offset);
+}
 static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s){
     if(!mt_enabled())return;
     unsigned long long resolve;
@@ -138,6 +149,9 @@ static void mt_dump_event(const char *which,unsigned lane,const MtEvent *e){
         (unsigned long)e->vs[0],(unsigned long)e->vs[1],(unsigned long)e->vs[2],(unsigned long)e->vs[3],
         (void *)e->pso,(void *)e->old_pso,e->origin,e->meta,e->expected,e->role,e->variant,e->n,e->instances,(void *)e->other,
         e->nrt,e->has_dsv,e->nvp,e->nsc,e->bindings,e->match,e->resolve,e->qpc);
+    if(e->kind==3)log_msg("SR MV_INDIRECT_SIGNATURE window=%s qpc=%lld list=%p signature=%p known=%u stride=%u args=%u draw=%u indexed=%u dispatch=%u other=%u max=%u countBuffer=%p countOffset=%llu executedCount=unknown diagnosticOnly=1",
+        which,e->qpc,(void *)e->list,(void *)e->other,e->indirect_known,e->indirect.stride,e->indirect.count,e->indirect.draws,e->indirect.indexed,e->indirect.dispatch,e->indirect.other,e->n,(void *)e->count_buffer,(unsigned long long)e->count_offset);
+    if(e->kind==4)log_msg("SR MV_BUNDLE window=%s qpc=%lld list=%p bundle=%p typePlusOne=%u body=unknown diagnosticOnly=1",which,e->qpc,(void *)e->list,(void *)e->other,e->bundle_type);
     log_msg("SR MV_TRACE_RESOURCES window=%s qpc=%lld list=%p epoch=%llu rt=%p rtId=%llu rtFmt=%u rtSize=%llux%u rtHandle=%p ds=%p dsId=%llu dsFmt=%u dsSize=%llux%u dsHandle=%p t0=%p t0Id=%llu t0Fmt=%u t0Size=%llux%u t1=%p t1Id=%llu t1Fmt=%u t1Size=%llux%u viewport=%.2f,%.2f,%.2f,%.2f scissor=%ld,%ld,%ld,%ld boundOnly=1",
         which,e->qpc,(void *)e->list,e->epoch,(void *)(uintptr_t)e->rt.addr,(unsigned long long)e->rt.id,e->rt.fmt,(unsigned long long)e->rt.w,e->rt.h,(void *)e->rt_handle,
         (void *)(uintptr_t)e->ds.addr,(unsigned long long)e->ds.id,e->ds.fmt,(unsigned long long)e->ds.w,e->ds.h,(void *)e->ds_handle,
