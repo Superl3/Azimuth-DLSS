@@ -3,7 +3,18 @@
 #include "../src/sr_experiment.h"
 #include "../src/lod_policy.h"
 #include "../src/fh2_aux_final_policy.h"
+#include "../src/fh2_motion_trace_policy.h"
 int main(void) {
+    AzmtIndex index={0};unsigned retained[AZMT_CAP]={0};
+    for(unsigned i=0;i<100;++i)retained[azmt_push(&index)]=i;
+    assert(index.seen==100&&index.kept==32&&index.lost==68);
+    for(unsigned i=0;i<AZMT_HEAD;++i)assert(retained[azmt_at(&index,i)]==i);
+    for(unsigned i=AZMT_HEAD;i<AZMT_CAP;++i)assert(retained[azmt_at(&index,i)]==100-(AZMT_CAP-i));
+    AzmtRes rt={1,10,1296,540,34},d={2,20,2592,1080,46},st={2,20,2592,1080,47};
+    assert(azmt_match(rt,d,st,rt,d,st)==15);
+    AzmtRes alt=d;alt.id=3;assert(azmt_match(rt,alt,st,rt,d,st)==11);
+    alt.fmt=1;assert(azmt_match(rt,alt,st,rt,d,st)==9);
+    assert(!azmt_shape((AzmtRes){0},rt));
     assert(azfh2_small_final(512,256,2592,1080,3840,1600));
     assert(azfh2_small_final(1280,720,2592,1080,3840,1600));
     assert(!azfh2_small_final(2592,1080,2592,1080,3840,1600));

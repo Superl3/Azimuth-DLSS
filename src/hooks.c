@@ -223,7 +223,7 @@ static HRESULT(WINAPI *real_CreateDXGIFactory2)(UINT, REFIID, void **);
 static HRESULT(STDMETHODCALLTYPE *real_CreateSwapChainForHwnd)(IDXGIFactory2 *, IUnknown *, HWND, const DXGI_SWAP_CHAIN_DESC1 *, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **);
 
 static int sr_trace_enabled(void);
-static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *,ID3D12PipelineState *);
+static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *,ID3D12PipelineState *,unsigned);
 static void(STDMETHODCALLTYPE *real_CopyResource)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *);
 static void(STDMETHODCALLTYPE *real_CopyTextureRegion)(ID3D12GraphicsCommandList *,const D3D12_TEXTURE_COPY_LOCATION *,UINT,UINT,UINT,const D3D12_TEXTURE_COPY_LOCATION *,const D3D12_BOX *);
 
@@ -318,12 +318,12 @@ static void azguide_build(const GameProfile *profile,const D3D12_GRAPHICS_PIPELI
     if(out[0])ID3D12PipelineState_Release(out[0]);if(out[1])ID3D12PipelineState_Release(out[1]);
 }
 /* Records the selected game's exact passes and builds its full-resolution MV variant. */
-static void consider_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12PipelineState *pso) {
+static void consider_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12PipelineState *pso,unsigned origin) {
     if (!desc || !pso || !g_device) {
         return;
     }
 
-    sr_trace_pso(desc,pso);
+    sr_trace_pso(desc,pso,origin);
     postfx_replay_pso(desc,pso);
     visible_pso(desc,pso);
     int role = ROLE_NONE;
@@ -392,7 +392,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateGraphicsPipelineState(
     ID3D12Device *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out) {
     HRESULT hr = real_CreateGraphicsPipelineState(dev, desc, riid, out);
     if (SUCCEEDED(hr) && out && *out) {
-        consider_pso(desc, (ID3D12PipelineState *)*out);
+        consider_pso(desc, (ID3D12PipelineState *)*out,1);
     }
     return hr;
 }
@@ -405,7 +405,7 @@ static HRESULT STDMETHODCALLTYPE hook_LoadGraphicsPipeline(ID3D12PipelineLibrary
                                                            REFIID riid, void **out) {
     HRESULT hr = real_LoadGraphicsPipeline(lib, name, desc, riid, out);
     if (SUCCEEDED(hr) && out && *out) {
-        consider_pso(desc, (ID3D12PipelineState *)*out);
+        consider_pso(desc, (ID3D12PipelineState *)*out,2);
     }
     return hr;
 }
@@ -475,6 +475,7 @@ typedef struct {
     D3D12_GPU_VIRTUAL_ADDRESS trace_graphics_cbv[AZRB_TABLES];
     uint64_t trace_graphics_constant_words[AZRB_TABLES];
     unsigned long long trace_recording_id,trace_work_seq,trace_watch_resolve;
+    unsigned long long mt_epoch,mt_bind_seq; long long mt_bind_qpc; unsigned mt_origin,mt_bind_kind;
     unsigned trace_watch_count;
     int trace_watch_active;
     AzvisTail trace_tail;
@@ -491,6 +492,19 @@ typedef struct {
 #define PROBE 16
 static ListState lists[MAX_LISTS];
 static SRWLOCK list_lock = SRWLOCK_INIT;
+static volatile LONG64 mt_epoch_serial;
+static int mt_enabled(void){
+    static volatile LONG cached;
+    LONG c=InterlockedCompareExchange(&cached,0,0);
+    if(!c){wchar_t v[2];c=GetEnvironmentVariableW(L"FH2_MOTION_GAP_TRACE",v,2)==1&&v[0]==L'1'?1:2;
+        InterlockedCompareExchange(&cached,c,0);}
+    return c==1;
+}
+static void mt_lifecycle(unsigned kind,ID3D12GraphicsCommandList *cl,const ListState *old,ID3D12PipelineState *pso,unsigned long long epoch);
+static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other);
+static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s);
+static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *s);
+
 
 static UINT list_hash(ID3D12GraphicsCommandList *cl) {
     UINT64 v = (UINT64)(uintptr_t)cl >> 4;
@@ -520,10 +534,12 @@ static ListState *state_for(ID3D12GraphicsCommandList *cl) {
     if (!s) {
         static UINT victim;
         s = &lists[(h + (victim++ % PROBE)) & (MAX_LISTS - 1)];
+        if(mt_enabled())mt_lifecycle(5,cl,s,NULL,0);
     }
     if (s->list != cl) {
         memset(s, 0, sizeof(*s));
         s->list = cl;
+        if(mt_enabled())s->mt_epoch=(unsigned long long)InterlockedIncrement64(&mt_epoch_serial);
     }
     ReleaseSRWLockExclusive(&list_lock);
     return s;
@@ -584,6 +600,7 @@ static const ViewEntry *view_find(SIZE_T handle) {
 #include "fg_trace.inl"
 #include "debug_trace.inl"
 #include "sr_route_hooks.inl"
+#include "fh2_motion_trace.inl"
 
 static void STDMETHODCALLTYPE hook_CreateRenderTargetView(ID3D12Device *dev, ID3D12Resource *res,
                                                           const D3D12_RENDER_TARGET_VIEW_DESC *desc,
@@ -641,12 +658,15 @@ static HRESULT STDMETHODCALLTYPE hook_Reset(ID3D12GraphicsCommandList *cl, ID3D1
                                             ID3D12PipelineState *pso) {
     sr_trace_reset(cl);
     ListState *s = state_for(cl);
+    unsigned long long epoch=mt_enabled()?(unsigned long long)InterlockedIncrement64(&mt_epoch_serial):0;
+    if(mt_enabled())mt_lifecycle(6,cl,s,pso,epoch);
     if (s) {
         memset((char *)s + sizeof(s->list), 0, sizeof(*s) - sizeof(s->list));
         s->pso = pso;
     }
     HRESULT hr=real_Reset(cl,a,pso);
-    if(SUCCEEDED(hr)){if(s)s->trace_bindings_known=1;preview_reset(cl);}
+    if(SUCCEEDED(hr)){if(s){s->trace_bindings_known=1;s->mt_epoch=epoch;s->mt_origin=2;if(epoch){s->mt_bind_kind=2;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}}preview_reset(cl);}
+    else if(mt_enabled())mt_lifecycle(9,cl,s,pso,epoch);
     return hr;
 }
 
@@ -654,6 +674,7 @@ static void STDMETHODCALLTYPE hook_SetPipelineState(ID3D12GraphicsCommandList *c
     ListState *s = state_for(cl);
     if (s) {
         s->pso = pso;
+        if(mt_enabled()){s->mt_bind_kind=3;++s->mt_bind_seq;s->mt_bind_qpc=azvis_qpc();}
     }
     real_SetPipelineState(cl, pso);
 }
@@ -791,9 +812,12 @@ static void STDMETHODCALLTYPE hook_ClearState(ID3D12GraphicsCommandList *cl,ID3D
         /* ClearState does not close or reset the physical recording.
            Retain its ID but require a new Reset for replay certainty. */
         unsigned long long recording=s->trace_recording_id;
+        unsigned long long mt_epoch=s->mt_epoch; unsigned mt_origin=s->mt_origin;
+        if(mt_enabled())mt_lifecycle(7,cl,s,pso,mt_epoch);
         AzvisBufferSamples backbuffer_draws=s->trace_backbuffer_draws;
         memset((char *)s+sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
-        s->trace_recording_id=recording;s->pso=pso;
+        s->trace_recording_id=recording;s->pso=pso;s->mt_epoch=mt_epoch;s->mt_origin=mt_origin;
+        if(mt_epoch){s->mt_bind_kind=4;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}
         s->trace_backbuffer_draws=backbuffer_draws;
         s->trace_bindings_uncertain=1;s->trace_query_unknown=1;
     }
@@ -1103,6 +1127,7 @@ static void azprod_edge(ListState *s,ID3D12GraphicsCommandList *cl,enum AzprodRe
         "user_transition","user_off","input_missing","no_fresh_mv","evaluate_rejected_or_failed"};
     static volatile LONG prior=-1,reports;
     LONG old=InterlockedExchange(&prior,(LONG)why);
+    mt_result(why==AZPROD_OK?1:why==AZPROD_NO_FRESH_MV?2:(why==AZPROD_USER_OFF||why==AZPROD_USER_TRANSITION)?3:0,cl,s);
     if(old==(LONG)why||InterlockedIncrement(&reports)>128)return;
     AcquireSRWLockShared(&azt_lock);
     unsigned long long next=azt_frame+1,gen=azt_generation;
@@ -1330,9 +1355,11 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     ListState *s = state_for(cl);
     ID3D12PipelineState *variant = NULL;
     int role = s ? pso_lookup(s->pso, &variant) : ROLE_NONE;
+    if(role!=ROLE_RESOLVE)mt_draw(1,cl,s,role,variant!=NULL,vc,ic,NULL);
     visible_count_work(cl,s,"DrawInstanced",NULL,NULL,vc,ic,sv,si);
     debug_trace_draw(cl,s,vc,role);
     if (role == ROLE_RESOLVE && s) {
+        mt_boundary(cl,s);
         sr_trace_begin_resolve();
         BOOL scene_ok = note_scene_resources(s,cl);
         real_DrawInstanced(cl, vc, ic, sv, si);
@@ -1360,9 +1387,11 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     ListState *s = state_for(cl);
     ID3D12PipelineState *variant = NULL;
     int role = s ? pso_lookup(s->pso, &variant) : ROLE_NONE;
+    if(role!=ROLE_RESOLVE)mt_draw(2,cl,s,role,variant!=NULL,index_count,instance_count,NULL);
     visible_count_work(cl,s,"DrawIndexedInstanced",NULL,NULL,index_count,instance_count,start_index,(UINT)base_vertex);
     debug_trace_draw(cl,s,index_count,role);
     if (role == ROLE_RESOLVE && s) {
+        mt_boundary(cl,s);
         sr_trace_begin_resolve();
         const GameProfile *profile = game_profile_active();
         BOOL scene_ok = note_scene_resources(s,cl);
@@ -1422,6 +1451,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommandList(ID3D12Device *dev, UINT 
             if (s) {
                 if (sr_trace_enabled()) memset((char *)s + sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
                 s->pso = pso;s->trace_bindings_known=1;
+                if(mt_enabled()){s->mt_epoch=(unsigned long long)InterlockedIncrement64(&mt_epoch_serial);s->mt_origin=1;s->mt_bind_kind=1;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();mt_lifecycle(8,cl,s,pso,s->mt_epoch);}
             }
             ID3D12GraphicsCommandList_Release(cl);
         }

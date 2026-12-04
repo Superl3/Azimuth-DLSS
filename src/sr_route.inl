@@ -64,6 +64,7 @@ typedef struct {
     ID3D12PipelineState *pso;
     ID3D12RootSignature *rs;
     DWORD hash[4], vs_hash[4];
+    unsigned origin; /* 1 CreateGraphicsPipelineState, 2 LoadGraphicsPipeline */
     int pure_candidate;
     /* Observational FG metadata, not an indication that a draw renders HUD. */
     int blend_enabled, depth_enabled, compute;
@@ -396,9 +397,9 @@ static AztPso *azt_pso_slot(ID3D12PipelineState *pso,int insert) {
     if(insert)azt_overflow();
     return NULL;
 }
-static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12PipelineState *pso) {
+static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12PipelineState *pso,unsigned origin) {
     if(!sr_trace_enabled() || !d || !pso)return;
-    AztPso v;memset(&v,0,sizeof(v));v.pso=pso;v.rs=d->pRootSignature;
+    AztPso v;memset(&v,0,sizeof(v));v.pso=pso;v.rs=d->pRootSignature;v.origin=origin;
     if(d->PS.BytecodeLength>=20 && d->PS.pShaderBytecode && !memcmp(d->PS.pShaderBytecode,"DXBC",4)) memcpy(v.hash,(const BYTE *)d->PS.pShaderBytecode+4,16);
     if(d->VS.BytecodeLength>=20 && d->VS.pShaderBytecode && !memcmp(d->VS.pShaderBytecode,"DXBC",4)) memcpy(v.vs_hash,(const BYTE *)d->VS.pShaderBytecode+4,16);
     const D3D12_RENDER_TARGET_BLEND_DESC *b=&d->BlendState.RenderTarget[0];

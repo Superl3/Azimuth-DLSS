@@ -20,7 +20,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT multiplier=GetPrivateProfileIntW(L"Play",L"Multiplier",2,ini);
     UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
     UINT lock_trace=GetPrivateProfileIntW(L"Play",L"LockTrace",0,ini);
-    if(hdr>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1){
+    UINT motion_trace=GetPrivateProfileIntW(L"Play",L"MotionGapTrace",1,ini);
+    if(hdr>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
@@ -60,6 +61,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_OWNED_FG_MULTIPLIER",amount);
     SetEnvironmentVariableW(L"FH2_TRANSITION_TRACE",transition_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_LOCK_TRACE",lock_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_MOTION_GAP_TRACE",motion_trace?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");
     SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",L"3840x1600");
     SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",L"quality");
