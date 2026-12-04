@@ -47,24 +47,69 @@ int main(void){
     D3D12_RESOURCE_BARRIER b;memset(&b,0,sizeof(b));b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=&target;b.Transition.Subresource=0;b.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
     sr_trace_barriers(&cl,&s,1,&b);assert(s.trace_recording_id);
     sr_trace_resolved(&cl,&scene,&output);
-    assert(!sr_trace_draw(&other,&s,3,1,ROLE_NONE,1));assert(stub_copies==0);
-    s.trace_predicated=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));s.trace_predicated=0;
-    s.trace_queries=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));s.trace_queries=0;
-    azt_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));azt_hash[0]^=1;
-    azt_vs_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));azt_vs_hash[0]^=1;
-    s.trace_tables_mask=0;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));s.trace_tables_mask=1;
-    assert(!sr_trace_draw(&cl,&s,3,2,ROLE_NONE,1));assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,0));
-    assert(sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));assert(stub_copies==1&&stub_transitions==4&&stub_src==&output&&stub_dst==&target&&stub_visible);
-    assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));assert(stub_copies==1);
-    sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);sr_trace_write(&cl,&scene);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));
+    assert(!sr_trace_draw(&other,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==0);
+    s.trace_predicated=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));s.trace_predicated=0;
+    s.trace_queries=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));s.trace_queries=0;
+    azt_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));azt_hash[0]^=1;
+    azt_vs_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));azt_vs_hash[0]^=1;
+    s.trace_tables_mask=0;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));s.trace_tables_mask=1;
+    assert(!sr_trace_draw(&cl,&s,3,2,ROLE_NONE,1,0));assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,0,0));
+    assert(sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1&&stub_transitions==4&&stub_src==&output&&stub_dst==&target&&stub_visible);
+    assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1);
+    /* Regression: compact owned preview and exhausted telemetry never skip
+       the required RTV write hazard. Explicit policy input is the real
+       implementation's argument, not a fake owned-runtime function. */
+    {
+        unsigned saved_budget=azt_budget;
+        D3D12_CPU_DESCRIPTOR_HANDLE scene_cpu={0x3020};
+        sr_trace_rtv(&scene,NULL,scene_cpu);
+        stub_mode=AZSR_PROBE;azt_budget=8;
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);
+        assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(azt_pending.unmodified&&azt_budget==8&&stub_copies==1);
+        s.rtv[0]=scene_cpu;
+        assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(!azt_pending.unmodified&&azt_budget==8);
+        s.rtv[0]=target_cpu;
+        assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(!azt_pending.unmodified); /* Never re-arm within this resolve. */
+
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);
+        azt_budget=0;s.rtv[0]=scene_cpu;
+        assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));
+        assert(!azt_pending.unmodified&&azt_budget==0);
+
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);
+        s.rtv[0].ptr=0x7fff; /* Unknown descriptor must fail closed. */
+        assert(!sr_trace_draw(&other,&s,3,1,ROLE_NONE,1,1));
+        assert(!azt_pending.unmodified);
+
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);
+        s.num_rtv=2;s.rtv_single=1;s.rtv[0]=target_cpu;
+        assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(!azt_pending.unmodified);
+        sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);
+        s.rtv_single=0;s.rtv[1]=scene_cpu;
+        assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(!azt_pending.unmodified);
+
+        s.num_rtv=1;s.rtv[0]=target_cpu;
+        sr_trace_begin_resolve();stub_mode=AZSR_ROUTE;
+        sr_trace_resolved(&cl,&scene,&output);
+        assert(sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,1));
+        assert(stub_copies==2&&azt_budget==0);
+        azt_budget=saved_budget;
+        puts("PASS: compact and exhausted-budget write hazards, unknown/multiple RTV, route gate preserved");
+    }
+    sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);sr_trace_write(&cl,&scene);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));
     sr_trace_begin_resolve();sr_trace_resolved(&cl,&scene,&output);assert(!stub_visible);
     azt_write_desc(source_cpu.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);
-    sr_trace_copy_descriptors(&dev,1,&dest_cpu,NULL,1,&source_cpu,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));
+    sr_trace_copy_descriptors(&dev,1,&dest_cpu,NULL,1,&source_cpu,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));
     sr_trace_srv(&scene,NULL,source_cpu);sr_trace_copy_descriptors(&dev,1,&dest_cpu,NULL,1,&source_cpu,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    s.trace_recording_id++;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));sr_trace_barriers(&cl,&s,1,&b);
-    b.Flags=1;sr_trace_barriers(&cl,&s,1,&b);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));b.Flags=0;sr_trace_barriers(&cl,&s,1,&b);
-    sr_trace_reset(&cl);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));
-    sr_trace_resolved(&cl,&scene,&output);sr_trace_queue(&q2,&qd);assert(!sr_trace_route_ready());assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1));
+    s.trace_recording_id++;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));sr_trace_barriers(&cl,&s,1,&b);
+    b.Flags=1;sr_trace_barriers(&cl,&s,1,&b);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));b.Flags=0;sr_trace_barriers(&cl,&s,1,&b);
+    sr_trace_reset(&cl);assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));
+    sr_trace_resolved(&cl,&scene,&output);sr_trace_queue(&q2,&qd);assert(!sr_trace_route_ready());assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));
     /* The actual FH2 capture has five direct queues. Merely observing multiple
        queues must not mark unrelated descriptor tracking incomplete. Never arm route. */
     ID3D12CommandQueue more[3]={{0},{0},{0}};
