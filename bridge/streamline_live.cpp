@@ -35,9 +35,25 @@
 #include "streamline_owned_preflight_policy.h"
 #include "owned_tag_policy.h"
 #include "streamline_chain_policy.h"
+#include "../src/freeze_trace_api.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
 namespace {
+// Optional proxy-owned recorder. No allocation, COM refs or trace locks.
+// Installed before managed chain creation/native hooks, immutable thereafter.
+AzftBegin freeze_begin=nullptr;
+AzftEnd freeze_end=nullptr;
+struct FreezeBoundary {
+    void *entry=nullptr;
+    FreezeBoundary(unsigned kind,const void *object=nullptr,const void *list=nullptr,
+        const void *fence=nullptr,uint64_t value=0,uint64_t recording=0,uint64_t resolve=0,uint64_t context=0){
+        if(freeze_begin)entry=freeze_begin(kind,object,list,fence,value,recording,resolve,context);
+    }
+    FreezeBoundary(const FreezeBoundary&)=delete;
+    FreezeBoundary& operator=(const FreezeBoundary&)=delete;
+    void finish(HRESULT hr=S_OK){if(entry){freeze_end(entry,static_cast<int32_t>(hr));entry=nullptr;}}
+    ~FreezeBoundary(){finish();}
+};
 constexpr unsigned slots=12, d13_max_samples=3, rw=2592,rh=1080,ow=3840,oh=1600;
 constexpr GUID unwrap_guid={0x7f2c9a11,0x3b4e,0x4d6a,{0x81,0x2f,0x5e,0x9c,0xd3,0x7a,0x1b,0x42}};
 constexpr GUID cookie_guid={0x5505b313,0x928e,0x4d53,{0x85,0x42,0x01,0x47,0x6a,0xf2,0x73,0x50}};
@@ -221,7 +237,7 @@ unsigned menu_env_uint(const wchar_t *key,unsigned fallback,unsigned lo,unsigned
 }
 struct Fence {
     ComPtr<ID3D12Fence> f;uint64_t value=0;
-    bool done()const{if(!f)return false;auto v=f->GetCompletedValue();return v!=UINT64_MAX&&v>=value;}
+    bool done()const{if(!f||!value)return false;auto v=f->GetCompletedValue();return v!=UINT64_MAX&&v>=value;}
     explicit operator bool()const{return f&&value;}
 };
 struct Stage {
@@ -239,6 +255,9 @@ struct Packet {
     Stage camera,core,final;
     Fence consumption,owned_output;
     ComPtr<ID3D12Resource> camera_tex,camera_rb,depth,mv,hud,owned_color;
+    // Proxy-private HUDless source must survive the native clone recording.
+    // No swapchain/backbuffer reference is kept here.
+    ComPtr<ID3D12Resource> final_source;
     ComPtr<ID3D12DescriptorHeap> camera_heap;
     sl::FrameToken *token=nullptr;
 };
@@ -269,10 +288,18 @@ void off(const char *reason){
     }
     armed=false;last_resolve=last_generation=last_tick=0;last_blur_permille=1000;
 }
+bool packet_stages_safe(Packet &p){
+    if(p.quarantined||!p.camera.safe()||!p.core.safe()||!p.final.safe())return false;
+    // SDK consumes the packet-owned clone, never the private source. Drop
+    // this extra ref after exact native stage retirement, even if the packet
+    // must remain pinned for SDK consumption. Reuse existing fence checks.
+    p.final_source.Reset();
+    return true;
+}
 void reset_metadata(Packet &p){
     p.id=p.resolve=p.seq=p.gen=0;p.reset=p.bad=p.presented=p.tagged=p.quarantined=p.probe_only=false;
     p.owned_source=0;p.blur_permille=1000;
-    p.owned_output={};
+    p.owned_output={};p.final_source.Reset();
     p.camera={};p.core={};p.final={};p.consumption={};p.token=nullptr;
 }
 // Probe packets never acquire an SDK token. Keep all existing stage
@@ -289,7 +316,7 @@ Packet *allocate(uint64_t resolve,uint64_t seq){
     }
     if(observe_deferred_output&&uav_probe)for(unsigned i=deferred_begin;i<deferred_begin+deferred_slots;++i){
         auto &p=ring[i];
-        if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
+        if(p.id&&packet_stages_safe(p)&&
            (!p.owned_output||p.owned_output.done())&&(!p.tagged||(p.consumption&&p.consumption.done()))&&
            (p.bad||p.gen!=generation||(p.gen==deferred_generation&&p.resolve<=deferred_observed_resolve))){
             log("FG DEFERRED_REUSE generation=%llu packet=%llu resolve=%llu slot=%u qpc=%lld",
@@ -302,7 +329,7 @@ Packet *allocate(uint64_t resolve,uint64_t seq){
         }
     }
     for(unsigned i=0;i<slots;++i){auto &p=ring[i];
-        if(p.id&&!p.quarantined&&p.camera.safe()&&p.core.safe()&&p.final.safe()&&
+        if(p.id&&packet_stages_safe(p)&&
           (!p.tagged||(!p.quarantined&&p.consumption.done()))&&
           (p.bad||p.presented||p.gen!=generation||(p.probe_only?probe_window_elapsed(resolve,p.resolve):resolve>p.resolve+slots))){
             if(p.probe_only)log("FG PROBE_RETIRE resolve=%llu packet=%llu generation=%llu cameraSubmitted=%d cameraDone=%d coreSubmitted=%d coreDone=%d finalSubmitted=%d finalDone=%d bad=%d qpc=%lld",p.resolve,p.id,p.gen,p.camera.submitted,p.camera.fence.done(),p.core.submitted,p.core.fence.done(),p.final.submitted,p.final.fence.done(),p.bad,qpc());
@@ -393,7 +420,7 @@ struct PhysicalOp {
     unsigned a=0,b=0,c=0;
     std::array<char,96> source_name{};
 };
-struct Record {uint64_t id=0;bool known=false,submitted=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;
+struct Record {uint64_t id=0;bool known=false,submitted=false,has_private_stage=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;
     uint64_t probe_lifetime=0;bool probe_open_seen=false,probe_close_seen=false;size_t probe_closed_ops=0;
     unsigned probe_origin=0;size_t probe_closed_writes=0;
     std::vector<ProbeFinalWrite> final_writes;bool probe_final_overflow=false;
@@ -414,14 +441,33 @@ Record &record(ID3D12GraphicsCommandList *cl){
 void add(ID3D12GraphicsCommandList *cl,Op op){
     if(!cl||cl->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
     auto &r=record(cl);
-    if(r.ops.size()>=4096){fatal=true;return;}
+    if(r.ops.size()>=4096){
+        // A stage may already have recorded private GPU work. If the op
+        // cannot be tracked, a later Reset cannot prove it never executed.
+        if(op.packet)if(auto *p=find_packet(op.packet)){p->bad=true;p->quarantined=true;}
+        fatal=true;return;
+    }
     r.ops.push_back(op);
 }
 void invalidate(ID3D12GraphicsCommandList *cl,uint64_t dst,const char *reason=nullptr,unsigned a=0,unsigned b=0,unsigned c=0){if(dst)add(cl,{invalid,dst,0,0,reason,a,b,c});}
 void retire(ID3D12GraphicsCommandList *cl){
     auto &r=record(cl);d13_retire(r.id);
-    for(auto &p:ring)for(auto *s:{&p.camera,&p.core,&p.final})
-        if(s->record==r.id){s->retired=true;if(!s->submitted){p.bad=true;if(s==&p.core){p.core_initialized=false;p.depth.Reset();p.mv.Reset();}if(s==&p.final){p.hud_initialized=false;p.hud.Reset();}}}
+    for(auto &p:ring)for(auto *s:{&p.camera,&p.core,&p.final}){
+        if(s->record!=r.id)continue;
+        s->retired=true;
+        if(!s->submitted){
+            p.bad=true;
+            // Quarantined stages lack a reliable submission proof. Keep
+            // their resources even on Reset. A proven abandoned stage's
+            // recorded transitions did not run; discard assumed states.
+            if(p.quarantined)continue;
+            if(s==&p.core){p.core_initialized=false;p.depth.Reset();p.mv.Reset();}
+            if(s==&p.final){
+                p.hud_initialized=false;p.hud.Reset();p.final_source.Reset();
+                p.owned_color_initialized=false;p.owned_color.Reset();p.owned_source=0;
+            }
+        }
+    }
     r={};r.id=++recording_serial;r.known=true;
 }
 struct Patch{void **slot;void *original;};
@@ -467,8 +513,13 @@ void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEX
     fn(cl,d,x,y,z,s,b);
 }
 HRESULT STDMETHODCALLTYPE reset_list(ID3D12GraphicsCommandList *cl,ID3D12CommandAllocator *a,ID3D12PipelineState *p){
-    auto fn=original<decltype(&reset_list)>(cl,10);auto hr=fn(cl,a,p);
-    if(SUCCEEDED(hr)){std::lock_guard<MetadataMutex> g(lock);retire(cl);probe_record_open(cl,2);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);}return hr;
+    auto fn=original<decltype(&reset_list)>(cl,10);
+    FreezeBoundary call(AZFT_NATIVE_RESET,a,cl);
+    auto hr=fn(cl,a,p);call.finish(hr);
+    if(SUCCEEDED(hr)){
+        FreezeBoundary retirement(AZFT_NATIVE_RETIRE,a,cl);
+        std::lock_guard<MetadataMutex> g(lock);retire(cl);probe_record_open(cl,2);record(cl).probe.pso=reinterpret_cast<uintptr_t>(p);
+    }return hr;
 }
 void STDMETHODCALLTYPE clear_state(ID3D12GraphicsCommandList *cl,ID3D12PipelineState *p){
     auto fn=original<decltype(&clear_state)>(cl,11);
@@ -557,6 +608,13 @@ bool hook_list(ID3D12GraphicsCommandList *cl){
     if(base)probe_list_hooks(cl);return base;
 }
 Stage *stage(Packet &p,Kind k){return k==cam?&p.camera:k==core?&p.core:k==final?&p.final:nullptr;}
+bool begin_stage_submit(Packet &p,Stage *s,uint64_t rec,ID3D12CommandQueue *q,uint64_t current_generation){
+    if(!s||!rec||s->record!=rec||s->submitted||!q){p.bad=true;p.quarantined=true;return false;}
+    // Stale generation cannot be tagged, but its recorded work will run.
+    if(p.gen!=current_generation)p.bad=true;
+    s->queue=q;s->submitted=true;
+    return true;
+}
 // Optional probe-only timeline. One private fence per verified native queue;
 // no game queue reference is retained. The shared metadata lock serializes
 // value allocation and Signal calls. Never share a timeline between queues.
@@ -571,7 +629,8 @@ Fence signal_point(ID3D12CommandQueue *q,ID3D12Fence *native_fence,uint64_t valu
     if(!q||!native_fence||!value)return {};
     Fence f;f.f=native_fence;f.value=value;
     bool prior=probe_internal_signal;probe_internal_signal=true;
-    auto hr=q->Signal(f.f.Get(),f.value);probe_internal_signal=prior;
+    FreezeBoundary call(AZFT_NATIVE_SIGNAL_POINT,q,nullptr,f.f.Get(),f.value);
+    auto hr=q->Signal(f.f.Get(),f.value);call.finish(hr);probe_internal_signal=prior;
     if(FAILED(hr))return {};return f;
 }
 Fence signal(ID3D12CommandQueue *q){
@@ -612,12 +671,20 @@ bool submitted_input_ready(ID3D12CommandQueue *q,const Fence &f,ID3D12CommandQue
 // dependency: already submitted producer work may itself depend on Present.
 
 void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *ls){
+    FreezeBoundary outer(AZFT_NATIVE_EXEC_HOOK,q,ls&&n?ls[0]:nullptr,nullptr,n);
     auto fn=original<decltype(&execute)>(q,10);
-    std::lock_guard<std::recursive_mutex> order(submit_lock);
-    std::lock_guard<std::recursive_mutex> queue_order(queue_submit_lock(q));
-    std::unique_lock<MetadataMutex> guard(lock);
-    if(q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT){guard.unlock();fn(q,n,ls);return;}
+    FreezeBoundary order_wait(AZFT_NATIVE_SUBMIT_LOCK,q);
+    std::lock_guard<std::recursive_mutex> order(submit_lock);order_wait.finish();
+    FreezeBoundary queue_wait(AZFT_NATIVE_QUEUE_LOCK,q);
+    std::lock_guard<std::recursive_mutex> queue_order(queue_submit_lock(q));queue_wait.finish();
+    FreezeBoundary meta_wait(AZFT_NATIVE_METADATA_LOCK,q);
+    std::unique_lock<MetadataMutex> guard(lock);meta_wait.finish();
+    if(q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT){
+        guard.unlock();FreezeBoundary call(AZFT_NATIVE_EXECUTE,q,ls&&n?ls[0]:nullptr,nullptr,n);
+        fn(q,n,ls);return;
+    }
     std::vector<Record*> used;
+    std::vector<uint64_t> submitted_records;
     std::vector<std::pair<uint64_t,Op>> ops;
     // Preserve original recording facts separately from strict repeat rejection.
     bool observe=uav_probe&&gameplay_gate()&&runtime_capture_enabled();
@@ -636,7 +703,11 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     auto forward=[&](uint64_t strict_sub){
         // Interval encloses the actual native call, not the preceding log work.
         auto qid=observed_qid;
-        guard.unlock();auto begin=qpc();fn(q,n,ls);auto end=qpc();guard.lock();
+        guard.unlock();
+        FreezeBoundary call(AZFT_NATIVE_EXECUTE,q,ls&&n?ls[0]:nullptr,nullptr,n,0,0,strict_sub);
+        auto begin=qpc();fn(q,n,ls);auto end=qpc();call.finish();
+        FreezeBoundary metadata_wait(AZFT_NATIVE_METADATA_LOCK,q,nullptr,nullptr,0,0,0,strict_sub);
+        guard.lock();metadata_wait.finish();
         log_physical_execute(q,n,ls,begin,end);
         if(observe_execute&&azplay::detail(owned_play_compact,observe_execute-1,probe_execute_limit)){
             log("FG D5_EXECUTE execute=%llu strictSubmit=%llu generation=%llu queue=%p queueId=%llu tid=%lu lists=%u qpcBegin=%lld qpcEnd=%lld unknownLists=%u emptyLists=%u",
@@ -657,6 +728,12 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         }
         auto &r=it->second;
         if(r.ops.empty()){
+            // CameraBegin can record a draw before CameraEnd publishes the
+            // op; overflow/missing end must never look like abandonment.
+            if(r.has_private_stage)for(auto &p:ring)if(p.id)
+                for(auto *s:{&p.camera,&p.core,&p.final})if(s->record==r.id){
+                    p.bad=true;p.quarantined=true;
+                }
             if(r.work.empty()&&r.final_writes.empty())++empty_lists;
             // A compute descriptor candidate may not create any strict op.
             if(observe&&(!r.work.empty()||!r.final_writes.empty())){
@@ -674,7 +751,24 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         }
         if(repeat){
             d13_repeat(r.id);
-            for(auto &o:r.ops){if(auto *p=find_packet(o.packet))p->bad=true;if(o.dst)lineage.erase(o.dst);}
+            // Last signal on a different queue cannot cover the first
+            // execution. Pin all affected packet resources BEFORE releasing
+            // metadata lock; allocation/Reset can run during forward().
+            for(auto &o:r.ops){
+                if(auto *p=find_packet(o.packet)){
+                    p->bad=true;p->quarantined=true;
+                }
+                if(o.dst)lineage.erase(o.dst);
+            }
+        }
+        // A stage may exist without a matching op (e.g. CameraEnd failed).
+        // Quarantine that packet instead of releasing its recorded work on
+        // a subsequent successful Reset.
+        if(r.has_private_stage)for(auto &p:ring)if(p.id)for(auto k:{cam,core,final}){
+            auto *s=stage(p,k);
+            if(s->record!=r.id)continue;
+            bool found=std::any_of(r.ops.begin(),r.ops.end(),[&](const Op &o){return o.kind==k&&o.packet==p.id;});
+            if(!found){p.bad=true;p.quarantined=true;}
         }
         for(auto o:r.ops){if(repeat){if(o.dst)ops.push_back({r.id,{invalid,o.dst,0,0}});}
             else ops.push_back({r.id,o});}
@@ -708,30 +802,38 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
         }
         auto *p=find_packet(o.packet);if(!p)continue;
         auto *s=stage(*p,o.kind);
-        if(!s||s->record!=rec||s->submitted||p->gen!=generation){p->bad=true;continue;}
-        s->queue=q;s->submitted=true;
+        if(!begin_stage_submit(*p,s,rec,q,generation))continue;
         if(o.kind==final&&!p->bad&&o.dst)lineage[o.dst]={p->id,rec,sub,generation,q,{}};
         if(o.kind==core&&p->token)marker(sl::PCLMarker::eRenderSubmitStart,*p->token);
         log("FG STAGE_SUBMIT stage=%u resolve=%llu packet=%llu gameRecording=%llu nativeRecording=%llu submit=%llu queue=%p generation=%llu",unsigned(o.kind),p->resolve,p->id,s->game_record,rec,sub,q,generation);
     }
+    // Publish exact recording IDs before unlocking. A successful Reset
+    // can replace the Record contents while the driver call is outstanding;
+    // never write "submitted" to a newer recording after returning.
+    for(auto *r:used){
+        if(!r->submitted){
+            r->submitted=true;
+            if(probe_owned_enabled)submitted_records.push_back(r->id);
+        }
+    }
     // Never hold the lineage lock while forwarding into another proxy.
     forward(sub);
-    for(auto *r:used)r->submitted=true;
     Fence f=signal(q);
     if(fence_observe&&observe_execute&&azplay::detail(owned_play_compact,observe_execute-1,probe_execute_limit))probe_track_fence(observe_execute,sub,observed_gen,q,f);
     for(auto &[rec,o]:ops)if(o.kind==probe_full_copy||o.kind==probe_other_copy)
         log("FG PROBE_COPY srcCookie=%llu dstCookie=%llu nativeRecording=%llu submit=%llu queue=%p generation=%llu fullCandidate=%d signalOK=%d fenceValue=%llu fenceDone=%d qpc=%lld",
             o.src,o.dst,rec,sub,q,generation,o.kind==probe_full_copy,bool(f),f.value,f.done(),qpc());
     for(auto &[rec,o]:ops)if(auto *p=find_packet(o.packet)){
-        if(auto *s=stage(*p,o.kind)){s->fence=f;if(!f){p->bad=true;p->quarantined=true;}
-            if(o.kind==final&&p->token)marker(sl::PCLMarker::eRenderSubmitEnd,*p->token);}
+        if(auto *s=stage(*p,o.kind)){
+            if(s->record!=rec||s->queue!=q||!s->submitted){p->bad=true;p->quarantined=true;continue;}
+            if(!s->fence)s->fence=f;
+            if(!f){p->bad=true;p->quarantined=true;}
+            if(o.kind==final&&p->token&&!p->quarantined)marker(sl::PCLMarker::eRenderSubmitEnd,*p->token);
+        }
     }
-    // Repeated submissions are never accepted, but still fence their
-    // private allocations; do not free an in-flight reused recording.
-    for(auto *r:used)for(auto &o:r->ops)if(auto *p=find_packet(o.packet)){
-        if(auto *s=stage(*p,o.kind)){s->fence=f;if(!f)p->quarantined=true;}
-    }
-    if(probe_owned_enabled)for(auto *r:used)d13_submitted(r->id,sub,q,f);
+    // Repeated submissions stay quarantined rather than replacing their
+    // first fence with an incomparable value. Use captured recording IDs.
+    if(probe_owned_enabled)for(auto id:submitted_records)d13_submitted(id,sub,q,f);
     for(auto it=lineage.begin();it!=lineage.end();){
         auto &v=it->second;auto *p=find_packet(v.packet);
         if(!p||p->bad||p->presented||v.gen!=generation||(v.submit==sub&&!f))it=lineage.erase(it);
@@ -1108,6 +1210,9 @@ bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uin
     return result==sl::Result::eOk;
 }
 }
+AZEXPORT void __cdecl azslSetBoundaryTrace(AzftBegin begin,AzftEnd end){
+    if(begin&&end&&!freeze_begin){freeze_end=end;freeze_begin=begin;}
+}
 AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnknown *queue_arg,HWND window,const DXGI_SWAP_CHAIN_DESC1 *desc,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs,IDXGIOutput *out,IDXGISwapChain1 **result){
     ChainQuery chain_query;
     TraceGuard guard("create_chain");
@@ -1332,7 +1437,7 @@ AZEXPORT uint64_t __cdecl azslCameraBegin(ID3D12Device *wrapper,ID3D12GraphicsCo
         d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if(FAILED(device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&p->camera_rb)))){p->bad=true;return 0;}
     }
-    p->camera.record=r.id;p->camera.game_record=recording;*rt=p->camera_heap->GetCPUDescriptorHandleForHeapStart();return p->id;
+    r.has_private_stage=true;p->camera.record=r.id;p->camera.game_record=recording;*rt=p->camera_heap->GetCPUDescriptorHandleForHeapStart();return p->id;
 }
 AZEXPORT void __cdecl azslCameraEnd(ID3D12GraphicsCommandList *cl,uint64_t id){
     std::lock_guard<MetadataMutex> g(lock);auto *p=find_packet(id);auto n=native<ID3D12GraphicsCommandList>(cl);
@@ -1350,7 +1455,7 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
     auto n=native<ID3D12GraphicsCommandList>(cl);if(!fresh||jitter||!n||n.Get()==cl||!hook_list(n.Get())){p->bad=true;return;}
     auto &r=record(n.Get());if(!r.known||r.submitted){p->bad=true;return;}
     auto d=native<ID3D12Resource>(depth),m=native<ID3D12Resource>(mv);
-    p->core.record=r.id;p->core.game_record=recording;p->reset=reset!=0;
+    r.has_private_stage=true;p->core.record=r.id;p->core.game_record=recording;p->reset=reset!=0;
     // Record the stage even on partial allocation failure, so resources
     // stay alive until that recording is retired and its fence completes.
     bool a=clone(n.Get(),d.Get(),p->depth,rw,rh,DXGI_FORMAT_R32_FLOAT,(D3D12_RESOURCE_STATES)state,p->core_initialized);
@@ -1372,7 +1477,8 @@ static void azsl_final_impl(ID3D12GraphicsCommandList *cl,ID3D12Resource *target
     if(!n||n.Get()==cl||!hook_list(n.Get())||!t||!h){p->bad=true;return;}
     auto &r=record(n.Get());uint64_t id=cookie(t.Get()),probe=p->probe_only?observed_cookie(t.Get()):0;
     if(!r.known||r.submitted||(!id&&!probe)){p->bad=true;return;}
-    p->final.record=r.id;p->final.game_record=recording;
+    r.has_private_stage=true;p->final.record=r.id;p->final.game_record=recording;
+    p->final_source=h;
     bool ok=clone(n.Get(),h.Get(),p->hud,ow,oh,DXGI_FORMAT_R10G10B10A2_UNORM,D3D12_RESOURCE_STATE_RENDER_TARGET,p->hud_initialized);
     p->hud_initialized=ok;if(!ok){p->bad=true;p->quarantined=true;}
     if(probe_owned_enabled&&!p->bad)d13_final(*p,n.Get(),t.Get(),id);

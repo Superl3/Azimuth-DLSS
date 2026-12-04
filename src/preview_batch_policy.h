@@ -11,21 +11,53 @@ static inline unsigned azvis_owned_play_duration_ms(unsigned seconds){
 static inline uint64_t azpv_fence_complete(uint64_t completed,uint64_t expected){
     return completed==UINT64_MAX?UINT64_MAX:(expected&&completed>=expected?1u:0u);
 }
-enum {PV_RECORDED=1,PV_SUBMITTED,PV_SAVED,PV_FAILED};
+enum {PV_RECORDED=1,PV_SUBMITTED,PV_SAVED,PV_FAILED,PV_ABANDONED,PV_SUBMITTING};
 typedef struct {int state,current;} AzpvBatchLife;
 static inline int azpv_can_append(AzpvBatchLife b,uint64_t old_recording,uint64_t recording) {
     return b.state==PV_RECORDED&&b.current&&recording&&old_recording==recording;
 }
 static inline void azpv_on_reset(AzpvBatchLife *b) {
     b->current=0;
-    if(b->state==PV_RECORDED)b->state=PV_FAILED;
+    if(b->state==PV_RECORDED)b->state=PV_ABANDONED;
+}
+/* Reserve before crossing the driver/SDK boundary. SUBMITTING and FAILED
+   pin all group resources; Reset can retire the list, not the submission.
+   Never infer a successful submission from a failed/repeated Execute. */
+static inline int azpv_begin_submit(AzpvBatchLife *b,unsigned matches) {
+    if(!matches||!b->current)return 0;
+    if(matches!=1||b->state!=PV_RECORDED){b->state=PV_FAILED;return 0;}
+    b->state=PV_SUBMITTING;return 1;
+}
+static inline void azpv_finish_submit(AzpvBatchLife *b,int signaled) {
+    if(b->state==PV_SUBMITTING)b->state=signaled?PV_SUBMITTED:PV_FAILED;
 }
 static inline void azpv_on_submit(AzpvBatchLife *b,unsigned matches,int signaled) {
-    if(!matches||!b->current)return;
-    b->state=(matches==1&&b->state==PV_RECORDED&&signaled)?PV_SUBMITTED:PV_FAILED;
+    if(azpv_begin_submit(b,matches))azpv_finish_submit(b,signaled);
+}
+static inline uint64_t azpv_next_fence_value(uint64_t last) {
+    return last<UINT64_MAX-1?last+1:0;
+}
+/* Queue Wait failed after the consumer was recorded. Timeout alone
+   never authorizes execution. The only recoverable live-device outcome is
+   exact producer completion; removal is not a successful fence. */
+enum {PV_DEP_RETRY,PV_DEP_READY,PV_DEP_REMOVED,PV_DEP_FATAL};
+static inline int azpv_dependency_recovery(uint64_t completed,uint64_t expected,int device_alive,int elapsed) {
+    if(completed==UINT64_MAX||!device_alive)return PV_DEP_REMOVED;
+    if(!expected)return PV_DEP_FATAL;
+    if(completed>=expected)return PV_DEP_READY;
+    return elapsed?PV_DEP_FATAL:PV_DEP_RETRY;
 }
 static inline int azpv_can_map(AzpvBatchLife b,uint64_t completed) {
     return b.state==PV_SUBMITTED&&!b.current&&completed>=1&&completed!=UINT64_MAX;
+}
+/* Discarded recordings have no GPU consumer, but their recorded resource
+   transitions never executed. Release, do not cache their assumed states.
+   Failed/ambiguous submissions and removal are never normal retirement. */
+static inline int azpv_can_retire(AzpvBatchLife b,uint64_t completed) {
+    return !b.current&&(b.state==PV_ABANDONED||azpv_can_map(b,completed));
+}
+static inline int azpv_can_cache(AzpvBatchLife b,uint64_t completed) {
+    return azpv_can_map(b,completed);
 }
 /* A private SR snapshot is immutable only after the producer recording
    is retired and its fence completes, or earlier in the same recording. */

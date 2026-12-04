@@ -76,109 +76,157 @@ static void azdx_d61_phase(unsigned long long id,const char *phase,HRESULT hr){
 }
 static HRESULT STDMETHODCALLTYPE azdx_present(IDXGISwapChain1 *sc,UINT sync,UINT flags){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT);
+    AzftEntry *outer=azft_begin(AZFT_PRESENT_HOOK,sc,NULL,NULL,flags,0,0,azdx_parent_call);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present));
-    if(!original)return E_UNEXPECTED;
+    if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     unsigned long long id=azdx_begin(sc,"Present",sync,flags);
     unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
     int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
     if(diagnostic)azdx_d61_phase(id,"before_enter",E_PENDING);
-    int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
+    int tagged=0;
+    if(azsl_before&&sc==azsl_managed_chain){
+        AzftEntry *sdk=azft_begin(AZFT_SDK_BEFORE,sc,NULL,NULL,flags,0,0,id);
+        tagged=azsl_before(sc,flags,id);azft_end(sdk,tagged?S_OK:S_FALSE);
+    }
     if(azsl_owned_physical&&parent&&sc!=azsl_managed_chain)azsl_owned_physical(sc,flags,parent,id);
     if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
     int transition=id&&azsl_transition_trace&&sc==azsl_managed_chain;
     long long forward_begin=transition?azvis_qpc():0;
-    HRESULT hr=original(sc,sync,flags);
+    AzftEntry *forward=azft_begin(AZFT_PRESENT,sc,NULL,NULL,flags,0,0,id);
+    HRESULT hr=original(sc,sync,flags);azft_end(forward,hr);
     long long forward_end=transition?azvis_qpc():0;
     if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
     if(tagged&&azsl_after){
         if(diagnostic)azdx_d61_phase(id,"after_enter",hr);
-        azsl_after(hr);
+        AzftEntry *sdk=azft_begin(AZFT_SDK_AFTER,sc,NULL,NULL,(uint32_t)hr,0,0,id);
+        azsl_after(hr);azft_end(sdk,S_OK);
         if(diagnostic)azdx_d61_phase(id,"after_return",hr);
     }
     /* Captured around the forwarded call only. Emit after SDK processing
        so logging cannot move the timestamp or delay its PresentEnd marker. */
     if(transition)log_msg("DXGI PRESENT_FORWARD call=%llu parentCall=%llu chain=%p method=Present pid=%lu flags=%u hr=%08lx qpcBegin=%lld qpcEnd=%lld",
         id,parent,(void *)sc,(unsigned long)GetCurrentProcessId(),flags,(unsigned long)hr,forward_begin,forward_end);
-    azdx_end(id,hr);azdx_parent_call=parent;return hr;
+    azdx_end(id,hr);azdx_parent_call=parent;azft_end(outer,hr);return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_present1(IDXGISwapChain1 *sc,UINT sync,UINT flags,const DXGI_PRESENT_PARAMETERS *params){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT,const DXGI_PRESENT_PARAMETERS *);
+    AzftEntry *outer=azft_begin(AZFT_PRESENT1_HOOK,sc,NULL,NULL,flags,0,0,azdx_parent_call);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1));
-    if(!original)return E_UNEXPECTED;
+    if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     unsigned long long id=azdx_begin(sc,"Present1",sync,flags);
     unsigned long long parent=azdx_parent_call;if(id)azdx_parent_call=id;
     int diagnostic=id&&sc==azsl_managed_chain&&azsl_d61_active_trace();
     if(diagnostic)azdx_d61_phase(id,"before_enter",E_PENDING);
-    int tagged=azsl_before&&sc==azsl_managed_chain?azsl_before(sc,flags,id):0;
+    int tagged=0;
+    if(azsl_before&&sc==azsl_managed_chain){
+        AzftEntry *sdk=azft_begin(AZFT_SDK_BEFORE,sc,NULL,NULL,flags,0,0,id);
+        tagged=azsl_before(sc,flags,id);azft_end(sdk,tagged?S_OK:S_FALSE);
+    }
     if(azsl_owned_physical&&parent&&sc!=azsl_managed_chain)azsl_owned_physical(sc,flags,parent,id);
     if(diagnostic)azdx_d61_phase(id,"forward_enter",E_PENDING);
     int transition=id&&azsl_transition_trace&&sc==azsl_managed_chain;
     long long forward_begin=transition?azvis_qpc():0;
-    HRESULT hr=original(sc,sync,flags,params);
+    AzftEntry *forward=azft_begin(AZFT_PRESENT1,sc,NULL,NULL,flags,0,0,id);
+    HRESULT hr=original(sc,sync,flags,params);azft_end(forward,hr);
     long long forward_end=transition?azvis_qpc():0;
     if(diagnostic)azdx_d61_phase(id,"forward_return",hr);
     if(tagged&&azsl_after){
         if(diagnostic)azdx_d61_phase(id,"after_enter",hr);
-        azsl_after(hr);
+        AzftEntry *sdk=azft_begin(AZFT_SDK_AFTER,sc,NULL,NULL,(uint32_t)hr,0,0,id);
+        azsl_after(hr);azft_end(sdk,S_OK);
         if(diagnostic)azdx_d61_phase(id,"after_return",hr);
     }
     if(transition)log_msg("DXGI PRESENT_FORWARD call=%llu parentCall=%llu chain=%p method=Present1 pid=%lu flags=%u hr=%08lx qpcBegin=%lld qpcEnd=%lld",
         id,parent,(void *)sc,(unsigned long)GetCurrentProcessId(),flags,(unsigned long)hr,forward_begin,forward_end);
-    azdx_end(id,hr);azdx_parent_call=parent;return hr;
+    azdx_end(id,hr);azdx_parent_call=parent;azft_end(outer,hr);return hr;
+}
+static void azdx_change_trace(IDXGISwapChain1 *sc,unsigned op,unsigned value,HRESULT hr){
+    AzftEntry *sdk=azft_begin(AZFT_SDK_CHANGE,sc,NULL,NULL,value,0,0,op);
+    azsl_change(sc,op,value,hr);azft_end(sdk,S_OK);
 }
 static void azdx_resize_guard(const char *method,void *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt){
-    if(azsl_managed_chain){if(sc==(void *)azsl_managed_chain&&azsl_change){InterlockedExchange(&azsl_profile_ready,0);azsl_change(azsl_managed_chain,0,0,S_OK);}}
+    if(azsl_managed_chain){if(sc==(void *)azsl_managed_chain&&azsl_change){InterlockedExchange(&azsl_profile_ready,0);azdx_change_trace(azsl_managed_chain,0,0,S_OK);}}
     else if(azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("swapchain_resize");}
     log_msg("DXGI RESIZE_BEGIN method=%s chain=%p size=%ux%u buffers=%u fmt=%u trialDisabled=%d qpc=%lld",
         method,sc,w,h,count,(unsigned)fmt,azvis_observing(),azvis_qpc());
 }
 static HRESULT STDMETHODCALLTYPE azdx_resize(IDXGISwapChain1 *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt,UINT flags){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,UINT,UINT,UINT,DXGI_FORMAT,UINT);
+    AzftEntry *outer=azft_begin(AZFT_RESIZE_HOOK,sc,NULL,NULL,((uint64_t)w<<32)|h,0,0,0);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeBuffers));
-    if(!original)return E_UNEXPECTED;
+    if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     azdx_resize_guard("ResizeBuffers",(void *)sc,count,w,h,fmt);
-    HRESULT hr=original(sc,count,w,h,fmt,flags);
-    if(sc==azsl_managed_chain&&azsl_change){azsl_change(sc,1,0,hr);azsl_update_ready();}
+    AzftEntry *forward=azft_begin(AZFT_RESIZE,sc,NULL,NULL,((uint64_t)w<<32)|h,0,0,0);
+    HRESULT hr=original(sc,count,w,h,fmt,flags);azft_end(forward,hr);
+    if(sc==azsl_managed_chain&&azsl_change){azdx_change_trace(sc,1,0,hr);azsl_update_ready();}
     log_msg("DXGI RESIZE_END method=ResizeBuffers chain=%p hr=%08lx qpc=%lld",(void *)sc,(unsigned long)hr,azvis_qpc());
-    return hr;
+    azft_end(outer,hr);return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_resize1(IDXGISwapChain3 *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt,UINT flags,const UINT *masks,IUnknown *const *queues){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain3 *,UINT,UINT,UINT,DXGI_FORMAT,UINT,const UINT *,IUnknown *const *);
+    AzftEntry *outer=azft_begin(AZFT_RESIZE1_HOOK,sc,NULL,NULL,((uint64_t)w<<32)|h,0,0,0);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain3Vtbl,ResizeBuffers1));
-    if(!original)return E_UNEXPECTED;
+    if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     azdx_resize_guard("ResizeBuffers1",(void *)sc,count,w,h,fmt);
-    HRESULT hr=original(sc,count,w,h,fmt,flags,masks,queues);
-    if((void *)sc==(void *)azsl_managed_chain&&azsl_change){azsl_change(azsl_managed_chain,1,0,hr);azsl_update_ready();}
+    AzftEntry *forward=azft_begin(AZFT_RESIZE1,sc,NULL,NULL,((uint64_t)w<<32)|h,0,0,0);
+    HRESULT hr=original(sc,count,w,h,fmt,flags,masks,queues);azft_end(forward,hr);
+    if((void *)sc==(void *)azsl_managed_chain&&azsl_change){azdx_change_trace(azsl_managed_chain,1,0,hr);azsl_update_ready();}
     log_msg("DXGI RESIZE_END method=ResizeBuffers1 chain=%p hr=%08lx qpc=%lld",(void *)sc,(unsigned long)hr,azvis_qpc());
-    return hr;
+    azft_end(outer,hr);return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_color(IDXGISwapChain3 *sc,DXGI_COLOR_SPACE_TYPE color){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain3 *,DXGI_COLOR_SPACE_TYPE);
+    AzftEntry *outer=azft_begin(AZFT_COLOR_HOOK,sc,NULL,NULL,color,0,0,0);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain3Vtbl,SetColorSpace1));
-    if(!original)return E_UNEXPECTED;
+    if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     int managed=(void *)sc==(void *)azsl_managed_chain&&azsl_change;
     if(managed){
-        azsl_change(azsl_managed_chain,3,(unsigned)color,E_PENDING);
+        azdx_change_trace(azsl_managed_chain,3,(unsigned)color,E_PENDING);
         azsl_update_ready();
     }
-    HRESULT hr=original(sc,color);
-    if(managed){azsl_change(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}
+    AzftEntry *forward=azft_begin(AZFT_COLOR,sc,NULL,NULL,color,0,0,0);
+    HRESULT hr=original(sc,color);azft_end(forward,hr);
+    if(managed){azdx_change_trace(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}
     else if(!azsl_managed_chain&&SUCCEEDED(hr)&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("colorspace_change");}
     log_msg("DXGI COLORSPACE chain=%p value=%u hr=%08lx trialDisabled=%d qpc=%lld",(void *)sc,(unsigned)color,(unsigned long)hr,SUCCEEDED(hr)&&azvis_observing(),azvis_qpc());
-    return hr;
+    azft_end(outer,hr);return hr;
+}
+/* Observe only. Do not manufacture SDK mode-change notifications for
+   fullscreen or target changes; existing swapchain lifecycle owns those. */
+static HRESULT STDMETHODCALLTYPE azdx_fullscreen(IDXGISwapChain1 *sc,BOOL fullscreen,IDXGIOutput *target){
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,BOOL,IDXGIOutput *);
+    AzftEntry *call=azft_begin(AZFT_FULLSCREEN,sc,NULL,NULL,(uint32_t)fullscreen,0,0,(uintptr_t)target);
+    Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState));
+    HRESULT hr=original?original(sc,fullscreen,target):E_UNEXPECTED;
+    azft_end(call,hr);return hr;
+}
+static HRESULT STDMETHODCALLTYPE azdx_resize_target(IDXGISwapChain1 *sc,const DXGI_MODE_DESC *mode){
+    typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,const DXGI_MODE_DESC *);
+    AzftEntry *call=azft_begin(AZFT_RESIZE_TARGET,sc,NULL,NULL,mode?((uint64_t)mode->Width<<32)|mode->Height:0,0,0,0);
+    Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeTarget));
+    HRESULT hr=original?original(sc,mode):E_UNEXPECTED;
+    azft_end(call,hr);return hr;
 }
 static void azdx_install(IDXGISwapChain1 *sc){
     char value[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PRESENT_TRACE",value,sizeof(value));
     int play=dlss_sr_play_mode();
-    if(!sc||(!play&&!azsl_requested()&&(n!=1||value[0]!='1')))return;
+    if(!sc||(!play&&!azsl_requested()&&!azft_enabled()&&(n!=1||value[0]!='1')))return;
     int p=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present),(void *)azdx_present);
     int p1=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1),(void *)azdx_present1);
     int r=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeBuffers),(void *)azdx_resize);
+    if(azft_enabled()){
+        azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
+        azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeTarget),(void *)azdx_resize_target);
+    }
     int p3=0,p13=0,r3=0,r1=0,color=0;
     uintptr_t id3=0;
     IDXGISwapChain3 *s3=NULL;
     if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)sc,&IID_IDXGISwapChain3,(void **)&s3))&&s3){
         id3=(uintptr_t)s3;
+        if(azft_enabled()){
+            azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
+            azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeTarget),(void *)azdx_resize_target);
+        }
         p3=play?0:azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,Present),(void *)azdx_present);
         p13=play?0:azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,Present1),(void *)azdx_present1);
         r3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeBuffers),(void *)azdx_resize);
