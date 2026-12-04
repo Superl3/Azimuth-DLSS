@@ -22,8 +22,16 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
     UINT lock_trace=GetPrivateProfileIntW(L"Play",L"LockTrace",0,ini);
     UINT motion_trace=GetPrivateProfileIntW(L"Play",L"MotionGapTrace",0,ini);
-    UINT lean_hdr=GetPrivateProfileIntW(L"Quality",L"LeanHDR",0,ini);
-    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||lean_hdr>1){
+    UINT perf=GetPrivateProfileIntW(L"Quality",L"PerformanceProfile",0,ini);
+    UINT lean_hdr=GetPrivateProfileIntW(L"Quality",L"LeanHDR",perf!=0,ini);
+    UINT pool=GetPrivateProfileIntW(L"Quality",L"ResourcePool",perf!=0,ini);
+    UINT direct_sr=GetPrivateProfileIntW(L"Quality",L"DirectSROutput",perf!=0,ini);
+    UINT lean_fg=GetPrivateProfileIntW(L"Quality",L"LeanFG",perf!=0,ini);
+    UINT hud=GetPrivateProfileIntW(L"Quality",L"HUDPrecompute",perf!=0,ini);
+    UINT final=GetPrivateProfileIntW(L"Quality",L"ReplaceNativeFinal",perf!=0,ini);
+    UINT postfx=GetPrivateProfileIntW(L"Quality",L"ReplaceNativePostFX",perf==2,ini);
+    UINT gpu_timing=GetPrivateProfileIntW(L"Play",L"GPUTiming",0,ini);
+    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1){
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
@@ -66,6 +74,14 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_LOCK_TRACE",lock_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_MOTION_GAP_TRACE",motion_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_LEAN_HDR",lean_hdr?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_RESOURCE_POOL",pool?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_DIRECT_SR_OUTPUT",direct_sr?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_LEAN_FG",lean_fg?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_HUD_PRECOMPUTE",hud?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_FINAL",final?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_POSTFX",postfx?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_GPU_TIMING",gpu_timing?L"1":L"0");
+    log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);
     InterlockedExchange(&azperf_compact_log,!transition_trace&&!motion_trace&&!lock_trace);
     log_msg("SR PERF_CONFIG leanHDR=%u compactLog=%d motionTrace=%u",lean_hdr,!transition_trace&&!motion_trace&&!lock_trace,motion_trace);
     SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");

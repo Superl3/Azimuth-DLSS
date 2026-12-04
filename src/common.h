@@ -26,6 +26,8 @@ void hooks_lod_profile_report(unsigned rw,unsigned rh,unsigned ow,unsigned oh);
 int dlss_sr_play_available(void);
 void dlss_sr_play_disable(const char *reason);
 void dlss_sr_play_miss(void);
+ID3D12Resource *hooks_preview_acquire_output(ID3D12GraphicsCommandList *cl,UINT w,UINT h);
+void hooks_preview_finish_output(ID3D12Resource *out);
 void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID3D12Resource *depth,ID3D12Resource *motion,ID3D12Resource *out,D3D12_RESOURCE_STATES read_state,int reset,int jitter_used,float jx,float jy,int fresh_mv);
 unsigned dlss_debug_ini_uint(const wchar_t *key,unsigned fallback);
 ID3D12Resource *dlss_sr_route_output(void);

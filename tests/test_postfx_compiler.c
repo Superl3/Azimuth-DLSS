@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../src/postfx_dxbc.h"
+#include "../src/postfx_downsample_shader.h"
 #include "../src/fh2_blur_dxbc.h"
 #include "../src/visible_merge_shader.h"
 #include "../src/games/fh2.c"
@@ -17,9 +18,10 @@ int main(void) {
     CompileFn compile=(CompileFn)(void *)GetProcAddress(mod,"D3DCompile");
     DisasmFn disasm=(DisasmFn)(void *)GetProcAddress(mod,"D3DDisassemble");
     assert(compile&&disasm);
-    for(unsigned direct=0;direct<2;++direct){
-        char shader[sizeof(azvis_merge_hlsl)+256];
-        int len=snprintf(shader,sizeof(shader),"#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_DELTA 1\n#define AZVIS_SCENE 0\n#define AZVIS_RW 2592\n#define AZVIS_RH 1080\n#define AZVIS_OW 3840\n#define AZVIS_OH 1600\n%s",direct,azvis_merge_hlsl);
+    for(unsigned mode=0;mode<4;++mode){
+        unsigned direct=mode!=0;
+        char shader[sizeof(azvis_merge_hlsl)+384];
+        int len=snprintf(shader,sizeof(shader),"#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_PRECOMPUTE %u\n#define AZVIS_HUD_PRECOMPUTE_READ %u\n#define AZVIS_HUD_DELTA 1\n#define AZVIS_SCENE 0\n#define AZVIS_RW 2592\n#define AZVIS_RH 1080\n#define AZVIS_OW 3840\n#define AZVIS_OH 1600\n%s",direct,mode==2,mode==3,azvis_merge_hlsl);
         assert(len>0&&(size_t)len<sizeof(shader));
         ID3DBlob *m=NULL,*e=NULL,*a=NULL;
         HRESULT h=compile(shader,(size_t)len,"hdr_merge_fixture",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&m,&e);
@@ -31,7 +33,16 @@ int main(void) {
         else assert(strstr(asm_text,"dcl_resource_texture2darray"));
         ID3D10Blob_Release(a);ID3D10Blob_Release(m);
     }
-    puts("PASS: array and direct HDR delta shader compiler fixtures");
+    puts("PASS: array/direct HDR delta and low-resolution HUD compiler fixtures");
+    {
+        char shader[sizeof(azrp_down_shader)+100];
+        int len=snprintf(shader,sizeof(shader),"#define AZ_RW 2592.0\n#define AZ_RH 1080.0\n%s",azrp_down_shader);
+        ID3DBlob *m=NULL,*e=NULL;
+        HRESULT h=compile(shader,(size_t)len,"native_postfx_downsample",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&m,&e);
+        if(FAILED(h)&&e)fprintf(stderr,"%s\n",(const char *)ID3D10Blob_GetBufferPointer(e));
+        assert(SUCCEEDED(h)&&m);if(e)ID3D10Blob_Release(e);ID3D10Blob_Release(m);
+    }
+    puts("PASS: exact native PostFX downsample shader compiler fixture");
     const char *source="Texture2D<float4> t:register(t0); float4 main(float4 p:SV_Position):SV_Target { return t.Load(int3(int2(p.xy),0)); }";
     ID3DBlob *code=NULL,*err=NULL,*asm0=NULL,*asm1=NULL;
     HRESULT hr=compile(source,strlen(source),"fixture",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);

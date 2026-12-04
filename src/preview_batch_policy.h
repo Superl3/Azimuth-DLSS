@@ -8,6 +8,9 @@ static inline unsigned azvis_duration_ms(unsigned seconds){
 static inline unsigned azvis_owned_play_duration_ms(unsigned seconds){
     return seconds>=10u&&seconds<=600u?seconds*1000u:10000u;
 }
+static inline uint64_t azpv_fence_complete(uint64_t completed,uint64_t expected){
+    return completed==UINT64_MAX?UINT64_MAX:(expected&&completed>=expected?1u:0u);
+}
 enum {PV_RECORDED=1,PV_SUBMITTED,PV_SAVED,PV_FAILED};
 typedef struct {int state,current;} AzpvBatchLife;
 static inline int azpv_can_append(AzpvBatchLife b,uint64_t old_recording,uint64_t recording) {

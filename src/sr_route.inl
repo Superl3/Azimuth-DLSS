@@ -596,6 +596,7 @@ static AztDesc *azt_bound_srv(ListState *s,const AztRange *r,UINT k) {
    A recorded bound SRV is evidence of binding, not evidence the shader samples it. */
 static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int role,int start_zero) {
     if(!sr_trace_enabled() || !s)return 0;
+    if(InterlockedCompareExchange(&azperf_compact_log,0,0)&&dlss_owned_runtime_supported()&&dlss_sr_mode()!=AZSR_ROUTE)return 0;
     AcquireSRWLockExclusive(&azt_lock);
     if((dlss_sr_debug_mode() && !azdbg.active) || !azt_pending.scene || (!azt_budget && dlss_sr_mode()!=AZSR_ROUTE)){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     AztDesc *target=NULL;

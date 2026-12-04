@@ -617,6 +617,8 @@ static const ViewEntry *view_find(SIZE_T handle) {
 
 #include "sr_route.inl"
 #include "fg_trace.inl"
+static void(STDMETHODCALLTYPE *real_ResolveQueryData)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT,UINT,ID3D12Resource *,UINT64);
+static void(STDMETHODCALLTYPE *real_EndQuery)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT);
 #include "debug_trace.inl"
 #include "sr_route_hooks.inl"
 #include "fh2_motion_trace.inl"
@@ -1023,7 +1025,7 @@ static void azguide_record(ID3D12GraphicsCommandList *cl,ListState *s,UINT w,UIN
 }
 /* Render only the validated 64x1 camera shader into a sidecar ring slot. */
 static void azsl_record_camera(ID3D12GraphicsCommandList *cl,ListState *s,UINT w,UINT h,UINT vc,UINT ic,UINT sv,UINT si){
-    if(!azsl_live_available()||!azsl_camera_begin||!azsl_camera_end||w!=2592||h!=1080||vc!=3||ic!=1||sv||si||
+    if(!azsl_live_available()||!azsl_fg_work_requested()||!azsl_camera_begin||!azsl_camera_end||w!=2592||h!=1080||vc!=3||ic!=1||sv||si||
        !s||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
        s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
     AcquireSRWLockExclusive(&azt_lock);
@@ -1389,14 +1391,19 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     } else if (role == ROLE_MV && s) {
         azprod_note_mv(s,variant);
         if(s->num_vp)sr_trace_native_velocity(s);
-        if (s->num_vp && variant && !dlss_sr_trace_only()) record_mv_pass(cl, s, variant, vc, ic, sv, si);
+        if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())) record_mv_pass(cl, s, variant, vc, ic, sv, si);
     }
     fg_trace_draw(cl,s,vc,ic,role,0);
     if (sr_trace_draw(cl,s,vc,ic,role,sv==0 && si==0)) return;
+    int pending=role==ROLE_NONE&&vc==3&&ic==1&&!sv&&!si?preview_before_candidate(s):0;
+    if(pending){
+        visible_trace_draw(cl,s,vc,ic,0,sv,0,si);
+        preview_after_draw(cl,s,1,pending);return;
+    }
     real_DrawInstanced(cl, vc, ic, sv, si);
     if(role==ROLE_NONE){
         visible_trace_draw(cl,s,vc,ic,0,sv,0,si);
-        if(vc==3&&ic==1)preview_after_draw(cl,s,sv==0&&si==0);
+        if(vc==3&&ic==1)preview_after_draw(cl,s,sv==0&&si==0,0);
     }
 }
 
@@ -1424,7 +1431,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     } else if (role == ROLE_MV && s) {
         azprod_note_mv(s,variant);
         if(s->num_vp)sr_trace_native_velocity(s);
-        if (s->num_vp && variant && !dlss_sr_trace_only()) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
+        if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
     }
     fg_trace_draw(cl,s,index_count,instance_count,role,1);
     if (sr_trace_draw(cl,s,index_count,instance_count,role,start_index==0 && base_vertex==0 && start_instance==0)) return;

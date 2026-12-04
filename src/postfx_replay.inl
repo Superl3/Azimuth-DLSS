@@ -3,6 +3,7 @@
    loads. This is a baseline, not yet SR t0 substitution or visible routing.
    Opt-in, fixed 1280x720 -> 1920x1080, at most two isolated RTVs. */
 #include "postfx_dxbc.h"
+#include "postfx_downsample_shader.h"
 #include "fh2_blur_policy.h"
 #include "fh2_blur_dxbc.h"
 static unsigned azrp_blur_mode=AZBLUR_NATIVE;
@@ -19,9 +20,9 @@ static AzReplayProfile azrp_profile;
 #include "replay_bindings.inl"
 #include "replay_deferred_pso.inl"
 #define AZRP_MAX 8
-static int azrp_enabled;
+static int azrp_enabled,azrp_downsample;
 static SRWLOCK azrp_lock=SRWLOCK_INIT;
-static struct {ID3D12PipelineState *original,*variant,*blur;} azrp_psos[AZRP_MAX];
+static struct {ID3D12PipelineState *original,*variant,*blur,*down;} azrp_psos[AZRP_MAX];
 static unsigned azrp_attempts;
 static int azrp_auto;
 static volatile LONG azrp_profile_ready;
@@ -34,6 +35,7 @@ static unsigned azrp_surface_count;
 static void postfx_replay_init(void) {
     char b[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_POSTFX_REPLAY",b,sizeof(b));
     int requested=n==1&&b[0]=='1';
+    azrp_downsample=azsl_d61_env(L"FH2_REPLACE_NATIVE_POSTFX");
     char output[32]={0};DWORD len=GetEnvironmentVariableA("AZIMUTH_SR_OUTPUT",output,sizeof(output));
     char render[32]={0};DWORD rn=GetEnvironmentVariableA("AZIMUTH_SR_RENDER",render,sizeof(render));
     azrp_auto=rn==4&&!strcmp(render,"auto");
@@ -88,6 +90,18 @@ static void postfx_replay_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12
     if(FAILED(hr)||!variant){log_msg("POSTFX REPLAY PSO create failed hr=%08lx",(unsigned long)hr);goto done;}
     ID3D12PipelineState_AddRef(pso);azrp_psos[slot].original=pso;azrp_psos[slot].variant=variant;
     log_msg("POSTFX REPLAY PSO ready original=%p variant=%p remappedPositionLoads=2",(void *)pso,(void *)variant);
+    if(azrp_downsample){
+        char source[sizeof(azrp_down_shader)+100];
+        int n=snprintf(source,sizeof(source),"#define AZ_RW %u.0\n#define AZ_RH %u.0\n%s",azrp_profile.rw,azrp_profile.rh,azrp_down_shader);
+        ID3DBlob *sh=n>0&&(size_t)n<sizeof(source)?compile(source,"main","ps_5_0"):NULL;
+        if(sh){
+            desc.PS.pShaderBytecode=ID3D10Blob_GetBufferPointer(sh);desc.PS.BytecodeLength=ID3D10Blob_GetBufferSize(sh);
+            HRESULT hr_down=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&azrp_psos[slot].down);
+            if(FAILED(hr_down)&&azrp_psos[slot].down){ID3D12PipelineState_Release(azrp_psos[slot].down);azrp_psos[slot].down=NULL;}
+            ID3D10Blob_Release(sh);
+        }
+        log_msg("SR POSTFX_DOWNSAMPLE_PSO original=%p ready=%d",(void *)pso,azrp_psos[slot].down!=NULL);
+    }
     unsigned strength=azblur_variant(azrp_blur_mode);
     if(strength<AZBLUR_NATIVE){
         /* Baseline always exists. The original exact hash has already been
@@ -121,7 +135,8 @@ static int azrp_accept_profile(unsigned rw,unsigned rh,unsigned ow,unsigned oh){
     }
     log_msg("SR AUTO_PROFILE_LATCH render=%ux%u output=%ux%u fixedUntilRestart=1",rw,rh,ow,oh);return 1;
 }
-static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListState *s,unsigned long long resolve,const AzrpBindings *bindings,AzrpSurface *owned) {
+static uint64_t azrp_surface_reuse,azrp_heap_reuse;
+static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListState *s,unsigned long long resolve,const AzrpBindings *bindings,AzrpSurface *owned,AzrpSurface *cached) {
     if(!azrp_enabled||!azrp_ready()||!s||!cl||s->num_rtv!=1||s->has_dsv||s->num_vp!=1||s->num_sc!=1||
        s->vp_jittered||s->vp[0].Width!=(float)azrp_profile.rw||s->vp[0].Height!=(float)azrp_profile.rh||
        s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->trace_predicated||s->trace_queries||
@@ -146,10 +161,12 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
     rd.DepthOrArraySize=1;rd.MipLevels=1;rd.Format=DXGI_FORMAT_R10G10B10A2_UNORM;rd.SampleDesc.Count=1;
     rd.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     ID3D12Resource *image=NULL;
-    if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,(void **)&image))||!image)return NULL;
+    if(cached&&cached->image){image=cached->image;cached->image=NULL;++azrp_surface_reuse;}
+    else if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,(void **)&image))||!image)return NULL;
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=1;
     ID3D12DescriptorHeap *heap=NULL;
-    if(!real_CreateDescriptorHeap||FAILED(real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&heap))||!heap){ID3D12Resource_Release(image);return NULL;}
+    if(cached&&cached->rtv){heap=cached->rtv;cached->rtv=NULL;++azrp_heap_reuse;}
+    else if(!real_CreateDescriptorHeap||FAILED(real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&heap))||!heap){ID3D12Resource_Release(image);return NULL;}
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&rtv);
     real_CreateRenderTargetView(g_device,image,NULL,rtv);
     AzrpSurface *surface=owned?owned:&azrp_surfaces[azrp_surface_count++];
@@ -187,4 +204,29 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
         if(old!=key||row<=4||row%120==0)log_msg("SR BLUR_REPLAY resolve=%llu requested=%u applied=%u t3Format=%u t3Compatible=%u variant=%d fgRequestKnown=%d historySupported=%d bypass=%d nativePreserved=1 qpc=%lld",resolve,desired,applied,bindings->blur_velocity_format,bindings->blur_velocity_ok,blur_variant!=NULL,fg_known,history_supported,bypass,azt_life_qpc());
     }
     return image;
+}
+
+static int postfx_downsample_draw(ID3D12GraphicsCommandList *cl,ListState *s,const AzrpBindings *b,ID3D12Resource *image){
+    if(!azrp_downsample||!b||!b->down_ready||!image||!s||s->num_vp!=1||s->num_sc!=1||s->num_rtv!=1||s->has_dsv||
+       s->vp[0].Width!=(float)azrp_profile.rw||s->vp[0].Height!=(float)azrp_profile.rh||
+       s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->sc[0].left||s->sc[0].top||
+       s->sc[0].right!=(LONG)azrp_profile.rw||s->sc[0].bottom!=(LONG)azrp_profile.rh)return 0;
+    ID3D12PipelineState *p=NULL;AcquireSRWLockShared(&azrp_lock);
+    for(unsigned i=0;i<AZRP_MAX;++i)if(azrp_psos[i].original==s->pso){p=azrp_psos[i].down;break;}
+    ReleaseSRWLockShared(&azrp_lock);if(!p)return 0;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view={0};view.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;view.Texture2D.MipLevels=1;view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    real_CreateShaderResourceView(g_device,image,&view,b->down_cpu);
+    hooks_transition(cl,image,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    real_SetDescriptorHeaps(cl,b->num_heaps,b->heaps);
+    for(UINT i=0;i<AZRB_TABLES;++i)if(b->mask&azrb_bit(i))real_SetGraphicsRootDescriptorTable(cl,i,b->tables[i]);
+    real_SetGraphicsRootDescriptorTable(cl,b->down_root,b->down_table);
+    real_SetPipelineState(cl,p);real_DrawInstanced(cl,3,1,0,0);
+    real_SetPipelineState(cl,s->pso);real_SetDescriptorHeaps(cl,s->num_heaps,s->heaps);
+    for(UINT i=0;i<AZRB_TABLES;++i){
+        if(s->trace_tables_mask&azrb_bit(i))real_SetGraphicsRootDescriptorTable(cl,i,s->tables[i]);
+        if(s->trace_compute_mask&azrb_bit(i))real_SetComputeRootDescriptorTable(cl,i,s->trace_compute_tables[i]);
+    }
+    hooks_transition(cl,image,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    return 1;
 }

@@ -22,7 +22,9 @@ static unsigned azrp_root_count;
 typedef struct {
     ID3D12DescriptorHeap *heap,*heaps[2];
     UINT num_heaps,path;
-    unsigned blur_velocity_ok,blur_velocity_format;
+    unsigned blur_velocity_ok,blur_velocity_format,down_root,down_ready;
+    D3D12_CPU_DESCRIPTOR_HANDLE down_cpu;
+    D3D12_GPU_DESCRIPTOR_HANDLE down_table;
     uint64_t mask;
     D3D12_GPU_DESCRIPTOR_HANDLE tables[AZRB_TABLES];
 } AzrpBindings;
@@ -195,7 +197,8 @@ static int azrp_restore_ok(const ListState *s,const AztRoot *root,uint64_t bound
    descriptor identity, producer and complete restoration gates. No path
    switches the game's root signature or writes a game descriptor.
    Preflight logs independent failures even when execution is blocked. */
-static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resource *snapshot,AzrpBindings *out,unsigned long long resolve,int producer_ready,int draw_ready,int verbose){
+static uint64_t azrp_srv_reuse;
+static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resource *snapshot,AzrpBindings *out,unsigned long long resolve,int producer_ready,int draw_ready,int verbose,ID3D12DescriptorHeap **heap_cache,int want_down){
     memset(out,0,sizeof(*out));
     if(!azrp_sr_enabled||!s)return 0;
     AzrpRootEvidence evidence;memset(&evidence,0,sizeof(evidence));
@@ -343,11 +346,22 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resour
         UINT total=path==0?total_a:path==1?orig->count:total_c;
         if(!total||total>AZRB_FALLBACK_LIMIT)continue;
         D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors=total;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        unsigned down=want_down&&total<=AZRB_FALLBACK_LIMIT/2u;
+        hd.NumDescriptors=down?total*2u:total;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ID3D12DescriptorHeap *private_heap=NULL;
         /* The device hook acquires azt_lock. This private heap must bypass
            it while preflight holds the lock, or successful plans deadlock. */
-        HRESULT hr=real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&private_heap);
+        HRESULT hr=S_OK;
+        if(heap_cache&&*heap_cache){
+            D3D12_DESCRIPTOR_HEAP_DESC old;(*heap_cache)->lpVtbl->GetDesc(*heap_cache,&old);
+            if(old.NumDescriptors>=hd.NumDescriptors){private_heap=*heap_cache;*heap_cache=NULL;++azrp_srv_reuse;}
+        }
+        if(!private_heap)hr=real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&private_heap);
+        if(down&&(FAILED(hr)||!private_heap)){
+            if(private_heap){ID3D12DescriptorHeap_Release(private_heap);private_heap=NULL;}
+            down=0;hd.NumDescriptors=total;
+            hr=real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&private_heap);
+        }
         if(FAILED(hr)||!private_heap){
             if(private_heap)ID3D12DescriptorHeap_Release(private_heap);
             log_msg("POSTFX SR_PLAN_REJECT resolve=%llu path=%u reason=heap_allocation hr=%08lx",resolve,path+1,(unsigned long)hr);continue;
@@ -375,6 +389,11 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resour
                     real_CreateShaderResourceView(g_device,snapshot,&view,dst);
                 }else real_CopyDescriptorsSimple(g_device,1,dst,azrp_shadow_handle(source[i]->shadow),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 out->tables[q->root].ptr=gpu.ptr+(UINT64)base[q->root]*azrp_shadow_inc;
+                if(down&&q->root==l->req[0].root){
+                    D3D12_CPU_DESCRIPTOR_HANDLE alternate={dst.ptr+(SIZE_T)total*azrp_shadow_inc};
+                    if(i==0){out->down_cpu=alternate;out->down_root=q->root;out->down_table.ptr=out->tables[q->root].ptr+(UINT64)total*azrp_shadow_inc;out->down_ready=1;}
+                    else real_CopyDescriptorsSimple(g_device,1,alternate,azrp_shadow_handle(source[i]->shadow),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
             }
             out->mask|=azrb_bit(q->root);
         }

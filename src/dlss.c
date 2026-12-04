@@ -587,16 +587,18 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
     int r = 0;
     /* Our motion vectors are UV-space offsets from current to previous position, so the scale
        to pixels is the render size (same convention as the FSR version). */
+    ID3D12Resource *direct_out=decision==AZSR_EVALUATE_ONLY&&sr_preview_mode?hooks_preview_acquire_output(cl,ow,oh):NULL;
+    ID3D12Resource *eval_out=direct_out?direct_out:out_tex;
     int ok;
     if (sr_mode >= AZSR_PROBE) {
         float sx=(float)w*sr_guides.mv_scale_x,sy=(float)h*sr_guides.mv_scale_y;
         int reset=need_reset!=0;
-        ok = p_evaluate_sr(ngx_list,color,depth,motion,out_tex,w,h,ow,oh,(int)sr_quality,
+        ok = p_evaluate_sr(ngx_list,color,depth,motion,eval_out,w,h,ow,oh,(int)sr_quality,
                           jitter_used ? jx : 0.0f,jitter_used ? jy : 0.0f,sx,sy,reset,&r);
         if(sr_guide_log_budget||!ok||reset){
             if(sr_guide_log_budget)--sr_guide_log_budget;
             log_msg("NR INPUT_EVALUATE list=%p color=%p depth=%p mv=%p output=%p render=%ux%u outputSize=%ux%u quality=%d mvScale=%.7f,%.7f jitter=%.7f,%.7f depthInverted=%u mvJittered=%u reset=%d fresh=%d preExposure=%.7f exposureScale=%.7f autoExposure=1 ok=%d ngx=%08x receiverUnverified=1",
-                (void *)cl,(void *)color,(void *)depth,(void *)motion,(void *)out_tex,w,h,ow,oh,sr_quality,(double)sx,(double)sy,
+                (void *)cl,(void *)color,(void *)depth,(void *)motion,(void *)eval_out,w,h,ow,oh,sr_quality,(double)sx,(double)sy,
                 (double)(jitter_used?jx:0),(double)(jitter_used?jy:0),sr_guides.depth_inverted,sr_guides.mv_jittered,reset,fresh_mv,(double)sr_guides.pre_exposure,(double)sr_guides.exposure_scale,ok,(unsigned)r);
         }
     } else {
@@ -613,10 +615,13 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
     }
     if (ok && (decision == AZSR_EVALUATE_ONLY || decision == AZSR_ROUTE_OUTPUT)) {
         if (decision == AZSR_ROUTE_OUTPUT) sr_route_last_output = out_tex;
-        if(sr_preview_mode && decision==AZSR_EVALUATE_ONLY)hooks_preview_record(cl,color,depth,motion,out_tex,READ_STATE,need_reset,jitter_used,jitter_used?jx:0.0f,jitter_used?jy:0.0f,fresh_mv);
-        /* Offscreen verification: no copy to game, no screen jitter. Order repeated UAV writes. */
-        hooks_transition(cl, out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        hooks_transition(cl, out_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if(sr_preview_mode && decision==AZSR_EVALUATE_ONLY)hooks_preview_record(cl,color,depth,motion,eval_out,READ_STATE,need_reset,jitter_used,jitter_used?jx:0.0f,jitter_used?jy:0.0f,fresh_mv);
+        /* Direct output is private until its recording and all consumers
+           retire. The old shared UAV retains its original ordering. */
+        if(!direct_out){
+            hooks_transition(cl, out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            hooks_transition(cl, out_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
     } else if (ok) {
         hooks_transition(cl, color, READ_STATE, D3D12_RESOURCE_STATE_COPY_DEST);
         hooks_transition(cl, out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -634,6 +639,7 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
             log_msg("DLSS: evaluate failed (%s, 0x%08x)", p_result_string(r), (unsigned)r);
         }
     }
+    hooks_preview_finish_output(direct_out);
     if (color_state != READ_STATE) {
         hooks_transition(cl, color, READ_STATE, color_state);
     }

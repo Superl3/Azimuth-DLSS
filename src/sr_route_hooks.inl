@@ -4,7 +4,6 @@ static HRESULT(STDMETHODCALLTYPE *real_CreateRootSignature)(ID3D12Device *,UINT,
 static void(STDMETHODCALLTYPE *real_CopyDescriptors)(ID3D12Device *,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE *,const UINT *,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE *,const UINT *,D3D12_DESCRIPTOR_HEAP_TYPE);
 static void(STDMETHODCALLTYPE *real_CopyBufferRegion)(ID3D12GraphicsCommandList *,ID3D12Resource *,UINT64,ID3D12Resource *,UINT64,UINT64);
 static void(STDMETHODCALLTYPE *real_ClearDepthStencilView)(ID3D12GraphicsCommandList *,D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_CLEAR_FLAGS,FLOAT,UINT8,UINT,const D3D12_RECT *);
-static void(STDMETHODCALLTYPE *real_ResolveQueryData)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT,UINT,ID3D12Resource *,UINT64);
 static void(STDMETHODCALLTYPE *real_CopyTiles)(ID3D12GraphicsCommandList *,ID3D12Resource *,const D3D12_TILED_RESOURCE_COORDINATE *,const D3D12_TILE_REGION_SIZE *,ID3D12Resource *,UINT64,D3D12_TILE_COPY_FLAGS);
 static void(STDMETHODCALLTYPE *real_ResolveSubresource)(ID3D12GraphicsCommandList *,ID3D12Resource *,UINT,ID3D12Resource *,UINT,DXGI_FORMAT);
 static void(STDMETHODCALLTYPE *real_ClearRenderTargetView)(ID3D12GraphicsCommandList *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const D3D12_RECT *);
@@ -17,7 +16,6 @@ static void(STDMETHODCALLTYPE *real_DiscardResource)(ID3D12GraphicsCommandList *
 static void(STDMETHODCALLTYPE *real_IASetPrimitiveTopology)(ID3D12GraphicsCommandList *,D3D_PRIMITIVE_TOPOLOGY);
 static void(STDMETHODCALLTYPE *real_SetPredication)(ID3D12GraphicsCommandList *,ID3D12Resource *,UINT64,D3D12_PREDICATION_OP);
 static void(STDMETHODCALLTYPE *real_BeginQuery)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT);
-static void(STDMETHODCALLTYPE *real_EndQuery)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT);
 
 static HRESULT STDMETHODCALLTYPE trace_CreateCommandQueue(ID3D12Device *dev,const D3D12_COMMAND_QUEUE_DESC *d,REFIID riid,void **out) {
     HRESULT hr=real_CreateCommandQueue(dev,d,riid,out);

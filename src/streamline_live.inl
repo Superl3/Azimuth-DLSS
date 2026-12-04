@@ -42,6 +42,10 @@ static int azsl_requested(void){
     wchar_t path[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_CHAIN_PROBE",path,ARRAYSIZE(path));
     return n&&n<ARRAYSIZE(path);
 }
+static int azsl_lean_fg;
+static int azsl_fg_work_requested(void){
+    return !azsl_lean_fg||!azsl_blur_fg_requested||azsl_blur_fg_requested()!=0;
+}
 static int azsl_live_available(void){return azsl_managed_chain&&InterlockedCompareExchange(&azsl_profile_ready,0,0);}
 static void azsl_update_ready(void){InterlockedExchange(&azsl_profile_ready,azsl_ready&&azsl_ready());}
 static void azsl_note_gameplay_ready(void){
@@ -69,6 +73,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_request_status,"azslRequestStatus");
     AZSL_LOAD(azsl_blur_fg_requested,"azslBlurFGRequested");
     AZSL_LOAD(azsl_final_with_blur,"azslFinalWithBlur");
+    azsl_lean_fg=azsl_d61_env(L"FH2_LEAN_FG");
 #undef AZSL_LOAD
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){
         log_msg("STREAMLINE CHAIN_PREPARE missing_native_gameplay_export");return 0;

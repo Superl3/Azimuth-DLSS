@@ -28,7 +28,7 @@ Enable only for 2592x1080 -> 3840x1600 Quality/HUD Delta/no jitter. Explicit
 Multiplier=3 for the existing test baseline. TransitionTrace=1 for short tests;
 LockTrace=0 and MotionGapTrace=0 normally; enable MotionGapTrace=1 for bounded CPU observations. All trace options off selects compact informational logging.
 [Quality] SRPreset=default, SRLodBias=off, MotionBlurScale=1 (baseline).
-LeanHDR=0 keeps the array replay; 1 opts into direct HDR Delta replay (three fewer copies and one fewer fullscreen pass). See FH2_SR_COST_AUDIT.md for acceptance and limits.
+PerformanceProfile=0 retains baseline replay with compact logging and retired snapshot reuse. PerformanceProfile=1 enables direct HDR, resource pools, direct SR output, lean FG, HUD precompute and exact native Final replacement. PerformanceProfile=2 additionally enables experimental native PostFX substitution. Individual flags override profile defaults; remove old explicit overrides for profile-only testing. GPUTiming=1 in [Play] samples GPU stage intervals. Restart required. See FH2_SR_COST_AUDIT.md for limitations.
 Scale 0, .25, .33, .5, .75, 1 or auto as documented in FH2_RACE_MOTION_TRACE.md
 (use leading zero for decimals). Scale 0 is a private sampled XY experiment,
 not a guarantee of all blur removal. Test separately from LOD/preset.

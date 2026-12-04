@@ -7,21 +7,28 @@
 #include "preview_batch_policy.h"
 #include "hdr_replay_policy.h"
 static unsigned azvis_ms=10000u;
-static int azvis_owned_session,azvis_lean_hdr;
+static int azvis_owned_session,azvis_lean_hdr,azvis_hud_precompute;
 #define AZPV_CAPTURE_COUNT 2u
 static int azvis_enabled,azvis_marker,azvis_hdr,azvis_hdr_live,azvis_hud_delta,azvis_fg_probe;
 static volatile LONG azvis_chain_changed;
 static SRWLOCK azvis_pso_lock=SRWLOCK_INIT;
-static struct {ID3D12PipelineState *original,*merge,*scene,*direct;} azvis_psos[AZVIS_PSO_MAX];
+static struct {ID3D12PipelineState *original,*merge,*scene,*direct,*hud_estimate,*hud_merge;} azvis_psos[AZVIS_PSO_MAX];
 static unsigned azvis_pso_count;
 static AzrpDeferred *azvis_pending[AZVIS_PSO_MAX];
 typedef struct {
+    AzrpSurface sr;
+    ID3D12Resource *layers,*merged,*hdr_scene,*hud_overlay;
+    ID3D12DescriptorHeap *rtv;
+} AzvisReuse;
+static uint64_t azvis_reuse_textures,azvis_reuse_heaps;
+typedef struct {
+    AzvisReuse *reuse;
     int enabled,pre_ready,composite_ready,routed,lean_candidate;
     ID3D12GraphicsCommandList *list;
     unsigned long long recording,composite_work;
     uintptr_t target_id;
     AzrpSurface sr_surface;
-    ID3D12Resource *layers,*merged,*probe_final,*hdr_scene,*fg_hudless;
+    ID3D12Resource *layers,*merged,*probe_final,*hdr_scene,*fg_hudless,*hud_overlay;
     ID3D12DescriptorHeap *rtv,*heap;
 } AzvisFrame;
 static int azvis_window_locked(void){
@@ -32,6 +39,7 @@ static int azvis_window_locked(void){
 static void visible_init(void){
     char b[8];DWORD n=GetEnvironmentVariableA("FH2_LEAN_HDR",b,sizeof(b));
     azvis_lean_hdr=n==1&&b[0]=='1';
+    azvis_hud_precompute=azsl_d61_env(L"FH2_HUD_PRECOMPUTE");
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",b,sizeof(b));
     int requested=n==1&&b[0]=='1';
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_HDR",b,sizeof(b));
@@ -59,11 +67,27 @@ static void visible_init(void){
     azvis_marker=azvis_enabled&&n==1&&b[0]=='1';
     if(azvis_marker)log_msg("VISIBLE MARKER enabled=1 rect=32,32,80,80 pattern=white_border_magenta_cyan_black testOnly=1 stage=pre_native_final");
 }
+/* Caller owns the existing retired group boundary. These exact states are
+   reached on successful routing only; unknown/partial groups release normally. */
+static void visible_cache_retired(AzvisFrame *v,AzvisReuse *p){
+    if(!v->routed||!p)return;
+#define AZVIS_CACHE(dst,src) do{if(!(dst)&&(src)){(dst)=(src);(src)=NULL;}}while(0)
+    AZVIS_CACHE(p->sr.image,v->sr_surface.image);
+    AZVIS_CACHE(p->sr.rtv,v->sr_surface.rtv);
+    AZVIS_CACHE(p->sr.srv,v->sr_surface.srv);
+    AZVIS_CACHE(p->layers,v->layers);
+    AZVIS_CACHE(p->merged,v->merged);
+    AZVIS_CACHE(p->hdr_scene,v->hdr_scene);
+    AZVIS_CACHE(p->hud_overlay,v->hud_overlay);
+    AZVIS_CACHE(p->rtv,v->rtv);
+#undef AZVIS_CACHE
+}
 static void visible_release(AzvisFrame *v){
     if(v->heap)ID3D12DescriptorHeap_Release(v->heap);
     if(v->rtv)ID3D12DescriptorHeap_Release(v->rtv);
     if(v->probe_final)ID3D12Resource_Release(v->probe_final);
     if(v->hdr_scene)ID3D12Resource_Release(v->hdr_scene);
+    if(v->hud_overlay)ID3D12Resource_Release(v->hud_overlay);
     if(v->fg_hudless)ID3D12Resource_Release(v->fg_hudless);
     if(v->merged)ID3D12Resource_Release(v->merged);
     if(v->layers)ID3D12Resource_Release(v->layers);
@@ -115,16 +139,17 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
     }
     for(unsigned i=0;i<azvis_pso_count;++i)if(azvis_psos[i].original==pso)goto done;
     if(azvis_pso_count>=AZVIS_PSO_MAX)goto done;
-    ID3D12PipelineState *variants[3]={NULL,NULL,NULL};
-    unsigned passes=pair==2?(azhdr_lean_candidate(azvis_lean_hdr,azvis_hdr,azvis_hud_delta,azvis_marker,azvis_hdr_live)?3u:2u):1u;
+    ID3D12PipelineState *variants[5]={NULL,NULL,NULL,NULL,NULL};
+    unsigned passes=pair==2?(azhdr_lean_candidate(azvis_lean_hdr,azvis_hdr,azvis_hud_delta,azvis_marker,azvis_hdr_live)?(azvis_hud_precompute?5u:3u):2u):1u;
     for(unsigned pass=0;pass<passes;++pass){
-        char marked[sizeof(azvis_merge_hlsl)+256];
-        int n=snprintf(marked,sizeof(marked),"#define AZVIS_MARKER %d\n#define AZVIS_SCENE %u\n#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_DELTA %d\n#define AZVIS_RW %u\n#define AZVIS_RH %u\n#define AZVIS_OW %u\n#define AZVIS_OH %u\n%s",
-            azvis_marker,pass==1,pass==2,azvis_hud_delta,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azvis_merge_hlsl);
+        char marked[sizeof(azvis_merge_hlsl)+384];
+        int n=snprintf(marked,sizeof(marked),"#define AZVIS_MARKER %d\n#define AZVIS_SCENE %u\n#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_PRECOMPUTE %u\n#define AZVIS_HUD_PRECOMPUTE_READ %u\n#define AZVIS_HUD_DELTA %d\n#define AZVIS_RW %u\n#define AZVIS_RH %u\n#define AZVIS_OW %u\n#define AZVIS_OH %u\n%s",
+            azvis_marker,pass==1,pass>=2,pass==3,pass==4,azvis_hud_delta,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azvis_merge_hlsl);
         if(n<0||(size_t)n>=sizeof(marked))break;
         ID3DBlob *shader=compile(marked,"main","ps_5_0");
         if(!shader){log_msg("VISIBLE PSO SKIP reason=merge_compile pass=%u",pass);break;}
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc=*d;
+        if(pass==3)desc.RTVFormats[0]=DXGI_FORMAT_R32G32B32A32_FLOAT;
         desc.PS.pShaderBytecode=ID3D10Blob_GetBufferPointer(shader);desc.PS.BytecodeLength=ID3D10Blob_GetBufferSize(shader);
         desc.CachedPSO.pCachedBlob=NULL;desc.CachedPSO.CachedBlobSizeInBytes=0;
         HRESULT hr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&variants[pass]);
@@ -141,7 +166,9 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
     }
     ID3D12PipelineState_AddRef(pso);unsigned i=azvis_pso_count++;
     azvis_psos[i].original=pso;azvis_psos[i].merge=variants[0];azvis_psos[i].scene=variants[1];azvis_psos[i].direct=variants[2];
-    if(passes==3)log_msg("SR LEAN_HDR_PSO original=%p ready=%d",(void *)pso,variants[2]!=NULL);
+    azvis_psos[i].hud_estimate=variants[3];azvis_psos[i].hud_merge=variants[4];
+    if(passes>=3)log_msg("SR LEAN_HDR_PSO original=%p ready=%d",(void *)pso,variants[2]!=NULL);
+    if(passes==5)log_msg("SR HUD_PRECOMPUTE_PSO original=%p ready=%d",(void *)pso,variants[3]&&variants[4]);
     log_msg("VISIBLE PSO READY original=%p merge=%p native_final_lut=1 hdr=%d sceneMerge=%p",(void *)pso,(void *)variants[0],pair==2,(void *)variants[1]);
 done: ReleaseSRWLockExclusive(&azvis_pso_lock);
 }
@@ -168,6 +195,27 @@ static ID3D12Resource *azvis_new_texture(UINT layers,D3D12_RESOURCE_FLAGS flags,
     if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&d,state,NULL,&IID_ID3D12Resource,(void **)&r)))return NULL;
     return r;
 }
+static ID3D12Resource *azvis_get_texture(ID3D12GraphicsCommandList *cl,ID3D12Resource **cache,UINT layers,D3D12_RESOURCE_FLAGS flags,D3D12_RESOURCE_STATES state){
+    if(cache&&*cache){ID3D12Resource *p=*cache;*cache=NULL;hooks_transition(cl,p,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,state);++azvis_reuse_textures;return p;}
+    return azvis_new_texture(layers,flags,state);
+}
+static ID3D12Resource *azvis_get_overlay(ID3D12GraphicsCommandList *cl,AzvisFrame *v){
+    if(v->reuse&&v->reuse->hud_overlay){ID3D12Resource *p=v->reuse->hud_overlay;v->reuse->hud_overlay=NULL;hooks_transition(cl,p,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);++azvis_reuse_textures;return p;}
+    D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+    D3D12_RESOURCE_DESC d={0};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=azrp_profile.rw;d.Height=azrp_profile.rh;
+    d.DepthOrArraySize=1;d.MipLevels=1;d.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ID3D12Resource *p=NULL;if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,(void **)&p)))return NULL;return p;
+}
+static ID3D12DescriptorHeap *azvis_get_rtv(AzvisFrame *v,const D3D12_DESCRIPTOR_HEAP_DESC *hd){
+    ID3D12DescriptorHeap *h=NULL;
+    if(v->reuse&&v->reuse->rtv){
+        D3D12_DESCRIPTOR_HEAP_DESC old;v->reuse->rtv->lpVtbl->GetDesc(v->reuse->rtv,&old);
+        if(old.NumDescriptors>=hd->NumDescriptors){h=v->reuse->rtv;v->reuse->rtv=NULL;++azvis_reuse_heaps;return h;}
+        ID3D12DescriptorHeap_Release(v->reuse->rtv);v->reuse->rtv=NULL;
+    }
+    if(!real_CreateDescriptorHeap||FAILED(real_CreateDescriptorHeap(g_device,hd,&IID_ID3D12DescriptorHeap,(void **)&h)))return NULL;
+    return h;
+}
 static void azvis_copy_layer_state(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,UINT layer,ID3D12Resource *src,D3D12_RESOURCE_STATES state){
     D3D12_TEXTURE_COPY_LOCATION a={0},b={0};
     a.pResource=dst;a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;a.SubresourceIndex=layer;
@@ -185,7 +233,7 @@ static void visible_begin(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState 
     }
     v->lean_candidate=azhdr_lean_candidate(azvis_lean_hdr,azvis_hdr&&azvis_hdr_live,azvis_hud_delta,azvis_marker,live);
     if(!v->lean_candidate){
-        v->layers=azvis_new_texture(3,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
+        v->layers=azvis_get_texture(cl,v->reuse?&v->reuse->layers:NULL,3,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_COPY_DEST);
         if(!v->layers){log_msg("VISIBLE SKIP resolve=%llu stage=srpostfx reason=layer_allocation",resolve);return;}
         azvis_copy_layer(cl,v->layers,0,v->sr_surface.image);
         if(!azvis_hdr)azvis_copy_layer(cl,v->layers,1,native);
@@ -363,12 +411,12 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     for(unsigned i=0;i<azvis_pso_count;++i)if(azvis_psos[i].original==s->pso){merge=azvis_psos[i].merge;break;}
     ReleaseSRWLockShared(&azvis_pso_lock);
     if(!merge){log_msg("VISIBLE SKIP resolve=%llu stage=final reason=no_exact_sdr_pso",resolve);return 0;}
-    v->merged=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    v->merged=azvis_get_texture(cl,v->reuse?&v->reuse->merged:NULL,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(probe){v->probe_final=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);if(!v->probe_final)return 0;}
-    if(!probe&&((azvis_fg_probe&&allow_probe)||(azsl_live_available()&&azsl_wants_final&&azsl_wants_final(resolve))))
+    if(!probe&&((azvis_fg_probe&&allow_probe)||(azsl_live_available()&&azsl_fg_work_requested()&&azsl_wants_final&&azsl_wants_final(resolve))))
         v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=(probe?2u:1u)+(v->fg_hudless?1u:0u);
-    if(!v->merged||!real_CreateDescriptorHeap||FAILED(real_CreateDescriptorHeap(g_device,&hd,&IID_ID3D12DescriptorHeap,(void **)&v->rtv))||!v->rtv){
+    if(!v->merged||!(v->rtv=azvis_get_rtv(v,&hd))){
         log_msg("VISIBLE SKIP resolve=%llu stage=final reason=merge_allocation",resolve);return 0;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;v->rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(v->rtv,&rtv);

@@ -5,6 +5,12 @@
 #include "../src/hdr_replay_policy.h"
 #include "../src/postfx_candidate_policy.h"
 int main(void) {
+    assert(azpv_fence_complete(1,2)==0);
+    assert(azpv_fence_complete(99,100)==0);
+    assert(azpv_fence_complete(100,100)==1);
+    assert(azpv_fence_complete(UINT64_MAX,100)==UINT64_MAX);
+    assert(azpv_fence_complete(100,0)==0);
+
     assert(azhdr_lean_candidate(1,1,1,0,1));
     assert(!azhdr_lean_candidate(0,1,1,0,1));
     assert(!azhdr_lean_candidate(1,0,1,0,1));

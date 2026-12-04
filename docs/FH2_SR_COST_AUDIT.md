@@ -70,3 +70,32 @@ isolates the available render savings. Compare screenshots/video with fixed
 blur scale, LOD and preset. Confirm zero regression in native fallback, SR
 Final GPU completion, and correct MV/FG epoch. No claim of achieved speedup
 before the actual A/B.
+
+## Integrated performance candidate
+Profiles 0/1/2 are selectable in the same binary, with startup overrides.
+Profile 1 reserves a per-live-group UAV before NGX evaluation, publishes
+only successful outputs with matching recording and epoch, and retains
+the old snapshot fallback. Pools reuse retired, completed recordings only.
+Fence values are monotonic; dependencies retain their actual values.
+FG HUDless resources are excluded from reuse. FG request OFF skips
+unneeded camera/core/final acquisition while preserving the managed chain,
+SDK transitions, required metadata and freshness gates. SR OFF skips
+private MV replay, not native velocity generation. HUD precompute uses
+a native-resolution FP32 overlay buffer and can be slower; measure separately.
+Exact native HDR Final replacement requires a current live group and
+successful replay; failure executes the original draw before observation.
+Profile 2 substitutes a downsample of the SR PostFX into the original
+low-resolution target using a separate descriptor region. It may alter
+the base for native HUD and later effects; if a later stage fails this is
+not an exact native fallback. Keep opt-in pending visual validation.
+Native scene Resolve remains mandatory; it produces the actual input.
+GPUTiming samples every 120th resolve using private timestamp queries and
+existing retirement fences. sr_eval includes direct output publication,
+postfx_replay includes any downsample, final_merge includes optional HUD
+estimate and FG HUDless. Do not treat them as isolated model timings.
+No added waits. Disable timing for final performance comparisons.
+Evidence: SR PERF_OPTIONS, PERF_POOL, DIRECT_OUTPUT, LEAN_HDR_RECORDED,
+NATIVE_FINAL_REPLACED, NATIVE_POSTFX_REPLACED, GPU_STAGE. Recorded commands
+do not prove displayed parity or speedup. Compare actual native full-res
+without SR/NR/FG, then native internal-res and profiles 0/1/2 with FG/NR OFF,
+identical game settings and camera. Test FG and NR separately afterwards.
