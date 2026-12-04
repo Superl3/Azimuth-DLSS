@@ -220,8 +220,9 @@ static HRESULT STDMETHODCALLTYPE azdx_fullscreen(IDXGISwapChain1 *sc,BOOL fullsc
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,BOOL,IDXGIOutput *);
     AzftEntry *call=azft_begin(AZFT_FULLSCREEN,sc,NULL,NULL,(uint32_t)fullscreen,0,0,(uintptr_t)target);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState));
+    uint64_t generation=azn_change_begin(sc,1,0);
     HRESULT hr=original?original(sc,fullscreen,target):E_UNEXPECTED;
-    azft_end(call,hr);return hr;
+    azft_end(call,hr);azn_change_end(generation,1,0,hr);return hr;
 }
 static HRESULT STDMETHODCALLTYPE azdx_resize_target(IDXGISwapChain1 *sc,const DXGI_MODE_DESC *mode){
     typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,const DXGI_MODE_DESC *);
@@ -231,17 +232,6 @@ static HRESULT STDMETHODCALLTYPE azdx_resize_target(IDXGISwapChain1 *sc,const DX
     HRESULT hr=original?original(sc,mode):E_UNEXPECTED;
     azft_end(call,hr);azn_change_end(generation,1,0,hr);return hr;
 }
-/* Native mode changes invalidate proof before forwarding. Legacy and
-   ManagedFG keep their existing hooks and behavior. */
-static HRESULT STDMETHODCALLTYPE azdx_native_fullscreen(IDXGISwapChain1 *sc,BOOL fullscreen,IDXGIOutput *output){
-    typedef HRESULT (STDMETHODCALLTYPE *Fn)(IDXGISwapChain1 *,BOOL,IDXGIOutput *);
-    Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState));
-    if(!original)return E_UNEXPECTED;
-    uint64_t generation=azn_change_begin(sc,1,0);
-    AzftEntry *call=azft_begin(AZFT_FULLSCREEN,sc,NULL,NULL,(uint32_t)fullscreen,0,0,(uintptr_t)output);
-    HRESULT hr=original(sc,fullscreen,output);
-    azft_end(call,hr);azn_change_end(generation,1,0,hr);return hr;
-}
 static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     char value[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PRESENT_TRACE",value,sizeof(value));
     int play=dlss_sr_play_mode();
@@ -249,17 +239,21 @@ static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     int p=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present),(void *)azdx_present);
     int p1=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1),(void *)azdx_present1);
     int r=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeBuffers),(void *)azdx_resize);
-    int p3=0,p13=0,r3=0,r1=0,color=0,fullscreen=0,fullscreen3=0;
-    if(native_candidate)fullscreen=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState),(void *)azdx_native_fullscreen);
-    else if(azft_enabled())azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
-    if(azft_enabled()||native_candidate)azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeTarget),(void *)azdx_resize_target);
+    int p3=0,p13=0,r3=0,r1=0,color=0,fullscreen=0,fullscreen3=0,target=0,target3=0;
+    /* One hook per vtable slot: an earlier diagnostic chain can share the
+       eventual native candidate vtable. Native change tracking is a no-op outside its mode. */
+    if(native_candidate||azft_enabled()){
+        fullscreen=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
+        target=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeTarget),(void *)azdx_resize_target);
+    }
     uintptr_t id3=0;
     IDXGISwapChain3 *s3=NULL;
     if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)sc,&IID_IDXGISwapChain3,(void **)&s3))&&s3){
         id3=(uintptr_t)s3;
-        if(native_candidate)fullscreen3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetFullscreenState),(void *)azdx_native_fullscreen);
-        else if(azft_enabled())azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
-        if(azft_enabled()||native_candidate)azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeTarget),(void *)azdx_resize_target);
+        if(native_candidate||azft_enabled()){
+            fullscreen3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
+            target3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeTarget),(void *)azdx_resize_target);
+        }
         p3=play?0:azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,Present),(void *)azdx_present);
         p13=play?0:azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,Present1),(void *)azdx_present1);
         r3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeBuffers),(void *)azdx_resize);
@@ -267,7 +261,7 @@ static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
         color=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetColorSpace1),(void *)azdx_color);
         s3->lpVtbl->Release(s3);
     }
-    if(native_candidate)azn_register_chain(sc,id3,p&&p1&&p3&&p13&&r&&r3&&r1&&color&&fullscreen&&fullscreen3);
+    if(native_candidate)azn_register_chain(sc,id3,p&&p1&&p3&&p13&&r&&r3&&r1&&color&&fullscreen&&fullscreen3&&target&&target3);
     if(play&&(!r||!r3||!r1||!color))dlss_sr_play_disable("resize_colorspace_hook_unavailable");
     log_msg("DXGI TRACE_INSTALL chain=%p chain3=%p present=%d present1=%d resize=%d present3=%d present13=%d resize3=%d resize1=%d color=%d noRetainedRefs=1 qpc=%lld",
         (void *)sc,(void *)id3,p,p1,r,p3,p13,r3,r1,color,azvis_qpc());

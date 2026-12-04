@@ -47,13 +47,14 @@ unknown colorspace, or unverified intermediate/copy path. Use TransitionTrace=1
 for a short capture of the actual native Present calls and Final-to-output
 edges, and inspect SR NATIVE_CHAIN/OUTPUT/BUFFER/FINAL_TARGET rows.
 PerformanceProfile and overrides remain; ReplaceNativePostFX is explicitly
-blocked in NativeSR pending a current-frame downstream Final proof. It stays
-unchanged in ManagedFG. Other profile optimizations remain available.
+blocked in NativeSR pending a current-frame downstream Final proof. In ManagedFG
+it requires explicit ReplaceNativePostFX=1, even for profile 2. Other profile
+optimizations remain available. This prevents an implicit non-native fallback.
 Enable only for 2592x1080 -> 3840x1600 Quality/HUD Delta/no jitter. Explicit
 Multiplier=3 for the existing test baseline. TransitionTrace=1 for short tests;
 LockTrace=0 and MotionGapTrace=0 normally; enable MotionGapTrace=1 for bounded CPU observations. All trace options off selects compact informational logging.
 [Quality] SRPreset=default, SRLodBias=off, MotionBlurScale=1 (baseline).
-PerformanceProfile=0 retains baseline replay with compact logging and retired snapshot reuse. PerformanceProfile=1 enables direct HDR, resource pools, direct SR output, lean FG, HUD precompute and exact native Final replacement. PerformanceProfile=2 additionally enables experimental native PostFX substitution. Individual flags override profile defaults; remove old explicit overrides for profile-only testing. GPUTiming=1 in [Play] samples GPU stage intervals. Restart required. See FH2_SR_COST_AUDIT.md for limitations.
+PerformanceProfile=0 retains baseline replay with compact logging and retired snapshot reuse. PerformanceProfile=1 enables direct HDR, resource pools, direct SR output, lean FG, HUD precompute and exact native Final replacement. PerformanceProfile=2 retains the profile 1 optimizations; experimental native PostFX substitution requires explicit ReplaceNativePostFX=1. Individual flags override profile defaults; remove old explicit overrides for profile-only testing. GPUTiming=1 in [Play] samples GPU stage intervals. Restart required. See FH2_SR_COST_AUDIT.md for limitations.
 Scale 0, .25, .33, .5, .75, 1 or auto as documented in FH2_RACE_MOTION_TRACE.md
 (use leading zero for decimals). Scale 0 is a private sampled XY experiment,
 not a guarantee of all blur removal. Test separately from LOD/preset.
@@ -65,8 +66,11 @@ Runtime jitter combined with FG remains unverified and disabled.
 
 ### D visual-quality experiments (startup only)
 
-All options below default to 0 independently of PerformanceProfile; existing
-profile/override meanings and F7/F10/F11 are unchanged.
+All options below default to 0 independently of PerformanceProfile; F7/F10/F11
+are unchanged. In E, ProducerGPUWait=0 is the safe owned default: a consumer
+requiring an unfinished cross-recording producer is rejected before it is recorded.
+Explicit ProducerGPUWait=1 is diagnostic-only, with B's bounded recovery and
+fail-stop on a live device when already-recorded reads cannot be rolled back.
 
 - `MotionBlurExactOff=1`: with `MotionBlurScale=0` only, try skipping the
   exact private SR PostFX velocity branch. Native PSO, MV and all resource

@@ -49,13 +49,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
+          mkdir -p build/warp-tests
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_sr_policy.c -o build/test_sr_policy.exe
           ./build/test_sr_policy.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_route_policy.c -o build/test_route_policy.exe
           ./build/test_route_policy.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable tests/test_trace_metadata.c -o build/test_trace_metadata.exe
           ./build/test_trace_metadata.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_list_state_registry.c -o build/warp-tests/test_list_state_registry.exe -ld3d12 -ldxgi
+          ./build/warp-tests/test_list_state_registry.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_fh2_input_lineage_policy.c -o build/test_fh2_input_lineage_policy.exe
           ./build/test_fh2_input_lineage_policy.exe
           python tests/test_trace_analyzer.py
@@ -95,6 +97,7 @@ jobs:
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_native_sr_policy.c -o build/test_native_sr_policy.exe
           ./build/test_native_sr_policy.exe
           python tests/test_native_sr.py
+          python tests/test_e_integration.py
           python tests/test_release_package.py
       - name: Test automatic capture packaging
         shell: pwsh
@@ -167,9 +170,9 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           call bridge\build_streamline_live.bat
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /EHsc /std:c++17 /MT /Ithird_party\Streamline\include tests\test_streamline_lifetime_warp.cpp /Fo"build\test_streamline_lifetime_warp.obj" /Fe"build\test_streamline_lifetime_warp.exe" /link d3d12.lib dxgi.lib user32.lib
+          cl /nologo /O2 /EHsc /std:c++17 /MT /Ithird_party\Streamline\include tests\test_streamline_lifetime_warp.cpp /Fo"build\test_streamline_lifetime_warp.obj" /Fe"build\warp-tests\test_streamline_lifetime_warp.exe" /link d3d12.lib dxgi.lib user32.lib
           if errorlevel 1 exit /b 1
-          build\test_streamline_lifetime_warp.exe
+          build\warp-tests\test_streamline_lifetime_warp.exe
           if errorlevel 1 exit /b 1
           cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge tests\test_fg_menu_gate.cpp /Fo"build\test_fg_menu_gate.obj" /Fe"build\test_fg_menu_gate.exe"
           if errorlevel 1 exit /b 1
@@ -183,9 +186,9 @@ jobs:
           if errorlevel 1 exit /b 1
           build\test_fg_chain_policy.exe
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /EHsc /std:c++17 /MT tests\test_fg_queue_ready_warp.cpp /Fo"build\test_fg_queue_ready_warp.obj" /Fe"build\test_fg_queue_ready_warp.exe" /link d3d12.lib dxgi.lib
+          cl /nologo /O2 /EHsc /std:c++17 /MT tests\test_fg_queue_ready_warp.cpp /Fo"build\test_fg_queue_ready_warp.obj" /Fe"build\warp-tests\test_fg_queue_ready_warp.exe" /link d3d12.lib dxgi.lib
           if errorlevel 1 exit /b 1
-          build\test_fg_queue_ready_warp.exe
+          build\warp-tests\test_fg_queue_ready_warp.exe
           if errorlevel 1 exit /b 1
           cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge tests\test_fg_frame_contract.cpp /Fo"build\test_fg_frame_contract.obj" /Fe"build\test_fg_frame_contract.exe"
           if errorlevel 1 exit /b 1
@@ -203,7 +206,8 @@ jobs:
           Copy-Item tools/capture_sr.py,tools/analyze_sr_trace.py,tools/analyze_fg_trace.py,tools/analyze_debug_trace.py,tools/analyze_nr_guides.py,tools/run_fg_replay.py -Destination sr-build/tools
           Copy-Item tools/analyze_streamline_live.py,tools/analyze_fh2_copy_versions.py -Destination sr-build
           Copy-Item tools/analyze_d13_owned.py -Destination sr-build/tools
-          Copy-Item tools/analyze_fh2_transition.py,tools/write_build_manifest.py -Destination sr-build/tools
+          Copy-Item tools/analyze_fh2_transition.py,tools/write_build_manifest.py,tools/read_freeze_trace.py -Destination sr-build/tools
+          Copy-Item docs/FH2_INPUT_LINEAGE.md -Destination sr-build
           Copy-Item build/azimuth_streamline_live.pdb,docs/FH2_CHAIN_LOCK_FIX.md -Destination sr-build
           Copy-Item docs/CAPTURE_FH2.md,docs/FG_INTEGRATION.md,docs/FG_DIRECT_REPLAY.md,docs/FG_STREAMLINE_LIVE.md,docs/DEBUG_CAPTURE.md -Destination sr-build
           Copy-Item debug/Start-DebugCapture.cmd,debug/Start-DebugCapture.ps1,release/azimuth_sr.ini,docs/SR_PLAY.md,docs/SR_PROFILES.md -Destination sr-build

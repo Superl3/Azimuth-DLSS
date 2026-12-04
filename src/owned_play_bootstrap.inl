@@ -34,10 +34,12 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT lean_fg=GetPrivateProfileIntW(L"Quality",L"LeanFG",perf!=0,ini);
     UINT hud=GetPrivateProfileIntW(L"Quality",L"HUDPrecompute",perf!=0,ini);
     UINT final=GetPrivateProfileIntW(L"Quality",L"ReplaceNativeFinal",perf!=0,ini);
-    UINT postfx=GetPrivateProfileIntW(L"Quality",L"ReplaceNativePostFX",perf==2,ini);
+    /* Native PostFX writes cannot be rolled back after downstream consumers. Explicit opt-in only. */
+    UINT postfx=GetPrivateProfileIntW(L"Quality",L"ReplaceNativePostFX",0,ini);
     UINT gpu_timing=GetPrivateProfileIntW(L"Play",L"GPUTiming",0,ini);
     UINT freeze_trace=GetPrivateProfileIntW(L"Play",L"FreezeTrace",0,ini);
-    UINT producer_wait=GetPrivateProfileIntW(L"Play",L"ProducerGPUWait",1,ini);
+    /* Do not record a speculative consumer by default. Explicit diagnostic opt-in retains B recovery. */
+    UINT producer_wait=GetPrivateProfileIntW(L"Play",L"ProducerGPUWait",0,ini);
     UINT fence_reuse=GetPrivateProfileIntW(L"Quality",L"FenceReuse",pool,ini);
     UINT snapshot_reuse=GetPrivateProfileIntW(L"Quality",L"SnapshotReuse",1,ini);
     UINT hdr_heap_reuse=GetPrivateProfileIntW(L"Quality",L"HDRHeapReuse",1,ini);
