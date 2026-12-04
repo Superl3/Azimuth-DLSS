@@ -1248,6 +1248,9 @@ AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
         if(next==old||runtime_requested.compare_exchange_weak(old,next))return;
     }
 }
+// Blur quality follows the user request, not transient SDK arm/suspend.
+// Read-only mailbox; no metadata lock or SDK call on a recording thread.
+AZEXPORT int __cdecl azslBlurFGRequested(){return azruntime::fg(runtime_requested.load())?1:0;}
 AZEXPORT int __cdecl azslReady(){std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT void __cdecl azslSetGameplayReady(){
     std::lock_guard<MetadataMutex> g(lock);

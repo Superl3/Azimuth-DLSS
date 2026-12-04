@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../src/postfx_dxbc.h"
+#include "../src/fh2_blur_dxbc.h"
 #include "../src/visible_merge_shader.h"
 #include "../src/games/fh2.c"
 int main(void) {
@@ -38,6 +39,26 @@ int main(void) {
     assert(strstr((const char *)ID3D10Blob_GetBufferPointer(asm1),"0.675000"));
     ID3D10Blob_Release(asm1);ID3D10Blob_Release(asm0);ID3D10Blob_Release(code);
     HeapFree(GetProcessHeap(),0,out);
+    /* Compile a genuine texture t3 -> temporary -> color sample, rather
+       than shipping proprietary shader bytecode. D3DDisassemble must accept
+       both variants. Runtime exact FH2 PSO remains a separate gate. */
+    const char *blur_source="Texture2D<float2> v:register(t3); Texture2D<float4> c:register(t0); SamplerState s:register(s0); float4 main(float2 uv:TEXCOORD0):SV_Target { float2 motion=v.SampleLevel(s,uv,0); return c.SampleLevel(s,uv+motion,0); }";
+    code=NULL;err=NULL;asm0=NULL;asm1=NULL;
+    hr=compile(blur_source,strlen(blur_source),"blur_fixture",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);
+    assert(SUCCEEDED(hr)&&code);if(err)ID3D10Blob_Release(err);
+    bytes=(const unsigned char *)ID3D10Blob_GetBufferPointer(code);size=ID3D10Blob_GetBufferSize(code);
+    assert(SUCCEEDED(disasm(bytes,size,0,NULL,&asm0))&&asm0);
+    out=HeapAlloc(GetProcessHeap(),0,size+320);assert(out);unsigned reads=0;
+    n=azblur_patch(bytes,size,out,size+320,.5f,&reads);
+    if(!n)fprintf(stderr,"Unsupported compiler velocity fixture:\n%s\n",(const char *)ID3D10Blob_GetBufferPointer(asm0));
+    assert(n==size+40&&reads==1);
+    assert(SUCCEEDED(disasm(out,n,0,NULL,&asm1))&&asm1);
+    assert(strstr((const char *)ID3D10Blob_GetBufferPointer(asm1),"0.500000"));
+    ID3D10Blob_Release(asm1);asm1=NULL;
+    n=azblur_patch(bytes,size,out,size+320,0,&reads);
+    assert(n==size+40&&reads==1&&SUCCEEDED(disasm(out,n,0,NULL,&asm1))&&asm1);
+    ID3D10Blob_Release(asm1);ID3D10Blob_Release(asm0);ID3D10Blob_Release(code);HeapFree(GetProcessHeap(),0,out);
+    puts("PASS: compiler-generated t3 sample attenuation and disassembly");
     code=NULL;err=NULL;
     hr=compile(azvis_merge_hlsl,strlen(azvis_merge_hlsl),"visible_merge",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);
     if(FAILED(hr)&&err)fprintf(stderr,"Visible shader: %s\n",(const char *)ID3D10Blob_GetBufferPointer(err));

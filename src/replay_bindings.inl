@@ -22,6 +22,7 @@ static unsigned azrp_root_count;
 typedef struct {
     ID3D12DescriptorHeap *heap,*heaps[2];
     UINT num_heaps,path;
+    unsigned blur_velocity_ok,blur_velocity_format;
     uint64_t mask;
     D3D12_GPU_DESCRIPTOR_HANDLE tables[AZRB_TABLES];
 } AzrpBindings;
@@ -356,6 +357,11 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resour
         private_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(private_heap,&gpu);
         if(!cpu.ptr||!gpu.ptr){ID3D12DescriptorHeap_Release(private_heap);continue;}
         out->heap=private_heap;out->path=path+1;out->num_heaps=s->num_heaps;
+        /* PS t3 is req[3] in azrb_init. The private heap still copies the
+           native view; the optional PS only scales sampled components. */
+        AztDesc *velocity=source[3];
+        if(velocity){out->blur_velocity_format=(unsigned)velocity->format;
+            out->blur_velocity_ok=azblur_velocity_shape((unsigned)velocity->format,velocity->desc.Width,velocity->desc.Height,azrp_profile.rw,azrp_profile.rh,velocity->simple,azt_life_live(velocity->life));}
         for(UINT i=0;i<s->num_heaps;++i)out->heaps[i]=(int)i==resource_heap_index?private_heap:s->heaps[i];
         for(unsigned i=0;i<AZRB_REQS;++i){
             const AzrbReq *q=&l->req[i];

@@ -75,6 +75,10 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     if(lod_n==ARRAYSIZE(lod)-1)lstrcpyW(lod,L"off");
     SetEnvironmentVariableW(L"AZIMUTH_SR_PRESET",preset);
     SetEnvironmentVariableW(L"AZIMUTH_SR_LOD_BIAS",lod);
+    wchar_t blur[32];DWORD blur_n=GetPrivateProfileStringW(L"Quality",L"MotionBlurScale",L"1",blur,ARRAYSIZE(blur),ini);
+    if(blur_n==ARRAYSIZE(blur)-1)lstrcpyW(blur,L"1");
+    SetEnvironmentVariableW(L"FH2_POSTFX_BLUR_SCALE",blur);
+    log_msg("OWNED BLUR_CONFIG requested=%ls startupOnly=1",blur);
     log_msg("OWNED QUALITY_CONFIG preset=%ls lodBias=%ls jitter=0 startupOnly=1",preset,lod);
     SetEnvironmentVariableW(L"AZIMUTH_SR_HUD",L"delta");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_VISIBLE_HDR",hdr?L"1":L"0");
