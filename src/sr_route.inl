@@ -594,20 +594,30 @@ static AztDesc *azt_bound_srv(ListState *s,const AztRange *r,UINT k) {
 }
 /* Returns 1 only if this exact original draw is replaced with a same-size copy.
    A recorded bound SRV is evidence of binding, not evidence the shader samples it. */
-static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int role,int start_zero) {
+static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int role,int start_zero,int compact_owned) {
     if(!sr_trace_enabled() || !s)return 0;
-    if(InterlockedCompareExchange(&azperf_compact_log,0,0)&&dlss_owned_runtime_supported()&&dlss_sr_mode()!=AZSR_ROUTE)return 0;
     AcquireSRWLockExclusive(&azt_lock);
-    if((dlss_sr_debug_mode() && !azdbg.active) || !azt_pending.scene || (!azt_budget && dlss_sr_mode()!=AZSR_ROUTE)){ReleaseSRWLockExclusive(&azt_lock);return 0;}
+    if(!azt_pending.scene){ReleaseSRWLockExclusive(&azt_lock);return 0;}
+    const AzSRMode mode=dlss_sr_mode();
     AztDesc *target=NULL;
     if(s->num_rtv==1)target=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    /* Invalidate if any bound target writes into the source. Multi-RTV draws are
-       conservatively disqualified when their target identity cannot be proven. */
-    if(s->num_rtv>1 && s->rtv_single)azt_pending.unmodified=0;
-    else for(UINT i=0;i<s->num_rtv;++i){
-        SIZE_T h=s->rtv[i].ptr;AztDesc *t=azt_slot(azt_heap_for_cpu(h,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),h,0);
-        if(!t || !t->res || t->res==azt_pending.scene)azt_pending.unmodified=0;
+    /* Required scene write observation precedes optional consumer discovery.
+       A compact log, exhausted log budget or non-consumer role cannot hide a
+       scene write. The dirty bit is monotonic until the next resolve. */
+    if(azt_pending.unmodified){
+        if(s->num_rtv==1){
+            if(!target || !target->res || target->res==azt_pending.scene)azt_pending.unmodified=0;
+        }else if(s->num_rtv>1 && s->rtv_single)azt_pending.unmodified=0;
+        else for(UINT i=0;i<s->num_rtv;++i){
+            SIZE_T h=s->rtv[i].ptr;AztDesc *t=azt_slot(azt_heap_for_cpu(h,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),h,0);
+            if(!t || !t->res || t->res==azt_pending.scene){azt_pending.unmodified=0;break;}
+        }
     }
+    /* Compact owned preview skips only the expensive generic SRV scan.
+       Confirmed AZSR_ROUTE retains its original functional gate even with
+       compact telemetry or zero remaining log records. */
+    if((dlss_sr_debug_mode() && !azdbg.active) ||
+       (mode!=AZSR_ROUTE && (compact_owned || !azt_budget))){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     if(role!=ROLE_NONE || !s->trace_graphics_rs || !s->pso){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     AztPso *p=azt_pso_slot(s->pso,0);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
     if(!p || !r){ReleaseSRWLockExclusive(&azt_lock);return 0;}

@@ -27,6 +27,11 @@ HMODULE proxy_system_dxgi(void);
 static CRITICAL_SECTION log_lock;
 static HANDLE log_file = INVALID_HANDLE_VALUE;
 static volatile LONG azperf_compact_log;
+/* Production policy belongs at the call boundary, not in the independently
+   tested metadata implementation. A compact owned draw still tracks writes. */
+static int azperf_compact_owned(void){
+    return InterlockedCompareExchange(&azperf_compact_log,0,0)!=0&&dlss_owned_runtime_supported();
+}
 static int azperf_log_detail(const char *fmt){
     static const char *const prefixes[]={
         "POSTFX HDR_REQ ","POSTFX HDR_CONTRACT ","PREVIEW POSTFX_GATE ",
@@ -1394,7 +1399,7 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
         if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())) record_mv_pass(cl, s, variant, vc, ic, sv, si);
     }
     fg_trace_draw(cl,s,vc,ic,role,0);
-    if (sr_trace_draw(cl,s,vc,ic,role,sv==0 && si==0)) return;
+    if (sr_trace_draw(cl,s,vc,ic,role,sv==0 && si==0,azperf_compact_owned())) return;
     int pending=role==ROLE_NONE&&vc==3&&ic==1&&!sv&&!si?preview_before_candidate(s):0;
     if(pending){
         visible_trace_draw(cl,s,vc,ic,0,sv,0,si);
@@ -1434,7 +1439,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
         if (s->num_vp && variant && !dlss_sr_trace_only()&&(!azsl_lean_fg||!dlss_owned_runtime_supported()||dlss_owned_sr_active())) record_mv_pass_indexed(cl, s, variant, index_count, instance_count, start_index, base_vertex, start_instance);
     }
     fg_trace_draw(cl,s,index_count,instance_count,role,1);
-    if (sr_trace_draw(cl,s,index_count,instance_count,role,start_index==0 && base_vertex==0 && start_instance==0)) return;
+    if (sr_trace_draw(cl,s,index_count,instance_count,role,start_index==0 && base_vertex==0 && start_instance==0,azperf_compact_owned())) return;
     real_DrawIndexedInstanced(cl, index_count, instance_count, start_index, base_vertex, start_instance);
     if(role==ROLE_NONE)visible_trace_draw(cl,s,index_count,instance_count,1,start_index,base_vertex,start_instance);
 }
