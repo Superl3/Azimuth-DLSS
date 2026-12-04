@@ -1,47 +1,25 @@
-Azimuth-DLAA 0.2.0 alpha - unified FH2/FH3 public-test build
+Azimuth-DLSS 0.3.0-alpha.1 - technical preview / preparation candidate
 
-SUPPORTED
-  Forza Horizon 2                         Azimuth 1.0.3 / 1.0.4
-  Storm Island                            Azimuth 1.0.3 / 1.0.4
-  Forza Horizon 2 Presents Fast & Furious Azimuth 1.0.3 / 1.0.4
-  Forza Horizon 3                         Azimuth 1.0.4
+Read INSTALL.md and CONFIGURATION.md. The default remains inherited DLAA.
+SR and FG are experimental, not a stable release. No real-game validation
+of this exact candidate is implied by CI.
 
-Forza Motorsport 5 and Forza Motorsport 6 are not supported by this build yet.
+Close Azimuth, verify BUILD-MANIFEST.json and SHA256SUMS, then run:
+  .\Manage-AzimuthMod.ps1 -Action Install -GameDir 'C:\Games\Azimuth' -ProxyMode Direct
+For an existing working ReShade front + child chain use:
+  -ProxyMode ReShade -ReplaceExistingProjectFiles
+Only authorize replacement of files you recognize as the mod.
+Status and Uninstall use the same GameDir. Existing INIs are preserved.
 
-INSTALLATION
-1. Copy dxgi.dll and azimuth_ngx.dll next to azimuth.exe.
-2. Provide nvngx_dlss.dll from an official NVIDIA DLSS SDK/runtime source.
-3. Turn anti-aliasing off in Azimuth.
-4. Launch a supported game.
+Supply trusted compatible NVIDIA runtimes yourself. Turn native AA Off.
+F11 legacy DLAA | F10 request FG pause/resume | F9 log FG status
+F8 manual diagnostic capture only. Edit azimuth_controls.ini before launch.
+New SR and owned-play profiles start disabled. Do not enable both.
+FG control does not force ON or recover freezes. Fixed profile only.
 
-The correct game profile is selected automatically.
+Primary log: azimuth_dlaa.log; FG: azimuth-play-logs\fg-live.log.
+Report exact commit, hardware/runtime, config, and redacted logs.
 
-CONTROL
-  F11  toggle DLAA on/off
-
-PHOTO MODE
-DLAA is supported in photo mode. When the game stops producing its normal velocity pass,
-Azimuth-DLAA uses zero motion vectors with a history reset. If a completely stationary
-photo frame does not visibly update after F11, move the camera slightly to force a redraw.
-
-LOG
-  azimuth_dlaa.log
-
-If reporting an issue, include the log plus your Azimuth version, GPU, NVIDIA driver,
-resolution, game/DLC and where the issue happened.
-
-FILES
-  dxgi.dll        shared D3D12/game integration
-  azimuth_ngx.dll NVIDIA NGX bridge
-
-nvngx_dlss.dll is intentionally not included in the GitHub release package.
-
-CREDITS
-Azimuth-DLAA is based on FH2-FSR4 by aranhoso / Guilherme Fernandes Medeiros:
-https://github.com/aranhoso/FH2-FSR4
-
-Designed for Azimuth by Almost There Games:
-https://almost-there-games.itch.io/azimuth
-
-Unofficial mod. Not affiliated with NVIDIA, Microsoft, Xbox, Playground Games,
-Turn 10 Studios or Almost There Games.
+Original Azimuth-DLAA by a42-git, based on FH2-FSR4 by aranhoso.
+Azimuth by Almost There Games. MIT project code; separate SDK notices.
+Unofficial; no affiliation with NVIDIA or Forza rights holders.

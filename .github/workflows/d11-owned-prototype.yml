@@ -1,0 +1,71 @@
+name: D11 standalone owned GPU prototype
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - 'experiment/**'
+    paths:
+      - 'bridge/owned_gpu_policy.h'
+      - 'tests/test_d11_*'
+      - 'tools/verify_d11_owned_log.py'
+      - 'docs/FG_OWNED_GPU_PROTOTYPE.md'
+      - '.github/workflows/d11-owned-prototype.yml'
+permissions:
+  contents: read
+jobs:
+  d11-warp:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare isolated prototype and source evidence
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path d11-build/source/bridge,d11-build/source/tests,d11-build/source/tools -Force | Out-Null
+          Copy-Item bridge/owned_gpu_policy.h d11-build/source/bridge/
+          Copy-Item tests/test_d11_owned_policy.cpp,tests/test_d11_owned_gpu.cpp,tests/test_d11_owned_log.py d11-build/source/tests/
+          Copy-Item tools/verify_d11_owned_log.py d11-build/source/tools/
+          Copy-Item tools/verify_d11_owned_log.py,docs/FG_OWNED_GPU_PROTOTYPE.md -Destination d11-build
+          git rev-parse HEAD | Set-Content -Encoding ascii d11-build/commit.txt
+          python tests/test_d11_owned_log.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build standalone GPU executable and run two WARP snapshot modes
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio x64 C++ tools missing' }
+          @"
+          @echo off
+          call "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge tests\test_d11_owned_policy.cpp /Fo"d11-build\policy.obj" /Fe"d11-build\d11_owned_policy.exe"
+          if errorlevel 1 exit /b 1
+          d11-build\d11_owned_policy.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /MT /Ibridge tests\test_d11_owned_gpu.cpp /Fo"d11-build\owned_gpu.obj" /Fe"d11-build\d11_owned_gpu.exe" /link d3d12.lib dxgi.lib user32.lib
+          if errorlevel 1 exit /b 1
+          d11-build\d11_owned_gpu.exe --warp --frames 1024 --mode both > d11-build\warp.log 2>&1
+          exit /b %errorlevel%
+          "@ | Set-Content -Encoding ascii d11-ci.cmd
+          cmd /d /c d11-ci.cmd
+          $exitCode = $LASTEXITCODE
+          $exitCode | Set-Content -Encoding ascii d11-build/warp-exit.txt
+          if (Test-Path d11-build/warp.log) { Get-Content d11-build/warp.log -Tail 25 }
+          if ($exitCode -ne 0) { exit $exitCode }
+          python tools/verify_d11_owned_log.py d11-build/warp.log --min-frames 1000 --expect-adapter WARP --expect-mode both | Set-Content -Encoding utf8 d11-build/warp-verified.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content d11-build/warp-verified.json
+      - name: Hash prototype evidence
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem d11-build -Recurse -File | Get-FileHash -Algorithm SHA256 | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 d11-build/sha256.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: azimuth-d11-owned-prototype-windows-x64
+          path: d11-build/
+          if-no-files-found: error

@@ -1,0 +1,111 @@
+/* Opt-in launch through azimuth.exe, before graphics and SR initialization. */
+static INIT_ONCE owned_bootstrap_once=INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *context){
+    (void)once;(void)parameter;(void)context;
+    /* Explicit session/diagnostic launchers retain precedence. */
+    wchar_t mode[2];
+    if(GetEnvironmentVariableW(L"AZIMUTH_SR_MODE",mode,ARRAYSIZE(mode)))return TRUE;
+    wchar_t exe[MAX_PATH];
+    DWORD length=GetModuleFileNameW(NULL,exe,ARRAYSIZE(exe));
+    if(!length||length>=ARRAYSIZE(exe))return TRUE;
+    wchar_t *name=wcsrchr(exe,L'\\');
+    if(!name||lstrcmpiW(name+1,L"azimuth.exe"))return TRUE;
+    *name=0;
+    if(wcslen(exe)+64>=MAX_PATH)return TRUE;
+
+    wchar_t ini[MAX_PATH],sidecar[MAX_PATH],runtime[MAX_PATH],logs[MAX_PATH],interposer[MAX_PATH];
+    swprintf(ini,ARRAYSIZE(ini),L"%ls\\azimuth_owned_play.ini",exe);
+    if(GetPrivateProfileIntW(L"Play",L"Enabled",0,ini)!=1)return TRUE;
+    UINT hdr=GetPrivateProfileIntW(L"Play",L"HDR",1,ini);
+    UINT fg_start=GetPrivateProfileIntW(L"Play",L"FrameGeneration",1,ini);
+    UINT multiplier=GetPrivateProfileIntW(L"Play",L"Multiplier",2,ini);
+    UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
+    UINT lock_trace=GetPrivateProfileIntW(L"Play",L"LockTrace",0,ini);
+    UINT motion_trace=GetPrivateProfileIntW(L"Play",L"MotionGapTrace",0,ini);
+    UINT perf=GetPrivateProfileIntW(L"Quality",L"PerformanceProfile",0,ini);
+    UINT lean_hdr=GetPrivateProfileIntW(L"Quality",L"LeanHDR",perf!=0,ini);
+    UINT pool=GetPrivateProfileIntW(L"Quality",L"ResourcePool",perf!=0,ini);
+    UINT direct_sr=GetPrivateProfileIntW(L"Quality",L"DirectSROutput",perf!=0,ini);
+    UINT lean_fg=GetPrivateProfileIntW(L"Quality",L"LeanFG",perf!=0,ini);
+    UINT hud=GetPrivateProfileIntW(L"Quality",L"HUDPrecompute",perf!=0,ini);
+    UINT final=GetPrivateProfileIntW(L"Quality",L"ReplaceNativeFinal",perf!=0,ini);
+    UINT postfx=GetPrivateProfileIntW(L"Quality",L"ReplaceNativePostFX",perf==2,ini);
+    UINT gpu_timing=GetPrivateProfileIntW(L"Play",L"GPUTiming",0,ini);
+    if(hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1){
+        log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
+    }
+    swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
+    swprintf(runtime,ARRAYSIZE(runtime),L"%ls\\azimuth-streamline",exe);
+    swprintf(interposer,ARRAYSIZE(interposer),L"%ls\\sl.interposer.dll",runtime);
+    swprintf(logs,ARRAYSIZE(logs),L"%ls\\azimuth-play-logs",exe);
+    if(GetFileAttributesW(sidecar)==INVALID_FILE_ATTRIBUTES||
+       GetFileAttributesW(interposer)==INVALID_FILE_ATTRIBUTES||
+       (!CreateDirectoryW(logs,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS)){
+        log_msg("OWNED BOOTSTRAP_SKIPPED reason=missing_sidecar_runtime_or_log_directory");return TRUE;
+    }
+    static const wchar_t *const enabled[]={
+        L"FH2_OWNED_PLAY",L"FH2_OWNED_SESSION",L"FH2_OWNED_NATIVE_READY",L"FH2_STREAMLINE_NATIVE_SR",
+        L"FH2_D61_FINAL_WRITE",L"FH2_D61_LIVE_LIST_READ",L"FH2_D8_LIGHT_OBSERVE",L"FH2_D8_TIMELINE",
+        L"FH2_D9_FRAME_CONTRACT",L"FH2_DEFERRED_OUTPUT_OBSERVE",L"FH2_DEFERRED_OUTPUT_VERIFY",
+        L"FH2_DEFERRED_PHYSICAL_VERIFY",L"FH2_DEFERRED_PHYSICAL_TRACE",L"FH2_DEFERRED_WRITER_READBACK",
+        L"FH2_DEFERRED_FG_BURST",L"FH2_DEFERRED_FG_RESERVE",L"AZIMUTH_DEBUG_PREVIEW_POSTFX",
+        L"AZIMUTH_DEBUG_POSTFX_REPLAY",L"AZIMUTH_DEBUG_SR_REPLAY",L"AZIMUTH_DEBUG_AUTO_TEST",
+        L"AZIMUTH_DEBUG_PRODUCER_GPU_WAIT",L"AZIMUTH_DEBUG_QUEUE_TRACE",
+        L"AZIMUTH_DEBUG_VISIBLE_SR",L"AZIMUTH_DEBUG_PRESENT_TRACE"
+    };
+    static const wchar_t *const disabled[]={
+        L"FH2_STREAMLINE_LIVE_FG",L"FH2_OWNED_PLAY_TRACE",L"FH2_D61_PRESENT_TRACE",L"FH2_D8_MANAGED_ONLY",
+        L"FH2_D13_OWNED_SNAPSHOT",L"FH2_OWNED_MENU_GATE_DISABLE",L"AZIMUTH_DEBUG_PREVIEW_JITTER",
+        L"AZIMUTH_DEBUG_SHADER_DISASM",L"AZIMUTH_DEBUG_RENDERDOC",L"AZIMUTH_DEBUG_VISIBLE_MARKER",
+        L"AZIMUTH_DEBUG_PRODUCER_WAIT_MS"
+    };
+    wchar_t amount[2]={(wchar_t)(L'0'+multiplier),0};
+    for(unsigned i=0;i<ARRAYSIZE(enabled);++i)SetEnvironmentVariableW(enabled[i],L"1");
+    for(unsigned i=0;i<ARRAYSIZE(disabled);++i)SetEnvironmentVariableW(disabled[i],L"0");
+    SetEnvironmentVariableW(L"AZIMUTH_DEBUG_AUTO_READY_FILE",NULL);
+    SetEnvironmentVariableW(L"FH2_STREAMLINE_ACTIVE_FILE",NULL);
+    SetEnvironmentVariableW(L"FH2_STREAMLINE_CHAIN_PROBE",sidecar);
+    SetEnvironmentVariableW(L"FH2_STREAMLINE_RUNTIME",runtime);
+    SetEnvironmentVariableW(L"FH2_STREAMLINE_LOGS",logs);
+    SetEnvironmentVariableW(L"FH2_STREAMLINE_SDR",hdr?L"0":L"1");
+    SetEnvironmentVariableW(L"FH2_OWNED_FG_MULTIPLIER",amount);
+    SetEnvironmentVariableW(L"FH2_OWNED_FG_START",fg_start?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_TRANSITION_TRACE",transition_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_LOCK_TRACE",lock_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_MOTION_GAP_TRACE",motion_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_LEAN_HDR",lean_hdr?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_RESOURCE_POOL",pool?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_DIRECT_SR_OUTPUT",direct_sr?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_LEAN_FG",lean_fg?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_HUD_PRECOMPUTE",hud?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_FINAL",final?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_POSTFX",postfx?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_GPU_TIMING",gpu_timing?L"1":L"0");
+    log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);
+    InterlockedExchange(&azperf_compact_log,!transition_trace&&!motion_trace&&!lock_trace);
+    log_msg("SR PERF_CONFIG leanHDR=%u compactLog=%d motionTrace=%u",lean_hdr,!transition_trace&&!motion_trace&&!lock_trace,motion_trace);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");
+    SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",L"3840x1600");
+    SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",L"quality");
+    /* Keep the validated profile and no-jitter contract. Expose the existing
+       NGX preset hint and bounded dynamic-sampler LOD policy for controlled
+       A/B trials; omitted values keep the established baseline. */
+    wchar_t preset[32],lod[32];
+    DWORD preset_n=GetPrivateProfileStringW(L"Quality",L"SRPreset",L"default",preset,ARRAYSIZE(preset),ini);
+    DWORD lod_n=GetPrivateProfileStringW(L"Quality",L"SRLodBias",L"off",lod,ARRAYSIZE(lod),ini);
+    if(preset_n==ARRAYSIZE(preset)-1)lstrcpyW(preset,L"default");
+    if(lod_n==ARRAYSIZE(lod)-1)lstrcpyW(lod,L"off");
+    SetEnvironmentVariableW(L"AZIMUTH_SR_PRESET",preset);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_LOD_BIAS",lod);
+    wchar_t blur[32];DWORD blur_n=GetPrivateProfileStringW(L"Quality",L"MotionBlurScale",L"1",blur,ARRAYSIZE(blur),ini);
+    if(blur_n==ARRAYSIZE(blur)-1)lstrcpyW(blur,L"1");
+    SetEnvironmentVariableW(L"FH2_POSTFX_BLUR_SCALE",blur);
+    log_msg("OWNED BLUR_CONFIG requested=%ls startupOnly=1",blur);
+    log_msg("OWNED QUALITY_CONFIG preset=%ls lodBias=%ls jitter=0 startupOnly=1",preset,lod);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_HUD",L"delta");
+    SetEnvironmentVariableW(L"AZIMUTH_DEBUG_VISIBLE_HDR",hdr?L"1":L"0");
+    SetEnvironmentVariableW(L"AZIMUTH_DEBUG_HDR_LIVE",hdr?L"1":L"0");
+    SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"preview");
+    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u lockTrace=%u render=2592x1080 output=3840x1600",hdr,multiplier,transition_trace,lock_trace);
+    return TRUE;
+}
