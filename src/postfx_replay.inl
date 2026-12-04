@@ -6,6 +6,14 @@
 #include "fh2_blur_policy.h"
 #include "fh2_blur_dxbc.h"
 static unsigned azrp_blur_mode=AZBLUR_NATIVE;
+static volatile LONG azrp_blur_bypass;
+/* Foreground hotkey publishes only a CPU flag; variants were created at PSO
+   creation. No GPU, PSO construction or SDK work on the hotkey thread. */
+static int azrp_request_blur_toggle(void){
+    if(azrp_blur_mode==AZBLUR_NATIVE)return 0;
+    LONG old=InterlockedCompareExchange(&azrp_blur_bypass,0,0);
+    for(;;){LONG prev=InterlockedCompareExchange(&azrp_blur_bypass,!old,old);if(prev==old)return old?1:2;old=prev;}
+}
 #include "replay_profile.h"
 static AzReplayProfile azrp_profile;
 #include "replay_bindings.inl"
@@ -126,7 +134,8 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
     int fg_request=-1;
     if(bindings&&azrp_blur_mode==AZBLUR_AUTO&&azsl_managed_chain&&azsl_blur_fg_requested)fg_request=azsl_blur_fg_requested();
     int fg_known=fg_request==0||fg_request==1;
-    unsigned desired=bindings?azblur_effective(azrp_blur_mode,fg_known,fg_request==1):AZBLUR_NATIVE;
+    int bypass=InterlockedCompareExchange(&azrp_blur_bypass,0,0)!=0;
+    unsigned desired=bindings&&!bypass?azblur_effective(azrp_blur_mode,fg_known,fg_request==1):AZBLUR_NATIVE;
     /* Never change FG color history with an older unversioned sidecar. */
     int history_supported=!azsl_managed_chain||azsl_final_with_blur!=NULL;
     unsigned applied=AZBLUR_NATIVE;
@@ -175,7 +184,7 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
         LONG key=(LONG)(desired*2048u+applied+(bindings->blur_velocity_ok?1024u:0u));
         LONG old=InterlockedExchange(&previous,key);
         LONG row=InterlockedIncrement(&rows);
-        if(old!=key||row<=4||row%120==0)log_msg("SR BLUR_REPLAY resolve=%llu requested=%u applied=%u t3Format=%u t3Compatible=%u variant=%d fgRequestKnown=%d historySupported=%d nativePreserved=1 qpc=%lld",resolve,desired,applied,bindings->blur_velocity_format,bindings->blur_velocity_ok,blur_variant!=NULL,fg_known,history_supported,azt_life_qpc());
+        if(old!=key||row<=4||row%120==0)log_msg("SR BLUR_REPLAY resolve=%llu requested=%u applied=%u t3Format=%u t3Compatible=%u variant=%d fgRequestKnown=%d historySupported=%d bypass=%d nativePreserved=1 qpc=%lld",resolve,desired,applied,bindings->blur_velocity_format,bindings->blur_velocity_ok,blur_variant!=NULL,fg_known,history_supported,bypass,azt_life_qpc());
     }
     return image;
 }

@@ -36,7 +36,7 @@ from typing import Iterable
 
 
 FIELD = re.compile(r"([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
-EVENT = re.compile(r"\b(FG|DXGI|VISIBLE|PREVIEW|OWNED)\s+([A-Z][A-Z0-9_]*)\b")
+EVENT = re.compile(r"\b(FG|DXGI|VISIBLE|PREVIEW|OWNED|SR)\s+([A-Z][A-Z0-9_]*)\b")
 TAGS = {"FG OWNED_FG_TAG", "FG PRESENT_TAG"}
 INPUTS = {"FG INPUT_READY", "FG TRANSITION_INPUT_READY", "FG OWNED_INPUT_READY"}
 EXACT_RETURN = {"DXGI PRESENT_FORWARD", "DXGI PRESENT_FORWARD_RETURN"}
@@ -50,7 +50,10 @@ KEEP = TAGS | INPUTS | EXACT_RETURN | BLOCKS | {
     "DXGI D61_PRESENT_PHASE", "PREVIEW NATIVE_LIFECYCLE", "FG DEFERRED_READY",
     "PREVIEW POSTFX_CANDIDATE", "VISIBLE POSTFX_CANDIDATE",
     "FG TRANSITION_FINAL", "FG TRANSITION_CANDIDATE", "FG OWNED_OUTPUT_SUBMIT",
-    "FG OWNED_INPUT_CANDIDATE", "FG MENU_TRANSITION_PERMIT"}
+    "FG OWNED_INPUT_CANDIDATE", "FG MENU_TRANSITION_PERMIT",
+    "SR BLUR_CONFIG", "SR BLUR_PSO", "SR BLUR_REPLAY", "SR BLUR_HOTKEY",
+    "FG BLUR_HISTORY_CUT", "FG HUDLESS_RECORDED", "FG FINAL_RECORD",
+    "SR MV_TRACE_EDGE", "SR MV_TRACE_WINDOW", "SR MV_TRACE_LANE"}
 INPUT_BITS = ("valid", "cameraComplete", "coreComplete", "finalComplete",
               "sameFrame", "outputVerified", "sdkReady")
 
@@ -510,6 +513,107 @@ def marker_periods(markers, events):
     return periods
 
 
+def blur_quality_summary(events, tags):
+    """Count recorded quality states, not actual pixels, FPS or display parity.
+
+    SR replay rows may be sampled. Join a HUDless record only within the
+    same capture/PID and unique resolve, with a valid observed QPC order.
+    Missing metadata is unknown, not native=1000.
+    """
+    replay = Counter()
+    strengths = defaultdict(lambda: {"successful_tags": 0, "sdk_success_observations": 0,
+                                    "sdk_reported_counts": Counter(), "hudless_match": 0,
+                                    "hudless_mismatch": 0, "hudless_unknown": 0})
+    hudless = defaultdict(list)
+    issues = []
+    for e in events:
+        if e.name == "SR BLUR_REPLAY":
+            requested, applied = integer(e.fields.get("requested")), integer(e.fields.get("applied"))
+            if requested is not None and applied is not None and 0 <= requested <= 1000 and 0 <= applied <= 1000:
+                replay[(requested, applied)] += 1
+        elif e.name == "FG HUDLESS_RECORDED":
+            hudless[(e.scope, e.fields.get("resolve"))].append(e)
+    seen_resolves = Counter((t["tag"]["session"], t["tag"]["pid"], t["tag"]["fields"].get("resolve")) for t in tags)
+    histories = defaultdict(list)
+    unknown = 0
+    for t in tags:
+        if not t["successful_tag"] or not t["identity_unambiguous"]:
+            continue
+        tag = t["tag"]
+        f = tag["fields"]
+        scale = integer(f.get("blurPermille"))
+        if scale is None or not 0 <= scale <= 1000:
+            unknown += 1
+            continue
+        row = strengths[scale]
+        row["successful_tags"] += 1
+        if t["sdk_success"]:
+            row["sdk_success_observations"] += 1
+            n = t["sdk_frames_since_query"]
+            if n is not None:
+                row["sdk_reported_counts"][n] += 1
+        identity = (tag["session"], tag["pid"], f.get("resolve"))
+        candidates = hudless.get(((tag["session"], tag["pid"]), f.get("resolve")), [])
+        if (seen_resolves[identity] == 1 and len(candidates) == 1 and
+                candidates[0].qpc is not None and tag["qpc"] is not None and candidates[0].qpc <= tag["qpc"] and
+                integer(candidates[0].fields.get("blurPermille")) is not None):
+            same = integer(candidates[0].fields["blurPermille"]) == scale
+            row["hudless_match" if same else "hudless_mismatch"] += 1
+            if not same and len(issues) < 32:
+                issues.append({"issue": "observed_hudless_strength_mismatch", "tag": tag, "hudless": candidates[0].ref()})
+        else:
+            row["hudless_unknown"] += 1
+        if tag["qpc"] is not None and integer(f.get("resolve")) is not None:
+            histories[(tag["session"], tag["pid"], f.get("generation"))].append((tag, scale))
+    unreset = 0
+    for history in histories.values():
+        history.sort(key=lambda x: x[0]["qpc"])
+        for (before, old), (after, new) in zip(history, history[1:]):
+            b, a = before["fields"], after["fields"]
+            # Only adjacent, uniquely observed resolves. Gaps are not evidence.
+            if (before["qpc"] < after["qpc"] and integer(a.get("resolve")) == integer(b.get("resolve")) + 1
+                    and old != new and a.get("reset") == "0"
+                    and seen_resolves[(after["session"], after["pid"], a.get("resolve"))] == 1
+                    and seen_resolves[(before["session"], before["pid"], b.get("resolve"))] == 1):
+                unreset += 1
+                if len(issues) < 32:
+                    issues.append({"issue": "adjacent_observed_strength_change_without_reset", "before": before, "after": after})
+    return {"sampled_replay_requested_applied": [{"requested": a, "applied": b, "rows": n}
+                                               for (a, b), n in sorted(replay.items())],
+            "psos": [e.ref() for e in events if e.name == "SR BLUR_PSO"][:32],
+            "history_cuts": [e.ref() for e in events if e.name == "FG BLUR_HISTORY_CUT"][:32],
+            "history_cut_count": sum(e.name == "FG BLUR_HISTORY_CUT" for e in events),
+            "by_applied_permille": {str(k): {**v, "sdk_reported_counts": dict(v["sdk_reported_counts"])}
+                                    for k, v in sorted(strengths.items())},
+            "successful_tags_without_blur_metadata": unknown,
+            "observed_adjacent_strength_changes_without_reset": unreset,
+            "issues": issues, "display_parity_proven": False, "visual_improvement_proven": False,
+            "note": "SDK reports and sampled replay/metadata do not prove actual displayed pixels or blur quality."}
+
+
+def motion_gap_summary(events):
+    """Keep first/last CPU observation coverage explicit, never infer GPU absence."""
+    edges = []
+    current = {}
+    for e in events:
+        if e.name == "SR MV_TRACE_EDGE":
+            row = {"edge": e.ref(), "windows": [], "lanes": [], "engine_pass_absence_proven": False}
+            edges.append(row)
+            current[(e.scope, e.source)] = row
+        elif e.name in ("SR MV_TRACE_WINDOW", "SR MV_TRACE_LANE"):
+            row = current.get((e.scope, e.source))
+            if row is not None:
+                row["windows" if e.name.endswith("WINDOW") else "lanes"].append(e.ref())
+    for row in edges:
+        windows = row["windows"]
+        row["coverage_incomplete_or_unknown"] = (
+            row["edge"]["fields"].get("boundaryMismatch") != "0" or len(windows) != 2 or
+            any(integer(w["fields"].get(k)) != 0 for w in windows
+                for k in ("filtered", "lost", "metadataLimited", "metadataIncomplete")))
+    return {"edges": edges, "engine_pass_absence_proven": False,
+            "note": "CPU recording intervals are not GPU frame ownership; indirect/bundle internals may be unobserved."}
+
+
 def analyze_sources(sources: Iterable, *, session=None, pid=None, qpc_frequency=None,
                     markers=None, completeness="excerpt"):
     if completeness not in ("excerpt", "full"):
@@ -535,6 +639,8 @@ def analyze_sources(sources: Iterable, *, session=None, pid=None, qpc_frequency=
                 for e in events if e.name in EXACT_RETURN or
                 e.name == "DXGI D61_PRESENT_PHASE" and e.fields.get("phase") == "forward_return"],
             "tags": tags, "blocked_intervals": blocked_intervals(events, internals, clocks),
+            "blur_quality": blur_quality_summary(events, tags),
+            "motion_gap": motion_gap_summary(events),
             "marker_periods": marker_periods(marker_events, events),
             "actual_display_proof": False, "cutscene_pass": False,
             "interpretation": [

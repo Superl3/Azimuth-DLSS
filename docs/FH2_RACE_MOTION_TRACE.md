@@ -91,3 +91,18 @@ run, and the direct path resets. No global late lookup of color strength and
 no bypass of camera, motion, fence or output lineage. FG BLUR_HISTORY_CUT and
 FG OWNED_FG_TAG blurPermille support correlation. This does not prove visual
 parity for generated frames; that still requires video/Present evidence.
+
+For same-scene A/B without restarting: set MotionBlurScale=0 (or 0.5) and
+[Hotkeys] KeyBlur=118 (F7). F7 switches between that configured variant and
+baseline, not between SR or FG ON/OFF. No new variant is compiled on keypress.
+Disabled by default, and F8/duplicate key bindings remain reserved. The
+existing quality settings and actual applied strength remain independently
+logged. With auto, F7 bypasses auto; F10 still owns FG request.
+
+Use the already packaged tools/analyze_fh2_transition.py with both proxy and
+sidecar logs, --session and --pid set to the actual capture. New blur_quality
+reports sampled requested/applied rows, successful tags by applied strength,
+SDK-reported counts, uniquely correlated HUDless metadata and observed
+adjacent strength changes without reset. motion_gap preserves edge/window/lane
+coverage and never infers missing engine passes. Do not use FPS while a
+second game was running; no display parity is inferred from SDK counts.

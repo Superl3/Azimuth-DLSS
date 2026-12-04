@@ -1639,7 +1639,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(status!=sl::Result::eOk){p->bad=true;off("sdk_tag_or_enable");}
     p->presented=true;active.packet=p->id;active.reset=reset;
     if(status==sl::Result::eOk){last_resolve=p->resolve;last_generation=generation;last_tick=now;last_blur_permille=p->blur_permille;}
-    log("FG PRESENT_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u bufferCookie=%llu transferRecording=%llu submit=%llu queue=%p reset=%d mode=%d result=%u qpc=%lld",call,p->resolve,p->id,(uint32_t)*p->token,generation,index,bb[index],v.record,v.submit,v.queue,reset,armed,(unsigned)status,qpc());
+    log("FG PRESENT_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u bufferCookie=%llu transferRecording=%llu submit=%llu queue=%p reset=%d mode=%d result=%u qpc=%lld blurPermille=%u",call,p->resolve,p->id,(uint32_t)*p->token,generation,index,bb[index],v.record,v.submit,v.queue,reset,armed,(unsigned)status,qpc(),p->blur_permille);
     return 1;
 }
 AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){

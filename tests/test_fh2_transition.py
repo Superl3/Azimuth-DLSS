@@ -43,6 +43,39 @@ def analyze(lines, **options):
 
 
 class TransitionEvidence(unittest.TestCase):
+    def test_blur_metadata_correlation_and_history(self):
+        lines = [
+            "SR BLUR_REPLAY resolve=2816 requested=500 applied=500 qpc=100",
+            "FG HUDLESS_RECORDED resolve=2816 blurPermille=500 qpc=150",
+            tag() + " blurPermille=500",
+            "FG PRESENT_RESULT call=7 resolve=2816 token=8 generation=3 hr=00000000 sdkResult=0 sdkStatus=0 framesSinceQuery=3 qpc=250",
+            "FG HUDLESS_RECORDED resolve=2817 blurPermille=0 qpc=300",
+            tag(call=8,packet=27,resolve=2817,token=9,qpc=350,reset=0)+" blurPermille=0",
+            "FG BLUR_HISTORY_CUT resolve=2818 previous=0 current=1000 qpc=400",
+            tag(call=9,packet=28,resolve=2818,token=10,qpc=450,reset=1)+" blurPermille=1000",
+        ]
+        r=analyze(lines)["blur_quality"]
+        self.assertEqual(r["sampled_replay_requested_applied"],[{"requested":500,"applied":500,"rows":1}])
+        self.assertEqual(r["by_applied_permille"]["500"]["hudless_match"],1)
+        self.assertEqual(r["by_applied_permille"]["500"]["sdk_reported_counts"],{3:1})
+        self.assertEqual(r["observed_adjacent_strength_changes_without_reset"],1)
+        self.assertEqual(r["history_cut_count"],1)
+        self.assertFalse(r["display_parity_proven"])
+    def test_motion_gap_incomplete_coverage(self):
+        lines=["SR MV_TRACE_EDGE kind=fresh_to_stale nextResolve=194 boundaryMismatch=0 qpc=100",
+               "SR MV_TRACE_WINDOW window=previous nextResolve=193 filtered=10 lost=0 metadataLimited=0 metadataIncomplete=0 qpc=90",
+               "SR MV_TRACE_WINDOW window=current nextResolve=194 filtered=0 lost=1 metadataLimited=0 metadataIncomplete=0 qpc=100",
+               "SR MV_TRACE_LANE window=current lane=2 seen=33 kept=32 lost=1"]
+        r=analyze(lines)["motion_gap"]
+        self.assertTrue(r["edges"][0]["coverage_incomplete_or_unknown"])
+        self.assertFalse(r["engine_pass_absence_proven"])
+    def test_blur_legacy_and_ambiguous_records_are_not_assumed_native(self):
+        r=analyze(sample())["blur_quality"]
+        self.assertEqual(r["successful_tags_without_blur_metadata"],1)
+        rows=["FG HUDLESS_RECORDED resolve=2816 blurPermille=500 qpc=100",
+              "FG HUDLESS_RECORDED resolve=2816 blurPermille=500 qpc=110",tag()+" blurPermille=500"]
+        self.assertEqual(analyze(rows)["blur_quality"]["by_applied_permille"]["500"]["hudless_unknown"],1)
+
     def test_distinct_timings_and_source_prefix(self):
         report = analyze(sample())
         t = report["tags"][0]
