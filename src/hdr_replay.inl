@@ -88,7 +88,7 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
                     pass==2?v->sr_surface.image:
                     pass?(i==0?v->merged:(direct?v->sr_surface.image:v->hdr_scene)):
                     direct?(i==0?v->sr_surface.image:i==1?(precompute?v->hud_overlay:h->scene_ref):h->image_ref):v->layers;
-                if(!pass&&precompute&&i==1)view.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+                if(!pass&&precompute&&i==1)view.Format=azvis_hud_overlay_format;
                 real_CreateShaderResourceView(g_device,source,&view,dst);
             }else real_CopyDescriptorsSimple(g_device,1,dst,azrp_shadow_handle(d[i]->shadow),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
@@ -197,8 +197,8 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
     if(direct)hooks_transition(cl,v->sr_surface.image,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(v->lean_candidate){
         static volatile LONG rows;LONG n=InterlockedIncrement(&rows);
-        if(n<=8||n%120==0)log_msg("SR LEAN_HDR_RECORDED resolve=%llu direct=%d avoidedCopies=%u avoidedFullscreenDraws=%u hudPrecompute=%d qpc=%lld",
-            resolve,direct,direct?3u:0u,direct?1u:0u,precompute,azvis_qpc());
+        if(n<=8||n%120==0)log_msg("SR LEAN_HDR_RECORDED resolve=%llu direct=%d avoidedCopies=%u avoidedFullscreenDraws=%u hudPrecompute=%d qpc=%lld hudFastPath=%d hudOverlayFormat=%u",
+            resolve,direct,direct?3u:0u,direct?1u:0u,precompute,azvis_qpc(),precompute?azvis_hud_fast_path:0,precompute?(unsigned)azvis_hud_overlay_format:0u);
     }
     real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,NULL);
     real_SetDescriptorHeaps(cl,s->num_heaps,s->heaps);

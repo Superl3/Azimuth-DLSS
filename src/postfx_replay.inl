@@ -20,7 +20,7 @@ static AzReplayProfile azrp_profile;
 #include "replay_bindings.inl"
 #include "replay_deferred_pso.inl"
 #define AZRP_MAX 8
-static int azrp_enabled,azrp_downsample;
+static int azrp_enabled,azrp_downsample,azrp_down_area;
 static SRWLOCK azrp_lock=SRWLOCK_INIT;
 static struct {ID3D12PipelineState *original,*variant,*blur,*down;} azrp_psos[AZRP_MAX];
 static unsigned azrp_attempts;
@@ -36,6 +36,7 @@ static void postfx_replay_init(void) {
     char b[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_POSTFX_REPLAY",b,sizeof(b));
     int requested=n==1&&b[0]=='1';
     azrp_downsample=azsl_d61_env(L"FH2_REPLACE_NATIVE_POSTFX");
+    azrp_down_area=azrp_downsample&&azsl_d61_env(L"FH2_POSTFX_AREA_DOWNSAMPLE");
     char output[32]={0};DWORD len=GetEnvironmentVariableA("AZIMUTH_SR_OUTPUT",output,sizeof(output));
     char render[32]={0};DWORD rn=GetEnvironmentVariableA("AZIMUTH_SR_RENDER",render,sizeof(render));
     azrp_auto=rn==4&&!strcmp(render,"auto");
@@ -91,8 +92,8 @@ static void postfx_replay_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12
     ID3D12PipelineState_AddRef(pso);azrp_psos[slot].original=pso;azrp_psos[slot].variant=variant;
     log_msg("POSTFX REPLAY PSO ready original=%p variant=%p remappedPositionLoads=2",(void *)pso,(void *)variant);
     if(azrp_downsample){
-        char source[sizeof(azrp_down_shader)+100];
-        int n=snprintf(source,sizeof(source),"#define AZ_RW %u.0\n#define AZ_RH %u.0\n%s",azrp_profile.rw,azrp_profile.rh,azrp_down_shader);
+        char source[sizeof(azrp_down_shader)+160];
+        int n=snprintf(source,sizeof(source),"#define AZ_RW %u.0\n#define AZ_RH %u.0\n#define AZRP_AREA_DOWNSAMPLE %d\n%s",azrp_profile.rw,azrp_profile.rh,azrp_down_area,azrp_down_shader);
         ID3DBlob *sh=n>0&&(size_t)n<sizeof(source)?compile(source,"main","ps_5_0"):NULL;
         if(sh){
             desc.PS.pShaderBytecode=ID3D10Blob_GetBufferPointer(sh);desc.PS.BytecodeLength=ID3D10Blob_GetBufferSize(sh);
@@ -100,7 +101,7 @@ static void postfx_replay_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12
             if(FAILED(hr_down)&&azrp_psos[slot].down){ID3D12PipelineState_Release(azrp_psos[slot].down);azrp_psos[slot].down=NULL;}
             ID3D10Blob_Release(sh);
         }
-        log_msg("SR POSTFX_DOWNSAMPLE_PSO original=%p ready=%d",(void *)pso,azrp_psos[slot].down!=NULL);
+        log_msg("SR POSTFX_DOWNSAMPLE_PSO original=%p ready=%d filter=%s nativeFallbackExact=0",(void *)pso,azrp_psos[slot].down!=NULL,azrp_down_area?"area":"bilinear");
     }
     unsigned strength=azblur_variant(azrp_blur_mode);
     if(strength<AZBLUR_NATIVE){
