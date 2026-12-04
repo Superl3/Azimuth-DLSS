@@ -133,4 +133,71 @@ static inline size_t azblur_patch(const void *input,size_t size,void *output,siz
     if(samples)*samples=count;
     return size+extra;
 }
+/* A second, explicitly opt-in zero-blur experiment. The runtime must first
+   qualify the exact FH2 PS/VS hashes and original PSO state. Observed native
+   disassembly has one velocity read immediately after its IF_NZ, followed
+   by an ELSE that copies the unblurred center color. Do not rewrite the
+   camera/alpha/stencil guards or a generic conditional containing t3.
+   Require one supported t3 sample in the entire shader, its owning IF_NZ,
+   and a matching single-MOV ELSE. Patch only the condition, in place. */
+static inline int azblur_if_nz_temp(const unsigned char *ins,uint32_t n){
+    if(n!=3||azdx_u32(ins)!=0x0304001fu)return 0;
+    /* Unextended scalar select from an immediate-index temp. */
+    return (azdx_u32(ins+4)&0xffffffcfu)==0x0010000au;
+}
+static inline size_t azblur_skip_branch(const void *input,size_t size,void *output,size_t capacity){
+    const unsigned char *p=(const unsigned char *)input;
+    unsigned char *q=(unsigned char *)output;
+    AzblurCode c;
+    if(!q||p==q||capacity<size||!azblur_code(p,size,&c))return 0;
+    const unsigned char *code=p+c.off+8;
+    uint32_t depth=0,owner_depth=0,owner=0,otherwise=0,closed=0,prev=0,prev_n=0;
+    unsigned reads=0,moves=0;
+    for(uint32_t i=2;i<c.words;){
+        const unsigned char *ins=code+4*i;
+        uint32_t n=azdx_instruction_words(ins,c.words-i);
+        if(!n)return 0;
+        uint32_t kind=azdx_u32(ins)&0x7ffu;
+        if(kind==31u)++depth; /* IF */
+        AzblurSample sample;
+        int hit=azblur_ins(ins,n,&sample);
+        if(hit<0)return 0;
+        if(hit){
+            if(++reads!=1||!depth||!prev||!azblur_if_nz_temp(code+4*prev,prev_n))return 0;
+            owner=prev;owner_depth=depth;
+        }
+        if(owner&&!closed){
+            if(otherwise&&kind!=21u){
+                /* The exact fallback arm is one MOV, not another block. */
+                if(depth!=owner_depth||kind!=54u||n!=5||++moves!=1)return 0;
+                uint32_t dst=azdx_u32(ins+4),src=azdx_u32(ins+12);
+                /* A plain temp-to-temp vector MOV. No literal, output,
+                   resource, extended operands, or relative indices. */
+                if((dst&0xffffff0fu)!=0x00100002u||!(dst&0xf0u)||
+                   (src&0xfffff00fu)!=0x00100006u)return 0;
+            }else if(kind==18u&&depth==owner_depth){ /* ELSE */
+                if(otherwise||n!=1)return 0;
+                otherwise=i;
+            }
+        }
+        if(kind==21u){ /* ENDIF */
+            if(!depth||n!=1)return 0;
+            if(owner&&!closed&&depth==owner_depth){
+                if(!otherwise||moves!=1)return 0;
+                closed=i;
+            }
+            --depth;
+        }
+        prev=i;prev_n=n;i+=n;
+    }
+    if(depth||reads!=1||!owner||!closed)return 0;
+    memcpy(q,p,size);
+    unsigned char *condition=q+c.off+8+4*owner;
+    /* IF_NZ l(0) is the same length as the original temp operand.
+       All resource declarations, ELSE, and subsequent passes are retained. */
+    azdx_put(condition+4,0x00004001u);
+    azdx_put(condition+8,0u);
+    azdx_retail(q+20,size-20,q+4);
+    return size;
+}
 #endif

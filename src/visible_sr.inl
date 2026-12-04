@@ -7,7 +7,10 @@
 #include "preview_batch_policy.h"
 #include "hdr_replay_policy.h"
 static unsigned azvis_ms=10000u;
-static int azvis_owned_session,azvis_lean_hdr,azvis_hud_precompute;
+static int azvis_owned_session,azvis_lean_hdr,azvis_hud_precompute,azvis_hud_fast_path;
+/* Startup-only: PSO RTV, pooled resource and SRV must use the same format.
+   Never mutate this while recordings/resources can be live. */
+static DXGI_FORMAT azvis_hud_overlay_format=DXGI_FORMAT_R32G32B32A32_FLOAT;
 #define AZPV_CAPTURE_COUNT 2u
 static int azvis_enabled,azvis_marker,azvis_hdr,azvis_hdr_live,azvis_hud_delta,azvis_fg_probe;
 static volatile LONG azvis_chain_changed;
@@ -40,6 +43,15 @@ static void visible_init(void){
     char b[8];DWORD n=GetEnvironmentVariableA("FH2_LEAN_HDR",b,sizeof(b));
     azvis_lean_hdr=n==1&&b[0]=='1';
     azvis_hud_precompute=azsl_d61_env(L"FH2_HUD_PRECOMPUTE");
+    azvis_hud_fast_path=azvis_hud_precompute&&azsl_d61_env(L"FH2_HUD_DELTA_FAST_PATH");
+    int compact_overlay=azvis_hud_precompute&&azsl_d61_env(L"FH2_HUD_PRECOMPUTE_FP16");
+    if(compact_overlay&&g_device){
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support={0};support.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const D3D12_FORMAT_SUPPORT1 required=D3D12_FORMAT_SUPPORT1_TEXTURE2D|D3D12_FORMAT_SUPPORT1_RENDER_TARGET|D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+        if(SUCCEEDED(ID3D12Device_CheckFeatureSupport(g_device,D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support)))&&
+           (support.Support1&required)==required)azvis_hud_overlay_format=support.Format;
+    }
+    if(azvis_hud_precompute)log_msg("SR HUD_PRECOMPUTE_CONFIG fastPath=%d fp16Requested=%d overlayFormat=%u",azvis_hud_fast_path,compact_overlay,(unsigned)azvis_hud_overlay_format);
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",b,sizeof(b));
     int requested=n==1&&b[0]=='1';
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_HDR",b,sizeof(b));
@@ -142,14 +154,14 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
     ID3D12PipelineState *variants[5]={NULL,NULL,NULL,NULL,NULL};
     unsigned passes=pair==2?(azhdr_lean_candidate(azvis_lean_hdr,azvis_hdr,azvis_hud_delta,azvis_marker,azvis_hdr_live)?(azvis_hud_precompute?5u:3u):2u):1u;
     for(unsigned pass=0;pass<passes;++pass){
-        char marked[sizeof(azvis_merge_hlsl)+384];
-        int n=snprintf(marked,sizeof(marked),"#define AZVIS_MARKER %d\n#define AZVIS_SCENE %u\n#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_PRECOMPUTE %u\n#define AZVIS_HUD_PRECOMPUTE_READ %u\n#define AZVIS_HUD_DELTA %d\n#define AZVIS_RW %u\n#define AZVIS_RH %u\n#define AZVIS_OW %u\n#define AZVIS_OH %u\n%s",
-            azvis_marker,pass==1,pass>=2,pass==3,pass==4,azvis_hud_delta,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azvis_merge_hlsl);
+        char marked[sizeof(azvis_merge_hlsl)+448];
+        int n=snprintf(marked,sizeof(marked),"#define AZVIS_MARKER %d\n#define AZVIS_SCENE %u\n#define AZVIS_DIRECT_INPUT %u\n#define AZVIS_HUD_PRECOMPUTE %u\n#define AZVIS_HUD_PRECOMPUTE_READ %u\n#define AZVIS_HUD_FAST_PATH %d\n#define AZVIS_HUD_DELTA %d\n#define AZVIS_RW %u\n#define AZVIS_RH %u\n#define AZVIS_OW %u\n#define AZVIS_OH %u\n%s",
+            azvis_marker,pass==1,pass>=2,pass==3,pass==4,azvis_hud_fast_path,azvis_hud_delta,azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azvis_merge_hlsl);
         if(n<0||(size_t)n>=sizeof(marked))break;
         ID3DBlob *shader=compile(marked,"main","ps_5_0");
         if(!shader){log_msg("VISIBLE PSO SKIP reason=merge_compile pass=%u",pass);break;}
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc=*d;
-        if(pass==3)desc.RTVFormats[0]=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        if(pass==3)desc.RTVFormats[0]=azvis_hud_overlay_format;
         desc.PS.pShaderBytecode=ID3D10Blob_GetBufferPointer(shader);desc.PS.BytecodeLength=ID3D10Blob_GetBufferSize(shader);
         desc.CachedPSO.pCachedBlob=NULL;desc.CachedPSO.CachedBlobSizeInBytes=0;
         HRESULT hr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&variants[pass]);
@@ -203,7 +215,7 @@ static ID3D12Resource *azvis_get_overlay(ID3D12GraphicsCommandList *cl,AzvisFram
     if(v->reuse&&v->reuse->hud_overlay){ID3D12Resource *p=v->reuse->hud_overlay;v->reuse->hud_overlay=NULL;hooks_transition(cl,p,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);++azvis_reuse_textures;return p;}
     D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC d={0};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=azrp_profile.rw;d.Height=azrp_profile.rh;
-    d.DepthOrArraySize=1;d.MipLevels=1;d.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    d.DepthOrArraySize=1;d.MipLevels=1;d.Format=azvis_hud_overlay_format;d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     ID3D12Resource *p=NULL;if(FAILED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,(void **)&p)))return NULL;return p;
 }
 static ID3D12DescriptorHeap *azvis_get_rtv(AzvisFrame *v,const D3D12_DESCRIPTOR_HEAP_DESC *hd){
