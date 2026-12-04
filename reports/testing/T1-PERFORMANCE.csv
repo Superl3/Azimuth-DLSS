@@ -1,0 +1,16 @@
+test_id,run,status,comparison_eligible,reason,utc_start,utc_end,requested_s,observed_frame_span_s,app_frames,avg_app_fps,avg_ft_ms,p50_ft_ms,p95_ft_ms,p99_ft_ms,one_pct_low_fps,gpu_busy_avg_ms,gpu_time_avg_ms,cpu_busy_avg_ms,cpu_wait_avg_ms,gpu_util_global_pct,vram_global_mib,focus_samples,foreground_samples,chain_count,present_modes,pm_exit
+T01,T01-drive,BLOCKED,NO,37.2 s of app frames; focus lost; menu contamination; not controlled,2026-12-04T21:31:17.161717+00:00,2026-12-04T21:32:22.409223+00:00,65,37.2,3122,83.925,11.915,11.851,13.385,14.264,62.534,11.882,11.915,11.776,0.14,91.32,9289.42,260,161,1,Hardware: Independent Flip=3122,0
+T01,T01-static,BLOCKED,NO,focus lost; mixed presentation mode; output extent not independently verified,2026-12-04T21:29:28.311740+00:00,2026-12-04T21:30:34.355508+00:00,65,64.931,5546,85.414,11.708,11.332,16.652,16.775,41.256,11.638,11.691,11.525,0.182,99.44,9177.85,66,41,1,Hardware: Independent Flip=3467;Composed: Flip=2079,0
+T02,T02-static,BLOCKED,NO,reference only; different scene/overlay; physical output extent not independently verified,2026-12-04T21:34:44.696776+00:00,2026-12-04T21:35:50.836536+00:00,65,64.942,6183,95.208,10.503,8.374,16.67,16.743,59.456,10.43,10.503,10.343,0.161,99.43,9011.12,65,65,1,Composed: Flip=6183,0
+T03,T03-exploratory,FAIL,NO,20 s exploratory; producer fence gate blocked SR Final,2026-12-04T21:37:46.800219+00:00,2026-12-04T21:38:07.823190+00:00,20,19.925,1590,79.798,12.532,16.044,16.81,16.937,58.737,12.521,12.53,12.396,0.136,99.95,9534.57,21,21,1,Composed: Flip=1590,0
+T04,T04-exploratory,FAIL,NO,20 s exploratory; producer fence gate blocked SR Final,2026-12-04T21:39:25.433046+00:00,2026-12-04T21:39:46.455476+00:00,20,19.95,1628,81.603,12.254,8.697,16.805,16.932,57.3,12.235,12.249,12.122,0.132,100.0,9481.24,21,21,1,Composed: Flip=1628,0
+T06,T06-exploratory,FAIL,NO,20 s exploratory; native Final target identity mismatch,2026-12-04T21:40:56.187704+00:00,2026-12-04T21:41:17.211883+00:00,20,19.942,1853,92.92,10.762,8.419,16.651,16.742,59.585,10.676,10.76,10.607,0.155,99.0,9419.62,21,21,1,Composed: Flip=1853,0
+T05,T05,NOT_EXERCISED,NO,healthy SR prerequisite failed,,,,,,,,,,,,,,,,,,,,,,
+T07,T07,FAIL,NO,diagnostic output qualification only; Final mismatch; no timing capture,,,,,,,,,,,,,,,,,,,,,,
+T08,T08,BLOCKED,NO,baseline gate-off diagnostic free roam and pause/map/resume; active SR and race not established,,,,,,,,,,,,,,,,,,,,,,
+T09,T09,NOT_EXERCISED,NO,strict scene-copy comparison blocked,,,,,,,,,,,,,,,,,,,,,,
+T10,T10,NOT_EXERCISED,NO,strict motion gate comparison blocked,,,,,,,,,,,,,,,,,,,,,,
+T11,T11,NOT_EXERCISED,NO,combined gate comparison blocked,,,,,,,,,,,,,,,,,,,,,,
+T12,T12,BLOCKED,NO,SR-only prerequisite failed,,,,,,,,,,,,,,,,,,,,,,
+T13,T13,BLOCKED,NO,SR-only prerequisite failed,,,,,,,,,,,,,,,,,,,,,,
+T14,T14,BLOCKED,NO,SR-only prerequisite failed,,,,,,,,,,,,,,,,,,,,,,
