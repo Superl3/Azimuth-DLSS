@@ -198,7 +198,7 @@ static int azrp_restore_ok(const ListState *s,const AztRoot *root,uint64_t bound
    switches the game's root signature or writes a game descriptor.
    Preflight logs independent failures even when execution is blocked. */
 static uint64_t azrp_srv_reuse;
-static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resource *snapshot,AzrpBindings *out,unsigned long long resolve,int producer_ready,int draw_ready,int verbose,ID3D12DescriptorHeap **heap_cache,int want_down){
+static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t scene_id,uint64_t copy_root_id,ID3D12Resource *snapshot,AzrpBindings *out,unsigned long long resolve,int producer_ready,int draw_ready,int verbose,ID3D12DescriptorHeap **heap_cache,int want_down){
     memset(out,0,sizeof(*out));
     if(!azrp_sr_enabled||!s)return 0;
     AzrpRootEvidence evidence;memset(&evidence,0,sizeof(evidence));
@@ -308,7 +308,9 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,ID3D12Resour
                 /* PS t0 is overwritten only in a new heap. A shadow of
                    the old view is not needed by B/C, but live exact
                    source identity, simple view, and format still are. */
-                ok=d->res==scene&&d->simple&&d->format==DXGI_FORMAT_R11G11B10_FLOAT&&
+                ok=d->res==scene&&scene_id&&azt_life_live(d->life)&&d->life->identity==scene_id&&
+                    (!copy_root_id||(azc_scene.root.identity==copy_root_id&&azc_input_locked(s->list,s,d,resolve)))&&
+                    d->simple&&d->format==DXGI_FORMAT_R11G11B10_FLOAT&&
                     azrp_match_render(azrp_profile,d->desc.Width,d->desc.Height)&&(!d->shadow_valid||d->shadow_type==AZRB_SRV);
                 if(!ok)reason="scene_t0_identity";
                 else if(!d->shadow_valid){reason="scene_verified_recreate";strict_errors|=1u<<i;}

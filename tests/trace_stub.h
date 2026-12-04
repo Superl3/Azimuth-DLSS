@@ -48,6 +48,8 @@ static void *GetProcAddress(HMODULE m,const char *s){(void)m;(void)s;return NULL
 #define D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING 5768
 #define D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV 0
 #define D3D12_DESCRIPTOR_HEAP_TYPE_RTV 2
+#define D3D12_DESCRIPTOR_HEAP_TYPE_DSV 3
+#define D3D12_DSV_DIMENSION_TEXTURE2D 3
 #define D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER 1
 #define D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE 1
 #define D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND UINT_MAX
@@ -71,6 +73,10 @@ static void *GetProcAddress(HMODULE m,const char *s){(void)m;(void)s;return NULL
 #define D3D12_RESOURCE_STATE_COPY_DEST 1024u
 #define D3D12_RESOURCE_STATE_COPY_SOURCE 2048u
 #define D3D12_RESOURCE_STATE_RESOLVE_DEST 4096u
+#define D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE 64u
+#define D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE 128u
+#define D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS 4u
+#define D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS 32u
 #define D3D12_COMMAND_LIST_TYPE_DIRECT 0
 #define ROLE_NONE 0
 #define ROLE_RESOLVE 1
@@ -82,6 +88,7 @@ typedef struct { unsigned Type, NumDescriptors, Flags; } D3D12_DESCRIPTOR_HEAP_D
 typedef struct { unsigned Type; } D3D12_COMMAND_QUEUE_DESC;
 typedef struct { unsigned Dimension;UINT64 Width;unsigned Height,DepthOrArraySize,MipLevels;DXGI_FORMAT Format;struct{UINT Count,Quality;}SampleDesc;UINT Layout,Flags; } D3D12_RESOURCE_DESC;
 typedef struct { DXGI_FORMAT Format;unsigned ViewDimension;struct{unsigned MipSlice,PlaneSlice;}Texture2D; } D3D12_RENDER_TARGET_VIEW_DESC;
+typedef struct { DXGI_FORMAT Format;unsigned ViewDimension;struct{unsigned MipSlice;}Texture2D; } D3D12_DEPTH_STENCIL_VIEW_DESC;
 typedef struct { DXGI_FORMAT Format;unsigned ViewDimension,Shader4ComponentMapping;struct{unsigned MostDetailedMip,PlaneSlice;float ResourceMinLODClamp;}Texture2D; } D3D12_SHADER_RESOURCE_VIEW_DESC;
 typedef struct ID3D12DescriptorHeap ID3D12DescriptorHeap;
 typedef struct {void (*GetCPUDescriptorHandleForHeapStart)(ID3D12DescriptorHeap *,D3D12_CPU_DESCRIPTOR_HANDLE *);void (*GetGPUDescriptorHandleForHeapStart)(ID3D12DescriptorHeap *,D3D12_GPU_DESCRIPTOR_HANDLE *);} StubHeapVtbl;
@@ -89,7 +96,10 @@ struct ID3D12DescriptorHeap{StubHeapVtbl *lpVtbl;SIZE_T cpu;UINT64 gpu;};
 typedef struct ID3D12Resource ID3D12Resource;
 typedef struct {void (*GetDesc)(ID3D12Resource *,D3D12_RESOURCE_DESC *);HRESULT (*GetPrivateData)(ID3D12Resource *,const GUID *,UINT *,void *);HRESULT (*SetPrivateDataInterface)(ID3D12Resource *,const GUID *,const IUnknown *);}StubResVtbl;
 struct ID3D12Resource{StubResVtbl *lpVtbl;D3D12_RESOURCE_DESC desc;IUnknown *private_interface;};
-typedef struct{int dummy;}ID3D12RootSignature,ID3D12PipelineState,ID3D12GraphicsCommandList,ID3D12CommandQueue,ID3D12Device;
+typedef struct{int dummy;}ID3D12RootSignature,ID3D12GraphicsCommandList,ID3D12CommandQueue,ID3D12Device;
+typedef struct ID3D12PipelineState ID3D12PipelineState;
+typedef struct {HRESULT (*GetPrivateData)(ID3D12PipelineState *,const GUID *,UINT *,void *);HRESULT (*SetPrivateData)(ID3D12PipelineState *,const GUID *,UINT,const void *);}StubPsoVtbl;
+struct ID3D12PipelineState {StubPsoVtbl *lpVtbl;uint64_t stamp;};
 #define ID3D12Device_GetDescriptorHandleIncrementSize(dev,type) ((void)(dev),(void)(type),32u)
 typedef struct {UINT RangeType,NumDescriptors,BaseShaderRegister,RegisterSpace,OffsetInDescriptorsFromTableStart;}D3D12_DESCRIPTOR_RANGE,D3D12_DESCRIPTOR_RANGE1;
 typedef struct {UINT ParameterType,ShaderVisibility;struct{UINT NumDescriptorRanges;const D3D12_DESCRIPTOR_RANGE *pDescriptorRanges;}DescriptorTable;}D3D12_ROOT_PARAMETER;
@@ -107,7 +117,7 @@ typedef struct {ID3D12RootSignature *pRootSignature;StubBytecode PS,VS,GS,HS,DS;
 typedef struct {UINT Type,Flags;struct{ID3D12Resource *pResource;UINT Subresource;D3D12_RESOURCE_STATES StateAfter;}Transition;struct{ID3D12Resource *pResourceAfter,*pResourceBefore;}Aliasing;}D3D12_RESOURCE_BARRIER;
 typedef struct {float TopLeftX,TopLeftY,Width,Height;}StubVP;
 typedef struct {LONG left,top,right,bottom;}StubRect;
-typedef struct {ID3D12PipelineState *pso;UINT num_rtv,rtv_single,has_dsv,num_vp,num_sc,num_heaps;D3D12_CPU_DESCRIPTOR_HANDLE rtv[8];StubVP vp[4];StubRect sc[4];ID3D12DescriptorHeap *heaps[2];ID3D12RootSignature *trace_graphics_rs;uint64_t trace_tables_mask;D3D12_GPU_DESCRIPTOR_HANDLE tables[64];UINT trace_topology,trace_predicated,trace_queries,trace_query_unknown;unsigned long long trace_recording_id;}ListState;
+typedef struct {ID3D12PipelineState *pso;UINT num_rtv,rtv_single,has_dsv,num_vp,num_sc,num_heaps;D3D12_CPU_DESCRIPTOR_HANDLE rtv[8];StubVP vp[4];StubRect sc[4];ID3D12DescriptorHeap *heaps[2];ID3D12RootSignature *trace_graphics_rs;uint64_t trace_tables_mask;D3D12_GPU_DESCRIPTOR_HANDLE tables[64];UINT trace_topology,trace_predicated,trace_queries,trace_query_unknown,trace_bindings_known,trace_bindings_uncertain;unsigned long long trace_recording_id;}ListState;
 static AzSRMode stub_mode=AZSR_ROUTE;static int stub_enabled=1,stub_copies,stub_transitions,stub_visible;
 static ID3D12Resource *stub_src,*stub_dst;
 static AzSRMode dlss_sr_mode(void){return stub_mode;}
