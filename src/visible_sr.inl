@@ -395,7 +395,7 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     LARGE_INTEGER qpc;QueryPerformanceCounter(&qpc);
     if(probe){log_msg("VISIBLE PROBE_FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativePreserved=1 presentVerified=0",resolve,(void *)cl,v->recording,(void *)v->probe_final,(long long)qpc.QuadPart);return 2;}
     v->routed=1;v->target_id=(uintptr_t)target;
-    if(v->fg_hudless&&azsl_live_available()&&azsl_final)azsl_final(cl,target,v->fg_hudless,resolve,v->recording);
+    if(v->fg_hudless&&azsl_live_available()&&azsl_final)azsl_final_record(cl,target,v->fg_hudless,resolve,v->recording,v->sr_surface.blur_permille);
     log_msg("VISIBLE FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativeFinalShader=1 marker=%d presentVerified=0",resolve,(void *)cl,v->recording,(void *)target,(long long)qpc.QuadPart,azvis_marker);
     return 1;
 }

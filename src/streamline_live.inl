@@ -20,6 +20,11 @@ static void (__cdecl *azsl_camera_end)(ID3D12GraphicsCommandList *,uint64_t);
 static void (__cdecl *azsl_core)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,unsigned,uint64_t,uint64_t,uint64_t,int,int,int);
 static int (__cdecl *azsl_wants_final)(uint64_t);
 static void (__cdecl *azsl_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t);
+static void (__cdecl *azsl_final_with_blur)(ID3D12GraphicsCommandList *,ID3D12Resource *,ID3D12Resource *,uint64_t,uint64_t,unsigned);
+static void azsl_final_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording,unsigned blur){
+    if(azsl_final_with_blur)azsl_final_with_blur(cl,target,hudless,resolve,recording,blur);
+    else if(blur==1000&&azsl_final)azsl_final(cl,target,hudless,resolve,recording);
+}
 static void (__cdecl *azsl_observe_final)(ID3D12GraphicsCommandList *,ID3D12Resource *,uint64_t,uint64_t,int,unsigned);
 static int (__cdecl *azsl_before)(IDXGISwapChain1 *,UINT,uint64_t);
 static void (__cdecl *azsl_after)(HRESULT);
@@ -61,6 +66,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     AZSL_LOAD(azsl_set_gameplay_ready,"azslSetGameplayReady");
     AZSL_LOAD(azsl_request_runtime,"azslRequestRuntime");
     AZSL_LOAD(azsl_blur_fg_requested,"azslBlurFGRequested");
+    AZSL_LOAD(azsl_final_with_blur,"azslFinalWithBlur");
 #undef AZSL_LOAD
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){
         log_msg("STREAMLINE CHAIN_PREPARE missing_native_gameplay_export");return 0;

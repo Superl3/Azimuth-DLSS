@@ -46,8 +46,18 @@ static inline uint32_t azblur_operand(const unsigned char *p,uint32_t n){
     }else if(type!=0&&type!=1&&type!=6&&type!=7&&type!=8)return 0;
     return words<=n?words:0;
 }
-static inline int azblur_static_t3(const unsigned char *p,uint32_t n){
-    return n>=2&&(azdx_u32(p)&0xfffff000u)==0x00107000u&&azdx_u32(p+4)==3;
+/* Detect extended t3 operands too; the narrow transformer will reject
+   them. A relative resource index in a possible resource operand cannot
+   establish that t3 is absent, so reject rather than silently miss it. */
+static inline int azblur_possible_t3(const unsigned char *p,uint32_t n){
+    if(!n)return 0;
+    uint32_t t=azdx_u32(p);
+    if(((t>>12)&255u)!=7u||((t>>20)&3u)!=1u||(t&3u)!=2u)return 0;
+    if((t>>22)&7u)return -1;
+    uint32_t i=1,ext=t;
+    while(ext&0x80000000u){if(i>=n)return -1;ext=azdx_u32(p+4*i++);}
+    if(i>=n)return -1;
+    return azdx_u32(p+4*i)==3?1:0;
 }
 /* Return 1 for a supported t3 sample/load, 0 for an unrelated instruction,
    -1 for any possible unsupported t3 use. Resource declaration is not a read.
@@ -56,7 +66,7 @@ static inline int azblur_ins(const unsigned char *ins,uint32_t n,AzblurSample *s
     uint32_t op=azdx_u32(ins),kind=op&0x7ffu;
     if(kind==53||kind==88)return 0; /* customdata / dcl_resource */
     unsigned candidates=0;uint32_t resource_at=0;
-    for(uint32_t i=1;i+1<n;++i)if(azblur_static_t3(ins+4*i,n-i)){++candidates;resource_at=i;}
+    for(uint32_t i=1;i+1<n;++i){int hit=azblur_possible_t3(ins+4*i,n-i);if(hit<0)return -1;if(hit){++candidates;resource_at=i;}}
     if(!candidates)return 0;
     if(candidates!=1||(kind!=45&&kind!=69&&kind!=72&&kind!=74)||(op&0x00fff800u))return -1;
     uint32_t at=1,ext=op;

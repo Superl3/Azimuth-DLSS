@@ -3,6 +3,10 @@
 #include "../bridge/streamline_runtime_policy.h"
 #include "../bridge/streamline_menu_gate.h"
 int main(){
+    static_assert(azruntime::blur_history_compatible(1000,1000));
+    static_assert(azruntime::blur_history_compatible(0,0));
+    static_assert(!azruntime::blur_history_compatible(500,1000));
+    static_assert(!azruntime::blur_history_compatible(1001,1001));
     using namespace azruntime;
     Word applied=initial,requested=initial;
     assert(capture(requested,applied));

@@ -167,6 +167,7 @@ bool verify_owned_output=false,verify_physical_output=false;
 bool trace_physical_transfer=false,read_on_physical_writer=false;
 bool producer_ready(){return (probe_owned_enabled||observe_deferred_output)?uav_probe:((shape&&!probe_light_observe)||uav_probe);}
 uint64_t generation=1, serial=0, last_resolve=0, last_generation=0, last_tick=0;
+unsigned last_blur_permille=1000;
 // Revision includes begin/end boundaries, even when no generation changes.
 uint64_t chain_revision=1;
 bool chain_cached=false;
@@ -233,6 +234,7 @@ struct Packet {
     bool guide_initialized=false,core_initialized=false,hud_initialized=false,d13_pinned=false;
     bool owned_color_initialized=false;
     uint64_t owned_source=0;
+    unsigned blur_permille=1000;
     Stage camera,core,final;
     Fence consumption,owned_output;
     ComPtr<ID3D12Resource> camera_tex,camera_rb,depth,mv,hud,owned_color;
@@ -264,11 +266,11 @@ void off(const char *reason){
         log("FG OFF reason=%s result=%u generation=%llu qpc=%lld",reason,(unsigned)r,generation,qpc());
         if(r!=sl::Result::eOk)fatal=true;
     }
-    armed=false;last_resolve=last_generation=last_tick=0;
+    armed=false;last_resolve=last_generation=last_tick=0;last_blur_permille=1000;
 }
 void reset_metadata(Packet &p){
     p.id=p.resolve=p.seq=p.gen=0;p.reset=p.bad=p.presented=p.tagged=p.quarantined=p.probe_only=false;
-    p.owned_source=0;
+    p.owned_source=0;p.blur_permille=1000;
     p.owned_output={};
     p.camera={};p.core={};p.final={};p.consumption={};p.token=nullptr;
 }
@@ -1028,6 +1030,7 @@ bool prepare_owned_frame(Packet &p,const azfg::Transfer &transfer,uint64_t call,
         off("owned_fg_input_rejected");
         return false;
     };
+    if(armed&&!azruntime::blur_history_compatible(last_blur_permille,p.blur_permille))return reject("blur_history");
     if(armed&&(last_generation!=p.gen||p.resolve!=last_resolve+1||p.reset))return reject("input_history");
     if(p.gen!=generation||p.tagged||p.presented)return reject("input_consumed_or_generation");
     // The Present path has just qualified this very packet. No old token
@@ -1093,13 +1096,13 @@ bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uin
         p.presented=true;
         ++burst_frames;
         if(menu_gate_enabled)menu_gate.tagged();
-        last_resolve=p.resolve;last_generation=generation;last_tick=GetTickCount64();
+        last_resolve=p.resolve;last_generation=generation;last_tick=GetTickCount64();last_blur_permille=p.blur_permille;
     }else if(p.tagged){
         // A failed SDK operation may still hold a resource reference.
         p.quarantined=true;
     }
-    log("FG OWNED_FG_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u destination=%llu reset=%d mode=%d result=%u qpc=%lld",
-        call,p.resolve,p.id,(uint32_t)*p.token,generation,index,transfer.dst,reset,armed,(unsigned)result,qpc());
+    log("FG OWNED_FG_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u destination=%llu reset=%d mode=%d result=%u qpc=%lld blurPermille=%u",
+        call,p.resolve,p.id,(uint32_t)*p.token,generation,index,transfer.dst,reset,armed,(unsigned)result,qpc(),p.blur_permille);
     return result==sl::Result::eOk;
 }
 }
@@ -1250,7 +1253,7 @@ AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
 }
 // Blur quality follows the user request, not transient SDK arm/suspend.
 // Read-only mailbox; no metadata lock or SDK call on a recording thread.
-AZEXPORT int __cdecl azslBlurFGRequested(){return azruntime::fg(runtime_requested.load())?1:0;}
+AZEXPORT int __cdecl azslBlurFGRequested(){return owned_play_mode?(azruntime::fg(runtime_requested.load())?1:0):-1;}
 AZEXPORT int __cdecl azslReady(){std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT void __cdecl azslSetGameplayReady(){
     std::lock_guard<MetadataMutex> g(lock);
@@ -1352,9 +1355,12 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
 AZEXPORT int __cdecl azslWantsFinal(uint64_t resolve){
     std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&runtime_capture_enabled()&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;
 }
-AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording){
+static void azsl_final_impl(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording,unsigned blur){
     std::lock_guard<MetadataMutex> g(lock);if(!runtime_capture_enabled())return;auto *p=final_packet(resolve);
-    if(!p||p->final.record)return;auto n=native<ID3D12GraphicsCommandList>(cl);
+    if(!p||p->final.record)return;
+    if(blur>1000){p->bad=true;return;}
+    p->blur_permille=blur;
+    auto n=native<ID3D12GraphicsCommandList>(cl);
     auto t=native<ID3D12Resource>(target),h=native<ID3D12Resource>(hudless);
     if(!n||n.Get()==cl||!hook_list(n.Get())||!t||!h){p->bad=true;return;}
     auto &r=record(n.Get());uint64_t id=cookie(t.Get()),probe=p->probe_only?observed_cookie(t.Get()):0;
@@ -1374,8 +1380,12 @@ AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *ta
     }
     add(n.Get(),{final,id,0,p->id,owned_sdr_trial?"NativeSDRFinal":"NativeHDRFinal"});
     if(p->probe_only){probe_note_final(id,probe_light_observe?0:probe_view_identity(t.Get()),p->resolve,p->id);}
-    log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe);
+    log("FG FINAL_RECORD resolve=%llu packet=%llu target=%p cookie=%llu gameRecording=%llu nativeRecording=%llu generation=%llu hudless=%d probeOnly=%d observedCookie=%llu blurPermille=%u",resolve,p->id,t.Get(),id,recording,r.id,generation,ok,p->probe_only,probe,p->blur_permille);
 }
+/* Preserve the legacy ABI. A matching proxy carries the applied blur with
+   this exact Final packet; never infer it from a later hotkey or a global. */
+AZEXPORT void __cdecl azslFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording){azsl_final_impl(cl,target,hudless,resolve,recording,1000);}
+AZEXPORT void __cdecl azslFinalWithBlur(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,ID3D12Resource *hudless,uint64_t resolve,uint64_t recording,unsigned blur){azsl_final_impl(cl,target,hudless,resolve,recording,blur);}
 AZEXPORT void __cdecl azslObserveFinal(ID3D12GraphicsCommandList *cl,ID3D12Resource *target,uint64_t resolve,uint64_t game_record,int routed,unsigned missing){
     std::lock_guard<MetadataMutex> g(lock);
     if(!probe_final_write_enabled||!initialized||fatal||!runtime_capture_enabled()||!managed_color_ready()||!uav_probe||!gameplay_gate())return;
@@ -1534,7 +1544,9 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
                         off("owned_fg_history_gap");
                     }
                     if(verify_owned_output&&owned&&!flags&&call&&transfer.dst){
-                        const bool continuity=!armed||(last_generation==owned->gen&&owned->resolve==last_resolve+1&&!owned->reset);
+                        const bool blur_continuity=!armed||azruntime::blur_history_compatible(last_blur_permille,owned->blur_permille);
+                        if(!blur_continuity)log("FG BLUR_HISTORY_CUT resolve=%llu packet=%llu previous=%u current=%u qpc=%lld",owned->resolve,owned->id,last_blur_permille,owned->blur_permille,qpc());
+                        const bool continuity=!armed||(last_generation==owned->gen&&owned->resolve==last_resolve+1&&!owned->reset&&blur_continuity);
                         bool qualified=true;
                         if(menu_gate_enabled){
                             // No CPU or GPU wait: candidate already passed
@@ -1598,7 +1610,9 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     }
     // Only the 256-byte camera is CPU mapped, and only after its fence is
     // already complete. No CPU fence wait or color comparison on Present.
-    auto now=GetTickCount64();bool reset=!last_resolve||p->reset||last_generation!=generation||last_resolve+1!=p->resolve||now-last_tick>250;
+    auto now=GetTickCount64();bool blur_change=armed&&!azruntime::blur_history_compatible(last_blur_permille,p->blur_permille);
+    if(blur_change)log("FG BLUR_HISTORY_CUT resolve=%llu packet=%llu previous=%u current=%u qpc=%lld",p->resolve,p->id,last_blur_permille,p->blur_permille,qpc());
+    bool reset=!last_resolve||p->reset||last_generation!=generation||last_resolve+1!=p->resolve||now-last_tick>250||blur_change;
     sl::Constants camera;
     if(!p->camera.fence.done()){
         p->bad=true;off("camera_pending");log("FG PRESENT_SKIP call=%llu resolve=%llu packet=%llu reason=camera_fence_pending",call,p->resolve,p->id);return 1;
@@ -1624,7 +1638,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(status==sl::Result::eOk&&enabled&&!armed){options.mode=sl::DLSSGMode::eOn;status=set_options(vp,options);armed=status==sl::Result::eOk;}
     if(status!=sl::Result::eOk){p->bad=true;off("sdk_tag_or_enable");}
     p->presented=true;active.packet=p->id;active.reset=reset;
-    if(status==sl::Result::eOk){last_resolve=p->resolve;last_generation=generation;last_tick=now;}
+    if(status==sl::Result::eOk){last_resolve=p->resolve;last_generation=generation;last_tick=now;last_blur_permille=p->blur_permille;}
     log("FG PRESENT_TAG call=%llu resolve=%llu packet=%llu token=%u generation=%llu index=%u bufferCookie=%llu transferRecording=%llu submit=%llu queue=%p reset=%d mode=%d result=%u qpc=%lld",call,p->resolve,p->id,(uint32_t)*p->token,generation,index,bb[index],v.record,v.submit,v.queue,reset,armed,(unsigned)status,qpc());
     return 1;
 }

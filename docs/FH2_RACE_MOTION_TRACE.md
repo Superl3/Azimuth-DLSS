@@ -82,3 +82,12 @@ not a native no-blur option. Existing MV gap diagnostics remain independent.
 Quality follow-up after blur is isolated: restore blur=1, compare
 SRLodBias=-0.5 versus off with SRPreset=default; then SRPreset=K versus default
 with SRLodBias=off. Do not mix jitter with the current FG camera contract.
+
+Applied strength travels with the exact Final packet via optional azslFinalWithBlur
+(legacy azslFinal remains ABI-compatible at strength 1000). An older sidecar
+cannot authorize attenuated managed output. A change of applied strength is a
+history discontinuity: the owned path cuts and requalifies its normal fresh
+run, and the direct path resets. No global late lookup of color strength and
+no bypass of camera, motion, fence or output lineage. FG BLUR_HISTORY_CUT and
+FG OWNED_FG_TAG blurPermille support correlation. This does not prove visual
+parity for generated frames; that still requires video/Present evidence.
