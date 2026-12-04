@@ -326,7 +326,7 @@ static void azvis_fg_draw(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState 
     azvis_set_tables(cl,f);real_SetPipelineState(cl,s->pso);
     real_OMSetRenderTargets(cl,1,&rtv,FALSE,NULL);real_DrawInstanced(cl,3,1,0,0);
     hooks_transition(cl,v->sr_surface.image,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
-    log_msg("FG HUDLESS_RECORDED resolve=%llu list=%p recording=%llu size=%ux%u hdr=%d nativeFinalShader=1",resolve,(void *)cl,v->recording,azrp_profile.ow,azrp_profile.oh,azvis_hdr);
+    log_msg("FG HUDLESS_RECORDED resolve=%llu list=%p recording=%llu size=%ux%u hdr=%d nativeFinalShader=1 blurPermille=%u qpc=%lld",resolve,(void *)cl,v->recording,azrp_profile.ow,azrp_profile.oh,azvis_hdr,v->sr_surface.blur_permille,azt_life_qpc());
 }
 static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,ID3D12Resource *target,unsigned long long resolve,int allow_probe){
     AcquireSRWLockShared(&azt_lock);
@@ -395,7 +395,7 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     LARGE_INTEGER qpc;QueryPerformanceCounter(&qpc);
     if(probe){log_msg("VISIBLE PROBE_FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativePreserved=1 presentVerified=0",resolve,(void *)cl,v->recording,(void *)v->probe_final,(long long)qpc.QuadPart);return 2;}
     v->routed=1;v->target_id=(uintptr_t)target;
-    if(v->fg_hudless&&azsl_live_available()&&azsl_final)azsl_final(cl,target,v->fg_hudless,resolve,v->recording);
+    if(v->fg_hudless&&azsl_live_available()&&azsl_final)azsl_final_record(cl,target,v->fg_hudless,resolve,v->recording,v->sr_surface.blur_permille);
     log_msg("VISIBLE FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativeFinalShader=1 marker=%d presentVerified=0",resolve,(void *)cl,v->recording,(void *)target,(long long)qpc.QuadPart,azvis_marker);
     return 1;
 }

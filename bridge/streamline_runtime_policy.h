@@ -15,6 +15,7 @@ constexpr Word request(Word old,unsigned action){
     const Word count=(cycles(old)+(action==cycle_mfg?1u:0u))&cycle_mask;
     return (Word(revision(old)+1u)<<32)|(count<<2)|flags;
 }
+constexpr bool blur_history_compatible(unsigned previous,unsigned current){return previous<=1000&&current<=1000&&previous==current;}
 constexpr bool capture(Word requested,Word applied){
     return requested==applied&&sr(applied)&&fg(applied);
 }

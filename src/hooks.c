@@ -1490,8 +1490,8 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
    legacy F11 and bounded diagnostic F8 keep their original behavior. */
 static void poll_owned_hotkeys(void){
     static int loaded;
-    static UINT keys[3]={VK_F11,VK_F10,0};
-    static SHORT last[3];
+    static UINT keys[4]={VK_F11,VK_F10,0,0};
+    static SHORT last[4];
     if(!dlss_owned_runtime_supported()||!azvis_owned_session||!azsl_managed_chain||!azsl_request_runtime)return;
     if(!loaded){
         wchar_t path[MAX_PATH];
@@ -1500,11 +1500,11 @@ static void poll_owned_hotkeys(void){
             while(n&&path[n-1]!=L'\\')--n;
             if(n&&n+ARRAYSIZE(L"azimuth_owned_play.ini")<=ARRAYSIZE(path)){
                 lstrcpyW(path+n,L"azimuth_owned_play.ini");
-                const wchar_t *names[]={L"KeySR",L"KeyFG",L"KeyMultiplier"};
-                for(unsigned i=0;i<3;++i)keys[i]=GetPrivateProfileIntW(L"Hotkeys",names[i],(INT)keys[i],path);
+                const wchar_t *names[]={L"KeySR",L"KeyFG",L"KeyMultiplier",L"KeyBlur"};
+                for(unsigned i=0;i<ARRAYSIZE(keys);++i)keys[i]=GetPrivateProfileIntW(L"Hotkeys",names[i],(INT)keys[i],path);
             }
         }
-        for(unsigned i=0;i<3;++i){
+        for(unsigned i=0;i<ARRAYSIZE(keys);++i){
             /* F1-F24 or 0; F8 belongs to diagnostics. Duplicate
                assignments are disabled rather than firing two actions. */
             if(keys[i]&&(keys[i]<VK_F1||keys[i]>VK_F24||keys[i]==VK_F8))keys[i]=0;
@@ -1512,17 +1512,20 @@ static void poll_owned_hotkeys(void){
             last[i]=keys[i]?GetAsyncKeyState((int)keys[i])&0x8000:0;
         }
         loaded=1;
-        log_msg("HOTKEY CONFIG sr=%u fg=%u multiplier=%u source=azimuth_owned_play.ini",keys[0],keys[1],keys[2]);
+        log_msg("HOTKEY CONFIG sr=%u fg=%u multiplier=%u source=azimuth_owned_play.ini blur=%u",keys[0],keys[1],keys[2],keys[3]);
         return;
     }
     HWND fg=GetForegroundWindow();DWORD pid=0;
     if(fg)GetWindowThreadProcessId(fg,&pid);
     int ready=InterlockedCompareExchange(&azvis_trace_active,0,0)!=0;
-    for(unsigned i=0;i<3;++i){
+    for(unsigned i=0;i<ARRAYSIZE(keys);++i){
         SHORT now=keys[i]?GetAsyncKeyState((int)keys[i])&0x8000:0;
         if(now&&!last[i]&&pid==GetCurrentProcessId()){
             if(!ready)log_msg("HOTKEY IGNORED action=%u reason=initial_scene_not_ready",i+1);
-            else{
+            else if(i==3){
+                int mode=azrp_request_blur_toggle();
+                log_msg("SR BLUR_HOTKEY action=%s key=%u qpc=%lld",mode==1?"configured":mode==2?"native":"ignored_no_configured_variant",keys[i],azvis_qpc());
+            }else{
                 if(i==0)dlss_owned_request_sr();
                 azsl_request_runtime(i+1); /* atomic mailbox only, no SDK call */
                 log_msg("HOTKEY REQUEST action=%u key=%u qpc=%lld",i+1,keys[i],azvis_qpc());

@@ -3,6 +3,17 @@
    loads. This is a baseline, not yet SR t0 substitution or visible routing.
    Opt-in, fixed 1280x720 -> 1920x1080, at most two isolated RTVs. */
 #include "postfx_dxbc.h"
+#include "fh2_blur_policy.h"
+#include "fh2_blur_dxbc.h"
+static unsigned azrp_blur_mode=AZBLUR_NATIVE;
+static volatile LONG azrp_blur_bypass;
+/* Foreground hotkey publishes only a CPU flag; variants were created at PSO
+   creation. No GPU, PSO construction or SDK work on the hotkey thread. */
+static int azrp_request_blur_toggle(void){
+    if(azrp_blur_mode==AZBLUR_NATIVE)return 0;
+    LONG old=InterlockedCompareExchange(&azrp_blur_bypass,0,0);
+    for(;;){LONG prev=InterlockedCompareExchange(&azrp_blur_bypass,!old,old);if(prev==old)return old?1:2;old=prev;}
+}
 #include "replay_profile.h"
 static AzReplayProfile azrp_profile;
 #include "replay_bindings.inl"
@@ -10,13 +21,13 @@ static AzReplayProfile azrp_profile;
 #define AZRP_MAX 8
 static int azrp_enabled;
 static SRWLOCK azrp_lock=SRWLOCK_INIT;
-static struct {ID3D12PipelineState *original,*variant;} azrp_psos[AZRP_MAX];
+static struct {ID3D12PipelineState *original,*variant,*blur;} azrp_psos[AZRP_MAX];
 static unsigned azrp_attempts;
 static int azrp_auto;
 static volatile LONG azrp_profile_ready;
 static AzrpDeferred *azrp_pending[AZRP_MAX];
 static int azrp_ready(void){return InterlockedCompareExchange(&azrp_profile_ready,0,0)!=0;}
-typedef struct {ID3D12Resource *image;ID3D12DescriptorHeap *rtv,*srv;} AzrpSurface;
+typedef struct {ID3D12Resource *image;ID3D12DescriptorHeap *rtv,*srv;unsigned blur_permille;} AzrpSurface;
 static AzrpSurface azrp_surfaces[4];
 static unsigned azrp_surface_count;
 
@@ -32,6 +43,10 @@ static void postfx_replay_init(void) {
     azrp_enabled=dlss_sr_preview_mode()&&requested&&azrp_profile.ow&&!GetModuleHandleW(L"renderdoc.dll");
     if(requested&&!azrp_enabled)log_msg("POSTFX REPLAY SKIP reason=unsupported_profile_or_capture_runtime");
     if(azrp_enabled){
+        char blur[32]={0};DWORD bn=GetEnvironmentVariableA("FH2_POSTFX_BLUR_SCALE",blur,sizeof(blur));
+        azrp_blur_mode=bn>=sizeof(blur)?AZBLUR_INVALID:azblur_parse(blur);
+        if(azrp_blur_mode==AZBLUR_INVALID){log_msg("SR BLUR_CONFIG invalid=1 fallback=1000");azrp_blur_mode=AZBLUR_NATIVE;}
+        log_msg("SR BLUR_CONFIG mode=%u variant=%u nativePreserved=1 velocitySampleOnly=1",azrp_blur_mode,azblur_variant(azrp_blur_mode));
         log_msg("POSTFX REPLAY CONFIG native t0 render=%ux%u output=%ux%u scale=%.7f,%.7f wide=%d offscreen=1",azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,(double)azrp_profile.rw/azrp_profile.ow,(double)azrp_profile.rh/azrp_profile.oh,azrp_profile.wide);
         azrp_shadow_init();
     }
@@ -73,6 +88,22 @@ static void postfx_replay_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12
     if(FAILED(hr)||!variant){log_msg("POSTFX REPLAY PSO create failed hr=%08lx",(unsigned long)hr);goto done;}
     ID3D12PipelineState_AddRef(pso);azrp_psos[slot].original=pso;azrp_psos[slot].variant=variant;
     log_msg("POSTFX REPLAY PSO ready original=%p variant=%p remappedPositionLoads=2",(void *)pso,(void *)variant);
+    unsigned strength=azblur_variant(azrp_blur_mode);
+    if(strength<AZBLUR_NATIVE){
+        /* Baseline always exists. The original exact hash has already been
+           checked above; patch a private PS and preserve every native draw. */
+        size_t bc=d->PS.BytecodeLength+320,pc=bc+80;
+        void *attenuated=HeapAlloc(GetProcessHeap(),0,bc),*remapped=HeapAlloc(GetProcessHeap(),0,pc);
+        unsigned reads=0;size_t bs=attenuated?azblur_patch(d->PS.pShaderBytecode,d->PS.BytecodeLength,attenuated,bc,(float)strength/1000.0f,&reads):0;
+        size_t rs=bs&&remapped?azdx_patch_positions(attenuated,bs,remapped,pc,(float)azrp_profile.rw/(float)azrp_profile.ow,(float)azrp_profile.rh/(float)azrp_profile.oh,2):0;
+        HRESULT bhr=E_FAIL;ID3D12PipelineState *bp=NULL;
+        if(rs){desc.PS.pShaderBytecode=remapped;desc.PS.BytecodeLength=rs;bhr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&bp);}
+        if(SUCCEEDED(bhr)&&bp)azrp_psos[slot].blur=bp;
+        else if(bp)ID3D12PipelineState_Release(bp);
+        log_msg("SR BLUR_PSO original=%p requested=%u samples=%u bytecode=%d ready=%d hr=%08lx nativePreserved=1",(void *)pso,strength,reads,rs!=0,azrp_psos[slot].blur!=NULL,(unsigned long)bhr);
+        if(attenuated)HeapFree(GetProcessHeap(),0,attenuated);
+        if(remapped)HeapFree(GetProcessHeap(),0,remapped);
+    }
 done: ReleaseSRWLockExclusive(&azrp_lock);
 }
 static int azrp_accept_profile(unsigned rw,unsigned rh,unsigned ow,unsigned oh){
@@ -96,10 +127,19 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
        s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->trace_predicated||s->trace_queries||
        s->trace_query_unknown||s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||
        (!owned&&azrp_surface_count>=4)||(owned&&owned->image))return NULL;
-    ID3D12PipelineState *variant=NULL;
+    ID3D12PipelineState *variant=NULL,*blur_variant=NULL;
     AcquireSRWLockShared(&azrp_lock);
-    for(unsigned i=0;i<AZRP_MAX;++i)if(azrp_psos[i].original==s->pso){variant=azrp_psos[i].variant;break;}
+    for(unsigned i=0;i<AZRP_MAX;++i)if(azrp_psos[i].original==s->pso){variant=azrp_psos[i].variant;blur_variant=azrp_psos[i].blur;break;}
     ReleaseSRWLockShared(&azrp_lock);
+    int fg_request=-1;
+    if(bindings&&azrp_blur_mode==AZBLUR_AUTO&&azsl_managed_chain&&azsl_blur_fg_requested)fg_request=azsl_blur_fg_requested();
+    int fg_known=fg_request==0||fg_request==1;
+    int bypass=InterlockedCompareExchange(&azrp_blur_bypass,0,0)!=0;
+    unsigned desired=bindings&&!bypass?azblur_effective(azrp_blur_mode,fg_known,fg_request==1):AZBLUR_NATIVE;
+    /* Never change FG color history with an older unversioned sidecar. */
+    int history_supported=!azsl_managed_chain||azsl_final_with_blur!=NULL;
+    unsigned applied=AZBLUR_NATIVE;
+    if(desired<AZBLUR_NATIVE&&blur_variant&&bindings->blur_velocity_ok&&history_supported){variant=blur_variant;applied=desired;}
     if(!variant){log_msg("POSTFX REPLAY SKIP resolve=%llu reason=no_patched_pso",resolve);return NULL;}
     D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC rd={0};rd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;rd.Width=azrp_profile.ow;rd.Height=azrp_profile.oh;
@@ -113,7 +153,7 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&rtv);
     real_CreateRenderTargetView(g_device,image,NULL,rtv);
     AzrpSurface *surface=owned?owned:&azrp_surfaces[azrp_surface_count++];
-    surface->image=image;surface->rtv=heap;
+    surface->image=image;surface->rtv=heap;surface->blur_permille=applied;
     if(bindings)surface->srv=bindings->heap;
     /* Same root signature, descriptor heaps, root constants, VB/IB, topology.
        Only the four states changed here are restored. All surfaces/PSOs
@@ -139,5 +179,12 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
         }
     }
     log_msg("POSTFX REPLAY RECORDED resolve=%llu size=%ux%u native_t0=%d offscreen=1",resolve,azrp_profile.ow,azrp_profile.oh,bindings?0:1);
+    if(bindings&&azrp_blur_mode!=AZBLUR_NATIVE){
+        static volatile LONG previous=-1,rows;
+        LONG key=(LONG)(desired*2048u+applied+(bindings->blur_velocity_ok?1024u:0u));
+        LONG old=InterlockedExchange(&previous,key);
+        LONG row=InterlockedIncrement(&rows);
+        if(old!=key||row<=4||row%120==0)log_msg("SR BLUR_REPLAY resolve=%llu requested=%u applied=%u t3Format=%u t3Compatible=%u variant=%d fgRequestKnown=%d historySupported=%d bypass=%d nativePreserved=1 qpc=%lld",resolve,desired,applied,bindings->blur_velocity_format,bindings->blur_velocity_ok,blur_variant!=NULL,fg_known,history_supported,bypass,azt_life_qpc());
+    }
     return image;
 }
