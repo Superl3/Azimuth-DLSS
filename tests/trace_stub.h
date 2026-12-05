@@ -99,7 +99,7 @@ struct ID3D12Resource{StubResVtbl *lpVtbl;D3D12_RESOURCE_DESC desc;IUnknown *pri
 typedef struct{int dummy;}ID3D12RootSignature,ID3D12GraphicsCommandList,ID3D12CommandQueue,ID3D12Device;
 typedef struct ID3D12PipelineState ID3D12PipelineState;
 typedef struct {HRESULT (*GetPrivateData)(ID3D12PipelineState *,const GUID *,UINT *,void *);HRESULT (*SetPrivateData)(ID3D12PipelineState *,const GUID *,UINT,const void *);}StubPsoVtbl;
-struct ID3D12PipelineState {StubPsoVtbl *lpVtbl;uint64_t stamp;};
+struct ID3D12PipelineState {StubPsoVtbl *lpVtbl;unsigned bytes;unsigned fail_store;unsigned char data[128];};
 #define ID3D12Device_GetDescriptorHandleIncrementSize(dev,type) ((void)(dev),(void)(type),32u)
 typedef struct {UINT RangeType,NumDescriptors,BaseShaderRegister,RegisterSpace,OffsetInDescriptorsFromTableStart;}D3D12_DESCRIPTOR_RANGE,D3D12_DESCRIPTOR_RANGE1;
 typedef struct {UINT ParameterType,ShaderVisibility;struct{UINT NumDescriptorRanges;const D3D12_DESCRIPTOR_RANGE *pDescriptorRanges;}DescriptorTable;}D3D12_ROOT_PARAMETER;

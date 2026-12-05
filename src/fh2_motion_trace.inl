@@ -1,6 +1,6 @@
 /* CPU observation only. Inter-resolve recording intervals, NOT GPU frame ownership.
    Keep all recognized MV observations, candidates and blind spots in separate bounded lanes.
-   No new COM calls, GPU work, or mutation of render state. */
+   No GPU work or mutation of render state. */
 #include "fh2_motion_trace_policy.h"
 typedef struct {
     unsigned kind,role,variant,origin,expected,meta,bindings,n,instances,nrt,nvp,nsc,has_dsv,match,list_origin;
@@ -12,7 +12,8 @@ typedef struct {
     AzmtRes rt,ds,t0,t1;
     uintptr_t rt_handle,ds_handle;
     AzcIndirect indirect;unsigned indirect_known,bundle_type;
-    uintptr_t count_buffer;uint64_t count_offset;
+    uintptr_t count_buffer,arg_buffer;uint64_t count_offset,arg_offset,pso_stamp;
+    unsigned motion_candidates,rt_slot;
     float vp[4]; LONG sc[4];
 } MtEvent;
 typedef struct {
@@ -20,7 +21,7 @@ typedef struct {
     MtEvent e[AZMT_LANES][AZMT_CAP];
     unsigned long long resolve,seq,consumed,direct,filtered,limited,epoch,recording;
     uintptr_t list;
-    unsigned incomplete;
+    unsigned incomplete,deep,deep_scanned,deep_skipped,deep_unknown;
     long long qpc;
 } MtFrame;
 static SRWLOCK mt_lock=SRWLOCK_INIT;
@@ -31,10 +32,55 @@ static volatile LONG mt_details;
 enum { MT_DETAIL_LIMIT=512 };
 
 static int mt_last,mt_in_gap;
-static unsigned mt_reports;
+static unsigned mt_reports,mt_samples;
+static uint64_t mt_gap_start;
+static volatile LONG mt_deep_capture,mt_submit_budget,mt_scan_budget,mt_scan_skipped,mt_scan_unknown;
+static volatile LONG64 mt_submit_serial;
+static int mt_take_budget(volatile LONG *budget){
+    LONG b=InterlockedCompareExchange(budget,0,0);
+    while(b>0){
+        LONG prior=InterlockedCompareExchange(budget,b-1,b);
+        if(prior==b)return 1;
+        b=prior;
+    }
+    return 0;
+}
+static int mt_motion_format(DXGI_FORMAT f){
+    return f==DXGI_FORMAT_R16G16_FLOAT||f==DXGI_FORMAT_R32G32_FLOAT||
+        f==DXGI_FORMAT_R16G16_SNORM||f==DXGI_FORMAT_R16G16_UNORM||
+        f==DXGI_FORMAT_R8G8_SNORM||f==DXGI_FORMAT_R8G8_UNORM;
+}
 static AzmtRes mt_res(const AztDesc *d){
     if(!d||!d->res||!azt_life_live(d->life))return (AzmtRes){0};
     return (AzmtRes){d->life->identity,(uintptr_t)d->res,d->desc.Width,d->desc.Height,(unsigned)d->format};
+}
+/* Inspect actual tracked RTV descriptors in the bounded gap sample only.
+   Contiguous RTV arrays are resolved with the observed heap increment.
+   Missing heap/descriptor coverage is not silently counted as absence. */
+static unsigned mt_motion_targets(const ListState *s,LONG64 shape,AzmtRes *first,uintptr_t *handle,unsigned *slot){
+    if(!s||!shape){InterlockedIncrement(&mt_scan_unknown);return 0;}
+    if(!s->num_rtv)return 0;
+    unsigned found=0;
+    AcquireSRWLockShared(&azt_lock);
+    AztHeap *base=s->rtv_single?azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV):NULL;
+    for(unsigned i=0;i<s->num_rtv&&i<8;++i){
+        SIZE_T h;
+        if(s->rtv_single){
+            if(i&&(!base||!base->inc||s->rtv[0].ptr>SIZE_MAX-(SIZE_T)i*base->inc||
+                   (s->rtv[0].ptr-base->cpu)/base->inc+i>=base->count)){
+                InterlockedIncrement(&mt_scan_unknown);break;
+            }
+            h=s->rtv[0].ptr+(i?(SIZE_T)i*base->inc:0);
+        }else h=s->rtv[i].ptr;
+        AzmtRes v=mt_res(azt_slot(azt_heap_for_cpu(h,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),h,0));
+        if(!v.id){InterlockedIncrement(&mt_scan_unknown);continue;}
+        if(!mt_motion_format((DXGI_FORMAT)v.fmt)||
+           !azmt_motion_extent(v.w,v.h,(unsigned)(shape>>32),(unsigned)shape))continue;
+        if(!found){*first=v;*handle=h;*slot=i;}
+        ++found;
+    }
+    ReleaseSRWLockShared(&azt_lock);
+    return found;
 }
 static void mt_store(unsigned lane,const MtEvent *e){
     mt_pending.e[lane][azmt_push(&mt_pending.index[lane])]=*e;
@@ -45,7 +91,7 @@ static void mt_lifecycle(unsigned kind,ID3D12GraphicsCommandList *cl,const ListS
     e.qpc=azvis_qpc();e.tid=GetCurrentThreadId();
     AcquireSRWLockExclusive(&mt_lock);mt_store(kind==5||kind==9?3:4,&e);ReleaseSRWLockExclusive(&mt_lock);
 }
-static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other,ID3D12Resource *count,UINT64 offset){
+static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 offset){
     if(!mt_enabled())return;
     const int direct=kind==1||kind==2;
     const int unknown=!s||s->list!=cl||!s->pso||!s->mt_origin;
@@ -57,8 +103,15 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
     const LONG64 shape=InterlockedCompareExchange64(&mt_rtshape,0,0);
     const ViewEntry *rv=s&&s->num_rtv==1&&shape?view_find(s->rtv[0].ptr):NULL;
     int samert=rv&&rv->width==(unsigned)(shape>>32)&&rv->height==(unsigned)shape;
+    AzmtRes motion_rt={0};uintptr_t motion_handle=0;unsigned motion_slot=0;
+    unsigned motion_count=0;
+    if(InterlockedCompareExchange(&mt_deep_capture,0,0)){
+        if(mt_take_budget(&mt_scan_budget))
+            motion_count=mt_motion_targets(s&&s->list==cl?s:NULL,shape,&motion_rt,&motion_handle,&motion_slot);
+        else InterlockedIncrement(&mt_scan_skipped);
+    }
     if(direct)InterlockedIncrement64(&mt_direct_calls);
-    int candidate=role==ROLE_MV||unknown||!direct||samevp||samert||
+    int candidate=motion_count||role==ROLE_MV||unknown||!direct||samevp||samert||
         (s&&s->num_rtv==1&&s->num_vp==1&&!s->has_dsv&&instances==1&&n<=6&&n>=3);
     if(!candidate){
         InterlockedIncrement64(&mt_filtered_calls);
@@ -66,11 +119,11 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
     }
     MtEvent e={0};e.kind=kind;e.role=(unsigned)role;e.variant=(unsigned)variant;e.n=n;e.instances=instances;
     e.list=(uintptr_t)cl;e.other=(uintptr_t)other;e.qpc=azvis_qpc();e.tid=GetCurrentThreadId();
-    if(kind==3){e.indirect_known=azc_indirect_info((ID3D12CommandSignature *)other,&e.indirect);e.count_buffer=(uintptr_t)count;e.count_offset=offset;}
+    if(kind==3){e.indirect_known=azc_indirect_info((ID3D12CommandSignature *)other,&e.indirect);e.count_buffer=(uintptr_t)count;e.count_offset=offset;e.arg_buffer=(uintptr_t)arg;e.arg_offset=ao;}
     if(kind==4&&other)e.bundle_type=(unsigned)((ID3D12GraphicsCommandList *)other)->lpVtbl->GetType((ID3D12GraphicsCommandList *)other)+1u;
     /* Exact recognized MV and matching target geometry get priority. Other
        candidates remain counted even when detailed metadata is limited. */
-    const int detail=role==ROLE_MV||samert||samevp||InterlockedIncrement(&mt_details)<=MT_DETAIL_LIMIT;
+    const int detail=role==ROLE_MV||motion_count||samert||samevp||InterlockedIncrement(&mt_details)<=MT_DETAIL_LIMIT;
     e.detail=(unsigned)detail;
     if(!detail)InterlockedIncrement64(&mt_limited_calls);
     if(s&&s->list==cl){
@@ -83,10 +136,11 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
         if(detail){
         AcquireSRWLockShared(&azt_lock);
         e.resolve=azt_frame+1;
-        AztPso *p=azt_pso_slot(s->pso,0);
-        if(p&&azc_pso_live(p,s->pso)){e.meta=1;e.origin=p->origin;memcpy(e.ps,p->hash,16);memcpy(e.vs,p->vs_hash,16);
+        AztPso pso_meta;AztPso *p=s->direct_recording?azt_pso_get(s->pso,&pso_meta):NULL;
+        if(p){e.meta=1;e.pso_stamp=p->object_stamp;e.origin=p->origin;memcpy(e.ps,p->hash,16);memcpy(e.vs,p->vs_hash,16);
             e.expected=e.ps[0]==0x8a12870f&&e.ps[1]==0x60f7c6e9&&e.ps[2]==0x21d28459&&e.ps[3]==0x07b63a84;}
         if(s->num_rtv==1)e.rt=mt_res(azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0));
+        if(motion_count){e.motion_candidates=motion_count;e.rt_slot=motion_slot;e.rt=motion_rt;e.rt_handle=motion_handle;}
         if(s->has_dsv){
             e.ds=mt_res(azt_slot(azt_heap_for_cpu(s->dsv.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_DSV),s->dsv.ptr,0));
             if(!e.ds.id){const ViewEntry *v=view_find(s->dsv.ptr);if(v)e.ds=(AzmtRes){0,(uintptr_t)v->resource,v->width,v->height,(unsigned)v->format};}
@@ -115,17 +169,37 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
                 InterlockedExchange64(&mt_viewport,((LONG64)(unsigned)e.vp[2]<<32)|(unsigned)e.vp[3]);
         }
         mt_store(0,&e);
-    }else if(!direct)mt_store(2,&e);
+    }else if(motion_count)mt_store(5,&e);
+    else if(!direct)mt_store(2,&e);
     else if(unknown||e.expected||(detail&&!e.meta))mt_store(3,&e);
     else if(e.match&3u)mt_store(1,&e);
     else mt_store(4,&e);
     ReleaseSRWLockExclusive(&mt_lock);
 }
 static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other){
-    mt_draw_ex(kind,cl,s,role,variant,n,instances,other,NULL,0);
+    mt_draw_ex(kind,cl,s,role,variant,n,instances,other,NULL,0,NULL,0);
 }
-static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *count,UINT64 offset){
-    mt_draw_ex(3,cl,s,0,0,max,0,sig,count,offset);
+static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 offset){
+    mt_draw_ex(3,cl,s,0,0,max,0,sig,arg,ao,count,offset);
+}
+/* Submission observation, not a GPU completion fence. Limit the number
+   of calls and lists even if a scene never reaches another resolve. */
+static uint64_t mt_submit_begin(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists){
+    if(!mt_enabled())return 0;
+    if(!mt_take_budget(&mt_submit_budget))return 0;
+    uint64_t call=(uint64_t)InterlockedIncrement64(&mt_submit_serial);
+    unsigned kept=lists?(n<AZMT_SUBMIT_LISTS?n:AZMT_SUBMIT_LISTS):0;
+    log_msg("SR MV_SUBMIT_BEGIN call=%llu queue=%p count=%u retained=%u truncated=%u qpc=%lld diagnosticOnly=1",
+        (unsigned long long)call,(void *)q,n,kept,n-kept,azvis_qpc());
+    for(unsigned i=0;i<kept;++i){
+        ListState *s=state_for((ID3D12GraphicsCommandList *)lists[i]);
+        log_msg("SR MV_SUBMIT_LIST call=%llu index=%u list=%p recording=%llu epoch=%llu qpc=%lld",
+            (unsigned long long)call,i,(void *)lists[i],s?s->trace_recording_id:0,s?s->mt_epoch:0,azvis_qpc());
+    }
+    return call;
+}
+static void mt_submit_end(uint64_t call){
+    if(call)log_msg("SR MV_SUBMIT_RETURN call=%llu qpc=%lld gpuComplete=0",(unsigned long long)call,azvis_qpc());
 }
 static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s){
     if(!mt_enabled())return;
@@ -133,6 +207,11 @@ static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s){
     AcquireSRWLockShared(&azt_lock);resolve=azt_frame+1;ReleaseSRWLockShared(&azt_lock);
     AcquireSRWLockExclusive(&mt_lock);
     mt_previous=mt_current;mt_current=mt_pending;
+    mt_current.deep=(unsigned)InterlockedExchange(&mt_deep_capture,0);
+    LONG remaining=InterlockedExchange(&mt_scan_budget,0);
+    mt_current.deep_scanned=mt_current.deep?(unsigned)(AZMT_DEEP_DRAWS-remaining):0;
+    mt_current.deep_skipped=(unsigned)InterlockedExchange(&mt_scan_skipped,0);
+    mt_current.deep_unknown=(unsigned)InterlockedExchange(&mt_scan_unknown,0);
     mt_current.resolve=resolve;mt_current.list=(uintptr_t)cl;mt_current.epoch=s?s->mt_epoch:0;mt_current.recording=s?s->trace_recording_id:0;mt_current.seq=(unsigned long long)InterlockedCompareExchange64(&mv_seq,0,0);
     mt_current.consumed=(unsigned long long)dlss_mv_seq;mt_current.qpc=azvis_qpc();
     mt_current.direct=(unsigned long long)InterlockedExchange64(&mt_direct_calls,0);
@@ -143,17 +222,17 @@ static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s){
     ReleaseSRWLockExclusive(&mt_lock);
 }
 static void mt_dump_event(const char *which,unsigned lane,const MtEvent *e){
-    log_msg("SR MV_TRACE_EVENT window=%s lane=%u kind=%u tid=%u list=%p oldList=%p epoch=%llu nextEpoch=%llu listOrigin=%u recording=%llu bindKind=%u bindSeq=%llu bindQpc=%lld detail=%u ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx pso=%p oldPso=%p origin=%u meta=%u expectedMV=%u role=%u variant=%u n=%u instances=%u other=%p rtCount=%u dsv=%u vpCount=%u scCount=%u bindings=%u match=%u nextResolve=%llu qpc=%lld",
+    log_msg("SR MV_TRACE_EVENT window=%s lane=%u kind=%u tid=%u list=%p oldList=%p epoch=%llu nextEpoch=%llu listOrigin=%u recording=%llu bindKind=%u bindSeq=%llu bindQpc=%lld detail=%u ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx pso=%p oldPso=%p origin=%u meta=%u psoStamp=%llu expectedMV=%u role=%u variant=%u n=%u instances=%u other=%p rtCount=%u dsv=%u vpCount=%u scCount=%u bindings=%u match=%u nextResolve=%llu qpc=%lld",
         which,lane,e->kind,e->tid,(void *)e->list,(void *)e->old_list,e->epoch,e->next_epoch,e->list_origin,e->rec,e->bind_kind,e->bind_seq,e->bind_qpc,e->detail,
         (unsigned long)e->ps[0],(unsigned long)e->ps[1],(unsigned long)e->ps[2],(unsigned long)e->ps[3],
         (unsigned long)e->vs[0],(unsigned long)e->vs[1],(unsigned long)e->vs[2],(unsigned long)e->vs[3],
-        (void *)e->pso,(void *)e->old_pso,e->origin,e->meta,e->expected,e->role,e->variant,e->n,e->instances,(void *)e->other,
+        (void *)e->pso,(void *)e->old_pso,e->origin,e->meta,(unsigned long long)e->pso_stamp,e->expected,e->role,e->variant,e->n,e->instances,(void *)e->other,
         e->nrt,e->has_dsv,e->nvp,e->nsc,e->bindings,e->match,e->resolve,e->qpc);
-    if(e->kind==3)log_msg("SR MV_INDIRECT_SIGNATURE window=%s qpc=%lld list=%p signature=%p known=%u stride=%u args=%u draw=%u indexed=%u dispatch=%u other=%u max=%u countBuffer=%p countOffset=%llu executedCount=unknown diagnosticOnly=1",
-        which,e->qpc,(void *)e->list,(void *)e->other,e->indirect_known,e->indirect.stride,e->indirect.count,e->indirect.draws,e->indirect.indexed,e->indirect.dispatch,e->indirect.other,e->n,(void *)e->count_buffer,(unsigned long long)e->count_offset);
+    if(e->kind==3)log_msg("SR MV_INDIRECT_SIGNATURE window=%s qpc=%lld list=%p signature=%p known=%u stride=%u args=%u draw=%u indexed=%u dispatch=%u other=%u max=%u countBuffer=%p countOffset=%llu argBuffer=%p argOffset=%llu executedCount=unknown diagnosticOnly=1",
+        which,e->qpc,(void *)e->list,(void *)e->other,e->indirect_known,e->indirect.stride,e->indirect.count,e->indirect.draws,e->indirect.indexed,e->indirect.dispatch,e->indirect.other,e->n,(void *)e->count_buffer,(unsigned long long)e->count_offset,(void *)e->arg_buffer,(unsigned long long)e->arg_offset);
     if(e->kind==4)log_msg("SR MV_BUNDLE window=%s qpc=%lld list=%p bundle=%p typePlusOne=%u body=unknown diagnosticOnly=1",which,e->qpc,(void *)e->list,(void *)e->other,e->bundle_type);
-    log_msg("SR MV_TRACE_RESOURCES window=%s qpc=%lld list=%p epoch=%llu rt=%p rtId=%llu rtFmt=%u rtSize=%llux%u rtHandle=%p ds=%p dsId=%llu dsFmt=%u dsSize=%llux%u dsHandle=%p t0=%p t0Id=%llu t0Fmt=%u t0Size=%llux%u t1=%p t1Id=%llu t1Fmt=%u t1Size=%llux%u viewport=%.2f,%.2f,%.2f,%.2f scissor=%ld,%ld,%ld,%ld boundOnly=1",
-        which,e->qpc,(void *)e->list,e->epoch,(void *)(uintptr_t)e->rt.addr,(unsigned long long)e->rt.id,e->rt.fmt,(unsigned long long)e->rt.w,e->rt.h,(void *)e->rt_handle,
+    log_msg("SR MV_TRACE_RESOURCES window=%s qpc=%lld list=%p epoch=%llu rt=%p rtId=%llu rtFmt=%u rtSize=%llux%u rtHandle=%p rtSlot=%u motionCandidates=%u ds=%p dsId=%llu dsFmt=%u dsSize=%llux%u dsHandle=%p t0=%p t0Id=%llu t0Fmt=%u t0Size=%llux%u t1=%p t1Id=%llu t1Fmt=%u t1Size=%llux%u viewport=%.2f,%.2f,%.2f,%.2f scissor=%ld,%ld,%ld,%ld boundOnly=1",
+        which,e->qpc,(void *)e->list,e->epoch,(void *)(uintptr_t)e->rt.addr,(unsigned long long)e->rt.id,e->rt.fmt,(unsigned long long)e->rt.w,e->rt.h,(void *)e->rt_handle,e->rt_slot,e->motion_candidates,
         (void *)(uintptr_t)e->ds.addr,(unsigned long long)e->ds.id,e->ds.fmt,(unsigned long long)e->ds.w,e->ds.h,(void *)e->ds_handle,
         (void *)(uintptr_t)e->t0.addr,(unsigned long long)e->t0.id,e->t0.fmt,(unsigned long long)e->t0.w,e->t0.h,
         (void *)(uintptr_t)e->t1.addr,(unsigned long long)e->t1.id,e->t1.fmt,(unsigned long long)e->t1.w,e->t1.h,
@@ -161,8 +240,8 @@ static void mt_dump_event(const char *which,unsigned lane,const MtEvent *e){
 }
 static void mt_dump(const char *which,const MtFrame *f){
     unsigned lost=0;for(unsigned i=0;i<AZMT_LANES;++i)lost+=f->index[i].lost;
-    log_msg("SR MV_TRACE_WINDOW window=%s nextResolve=%llu list=%p epoch=%llu recording=%llu mvSeq=%llu consumed=%llu direct=%llu filtered=%llu metadataLimited=%llu lost=%u metadataIncomplete=%u qpc=%lld coverage=recording_interval_not_gpu_frame",
-        which,f->resolve,(void *)f->list,f->epoch,f->recording,f->seq,f->consumed,f->direct,f->filtered,f->limited,lost,f->incomplete,f->qpc);
+    log_msg("SR MV_TRACE_WINDOW window=%s nextResolve=%llu list=%p epoch=%llu recording=%llu mvSeq=%llu consumed=%llu direct=%llu filtered=%llu metadataLimited=%llu lost=%u metadataIncomplete=%u deep=%u deepScanned=%u deepBudgetSkipped=%u deepUnresolved=%u qpc=%lld coverage=recording_interval_not_gpu_frame",
+        which,f->resolve,(void *)f->list,f->epoch,f->recording,f->seq,f->consumed,f->direct,f->filtered,f->limited,lost,f->incomplete,f->deep,f->deep_scanned,f->deep_skipped,f->deep_unknown,f->qpc);
     for(unsigned lane=0;lane<AZMT_LANES;++lane){
         const AzmtIndex *p=&f->index[lane];
         log_msg("SR MV_TRACE_LANE window=%s lane=%u seen=%u kept=%u lost=%u",which,lane,p->seen,p->kept,p->lost);
@@ -175,7 +254,7 @@ static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *
     AcquireSRWLockShared(&azt_lock);resolve=azt_frame+1;ReleaseSRWLockShared(&azt_lock);
     AcquireSRWLockExclusive(&mt_lock);
     int edge=(result==2&&mt_last==1)||(result==1&&mt_in_gap);
-    if(result==2&&mt_last==1)mt_in_gap=1;
+    if(result==2&&mt_last==1){mt_in_gap=1;mt_gap_start=resolve;}
     if(result==1||result==3)mt_in_gap=0;
     if(edge&&mt_reports<12){
         ++mt_reports;
@@ -184,6 +263,17 @@ static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *
             result==2?"fresh_to_stale":"recovery",resolve,mt_reports,mt_reference.rt.id!=0,(void *)cl,s?s->mt_epoch:0,s?s->trace_recording_id:0,mismatch,azvis_qpc());
         if(mt_reference.rt.id)mt_dump_event("reference",0,&mt_reference);
         mt_dump("previous",&mt_previous);mt_dump("current",&mt_current);
+    }
+    if(mt_current.deep){
+        log_msg("SR MV_TRACE_SAMPLE resolve=%llu sample=%u result=%d diagnosticOnly=1",resolve,mt_samples,result);
+        mt_dump("gap_sample",&mt_current);
+        mt_current.deep=0;
+    }
+    if(result==2&&mt_in_gap&&azmt_sample_due(mt_samples,mt_gap_start,resolve)){
+        ++mt_samples;
+        InterlockedExchange(&mt_scan_budget,AZMT_DEEP_DRAWS);
+        InterlockedExchange(&mt_submit_budget,AZMT_SUBMIT_CALLS);
+        InterlockedExchange(&mt_deep_capture,1);
     }
     mt_last=result;
     ReleaseSRWLockExclusive(&mt_lock);

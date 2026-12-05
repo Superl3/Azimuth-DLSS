@@ -19,20 +19,40 @@ enum {NUR_NO_VARIANT,NUR_RECORDING,NUR_SHAPE,NUR_ROOT,NUR_BINDING,NUR_TARGET,NUR
 static const char *const aznur_gate_name[NUR_GATE_COUNT]={
     "no_variant","recording_or_renderpass","viewport_or_state","root_schema","required_binding",
     "target_state_or_lifetime","no_live_group","postfx_copy_or_recording","suffix_budget","allocation","work_serial","recorded"};
-static volatile LONG64 aznur_gate_counts[NUR_GATE_COUNT];
+static volatile LONG64 aznur_gate_counts[NUR_GATE_COUNT],aznur_root_counts[AZNUR_ROOT_BITS];
+static const char *const aznur_root_name[AZNUR_ROOT_BITS]={
+    "window_locked","metadata_incomplete","pso_metadata_absent","pso_identity_or_shader_invalid",
+    "graphics_root_absent","observed_pso_root_mismatch","variant_root_mismatch"};
 static volatile LONG64 aznur_applied,aznur_retired,aznur_not_sealed;
-static void aznur_gate(unsigned gate,const ListState *s,const AznurPso *p,uint64_t resolve,unsigned req){
+typedef struct {
+    unsigned root_missing,rt_format,rt_state,rt_state_known,rt_same_recording;
+    uint64_t pso_stamp,target_id,target_width,target_recording;
+    unsigned target_height;
+    uintptr_t target,observed_root;
+} AznurDrawEvidence;
+static void aznur_gate(unsigned gate,const ListState *s,const AznurPso *p,uint64_t resolve,unsigned req,const AznurDrawEvidence *e){
     LONG64 n=InterlockedIncrement64(&aznur_gate_counts[gate]);
-    if(gate!=NUR_RECORDED&&(n<=4||(n%8192)==0))
-        log_msg("UI NATIVE_DRAW_GATE reason=%s count=%lld pair=%u pso=%p recording=%llu work=%llu resolve=%llu requirement=%u psoReject=%s",
+    if(gate==NUR_ROOT)for(unsigned i=0;i<AZNUR_ROOT_BITS;++i)
+        if(e->root_missing&(1u<<i))InterlockedIncrement64(&aznur_root_counts[i]);
+    if(gate!=NUR_RECORDED&&(n<=4||(n%8192)==0)){
+        log_msg("UI NATIVE_DRAW_GATE reason=%s count=%lld pair=%u pso=%p recording=%llu work=%llu resolve=%llu requirement=%u psoReject=%s rootMissing=0x%x psoStamp=%llu graphicsRoot=%p observedRoot=%p variantRoot=%p target=%p targetId=%llu targetSize=%llux%u targetFmt=%u targetState=%u targetStateKnown=%u targetRecording=%llu targetSameRecording=%u vp=%.2f,%.2f,%.2f,%.2f sc=%ld,%ld,%ld,%ld qpc=%lld",
             aznur_gate_name[gate],(long long)n,p->pair,(void *)p->original,
-            s->trace_recording_id,s->trace_work_seq,resolve,req,p->reject?p->reject:"none");
+            s->trace_recording_id,s->trace_work_seq,resolve,req,p->reject?p->reject:"none",
+            e->root_missing,(unsigned long long)e->pso_stamp,(void *)s->trace_graphics_rs,(void *)e->observed_root,(void *)p->root,
+            (void *)e->target,(unsigned long long)e->target_id,(unsigned long long)e->target_width,e->target_height,e->rt_format,
+            e->rt_state,e->rt_state_known,(unsigned long long)e->target_recording,e->rt_same_recording,
+            (double)s->vp[0].TopLeftX,(double)s->vp[0].TopLeftY,(double)s->vp[0].Width,(double)s->vp[0].Height,
+            (long)s->sc[0].left,(long)s->sc[0].top,(long)s->sc[0].right,(long)s->sc[0].bottom,azt_life_qpc());
+    }
 }
 static void aznur_stats(uint64_t resolve){
     if(!azvis_native_ui)return;
     for(unsigned i=0;i<NUR_GATE_COUNT;++i)
         log_msg("UI NATIVE_GATE_COUNT gate=%s count=%lld resolve=%llu",aznur_gate_name[i],
             (long long)InterlockedCompareExchange64(&aznur_gate_counts[i],0,0),resolve);
+    for(unsigned i=0;i<AZNUR_ROOT_BITS;++i)
+        log_msg("UI NATIVE_ROOT_COUNT condition=%s count=%lld resolve=%llu overlap=1",aznur_root_name[i],
+            (long long)InterlockedCompareExchange64(&aznur_root_counts[i],0,0),resolve);
     log_msg("UI NATIVE_COUNTS applied=%lld retired=%lld suffixUnsealed=%lld resolve=%llu displayVerified=0",
         (long long)InterlockedCompareExchange64(&aznur_applied,0,0),
         (long long)InterlockedCompareExchange64(&aznur_retired,0,0),
@@ -52,8 +72,9 @@ static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12P
     const D3D12_RENDER_TARGET_BLEND_DESC *b=&d->BlendState.RenderTarget[0];
     const D3D12_DEPTH_STENCIL_DESC *ds=&d->DepthStencilState;
     p->depth_independent=aznur_depth_independent(ds->DepthEnable,ds->DepthFunc==D3D12_COMPARISON_FUNC_ALWAYS,ds->StencilEnable);
-    if(!d->pRootSignature||d->NumRenderTargets!=1||d->RTVFormats[0]!=DXGI_FORMAT_R10G10B10A2_UNORM)
-        p->reject="root_or_rtv";
+    if(!d->pRootSignature)p->reject="root_missing";
+    else if(d->NumRenderTargets!=1)p->reject="rtv_count";
+    else if(d->RTVFormats[0]!=DXGI_FORMAT_R10G10B10A2_UNORM)p->reject="rtv_format";
     else if(!p->depth_independent)p->reject="depth_or_stencil_dependent";
     else if(!b->BlendEnable||b->LogicOpEnable||b->SrcBlend!=D3D12_BLEND_ONE||b->DestBlend!=D3D12_BLEND_INV_SRC_ALPHA||
        b->BlendOp!=D3D12_BLEND_OP_ADD||b->RenderTargetWriteMask!=D3D12_COLOR_WRITE_ENABLE_ALL||
@@ -100,8 +121,11 @@ static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12P
             }
         }
     }
-    log_msg("UI NATIVE_PSO pair=%d pso=%p ready=%d reason=%s depth=%d depthFunc=%d depthWrite=%d stencil=%d dsvFmt=%d sampleMask=0x%08x topology=%d fill=%d gs=%llu hs=%llu ds=%llu hr=%08lx",
-        pair,(void *)original,p->variant!=NULL,p->reject?p->reject:"ok",ds->DepthEnable,ds->DepthFunc,ds->DepthWriteMask,ds->StencilEnable,
+    /* Retain the exact root with the ready variant's bounded process-life
+       registry. An unrelated recycled root address cannot inherit its schema. */
+    if(p->variant)ID3D12RootSignature_AddRef(p->root);
+    log_msg("UI NATIVE_PSO pair=%d pso=%p ready=%d reason=%s root=%p rtvCount=%u rtvFmt=%u depth=%d depthFunc=%d depthWrite=%d stencil=%d dsvFmt=%d sampleMask=0x%08x topology=%d fill=%d gs=%llu hs=%llu ds=%llu hr=%08lx",
+        pair,(void *)original,p->variant!=NULL,p->reject?p->reject:"ok",(void *)d->pRootSignature,d->NumRenderTargets,(unsigned)d->RTVFormats[0],ds->DepthEnable,ds->DepthFunc,ds->DepthWriteMask,ds->StencilEnable,
         d->DSVFormat,d->SampleMask,d->PrimitiveTopologyType,d->RasterizerState.FillMode,
         (unsigned long long)d->GS.BytecodeLength,(unsigned long long)d->HS.BytecodeLength,(unsigned long long)d->DS.BytecodeLength,(unsigned long)hr);
     InterlockedIncrement(&aznur_registry_generation);

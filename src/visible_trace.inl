@@ -54,7 +54,7 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
     ++s->trace_watch_count;
     AcquireSRWLockShared(&azt_lock);
     const ViewEntry *rt=s->num_rtv?view_find(s->rtv[0].ptr):NULL,*ds=s->has_dsv?view_find(s->dsv.ptr):NULL;
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     log_msg("VISIBLE WORK resolve=%llu list=%p recording=%llu work=%llu method=%s dst=%p src=%p pso=%p ps=%08lx-%08lx-%08lx-%08lx root=%p rtv=%p dsv=%p argc=%u,%u,%u,%u qpc=%lld",
         s->trace_watch_resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,method,(void *)dst,(void *)src,(void *)s->pso,
         (unsigned long)(p?p->hash[0]:0),(unsigned long)(p?p->hash[1]:0),(unsigned long)(p?p->hash[2]:0),(unsigned long)(p?p->hash[3]:0),
@@ -280,7 +280,7 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
     int lineage_window=azdbg.id==1&&GetTickCount64()-azdbg.started_ms<azvis_ms+1000u;
     if(!hud_window&&!lineage_window)goto done;
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     if(!t||!t->res||!p)goto done;
     if(hud_window&&hud==(uintptr_t)t->res&&hud_resolve==azt_frame&&p->blend_enabled){
         const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;

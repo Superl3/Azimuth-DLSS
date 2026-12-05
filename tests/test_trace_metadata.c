@@ -24,18 +24,19 @@ static HRESULT res_set_private(ID3D12Resource *r,const GUID *key,const IUnknown 
 static StubHeapVtbl hv={cpu_handle,gpu_handle};static StubResVtbl rv={res_desc,res_get_private,res_set_private};
 static HRESULT pso_get_private(ID3D12PipelineState *p,const GUID *key,UINT *size,void *out){
     assert(!memcmp(key,&azc_pso_key,sizeof(*key)));
-    if(!p->stamp)return DXGI_ERROR_NOT_FOUND;
-    assert(*size==sizeof(p->stamp));memcpy(out,&p->stamp,*size);return S_OK;
+    if(!p->bytes||*size<p->bytes)return DXGI_ERROR_NOT_FOUND;
+    *size=p->bytes;memcpy(out,p->data,*size);return S_OK;
 }
 static HRESULT pso_set_private(ID3D12PipelineState *p,const GUID *key,UINT size,const void *in){
-    assert(!memcmp(key,&azc_pso_key,sizeof(*key))&&size==sizeof(p->stamp));
-    memcpy(&p->stamp,in,size);return S_OK;
+    assert(!memcmp(key,&azc_pso_key,sizeof(*key))&&size<=sizeof(p->data));
+    if(p->fail_store)return DXGI_ERROR_NOT_FOUND;
+    p->bytes=size;memcpy(p->data,in,size);return S_OK;
 }
 static StubPsoVtbl psv={pso_get_private,pso_set_private};
 static ID3D12Resource tex(unsigned w,unsigned h){ID3D12Resource r;memset(&r,0,sizeof(r));r.lpVtbl=&rv;r.desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;r.desc.Width=w;r.desc.Height=h;r.desc.MipLevels=r.desc.DepthOrArraySize=r.desc.SampleDesc.Count=1;r.desc.Format=DXGI_FORMAT_R11G11B10_FLOAT;return r;}
 int main(void){
     ID3D12Device dev={0};ID3D12GraphicsCommandList cl={0},other={0};ID3D12CommandQueue q={0},q2={0};
-    ID3D12RootSignature rs={0};ID3D12PipelineState pso={&psv,0};
+    ID3D12RootSignature rs={0};ID3D12PipelineState pso={.lpVtbl=&psv};
     ID3D12DescriptorHeap host={&hv,0x1000,0},vis={&hv,0x2000,0x8000},rt={&hv,0x3000,0};
     D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,32,0};
     sr_trace_heap(&dev,&host,&hd);hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;sr_trace_heap(&dev,&vis,&hd);
@@ -59,10 +60,27 @@ int main(void){
     pd.SampleMask=UINT_MAX;pd.SampleDesc.Count=1;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
     sr_trace_pso(&pd,&pso,1);
-    AztPso *p=azt_pso_slot(&pso,0);assert(p&&p->pure_candidate&&azc_pso_live(p,&pso));
-    uint64_t original_stamp=pso.stamp;pso.stamp=0;assert(!azc_pso_live(p,&pso));
-    pso.stamp=original_stamp+1;assert(!azc_pso_live(p,&pso));pso.stamp=original_stamp;
-    assert(azc_pso_live(p,&pso));
+    AztPso meta;AztPso *p=azt_pso_get(&pso,&meta);assert(p&&p->pure_candidate&&p->object_stamp);
+    unsigned original_bytes=pso.bytes;
+    uint64_t original_stamp=p->object_stamp;
+    /* 20k distinct live PSOs, plus address recycling: neither collision
+       nor lifetime churn may globally disable unrelated valid routes. */
+    ID3D12PipelineState *many_psos=calloc(20000,sizeof(*many_psos));assert(many_psos);
+    for(unsigned i=0;i<20000;++i){many_psos[i].lpVtbl=&psv;sr_trace_pso(&pd,&many_psos[i],1);}
+    for(unsigned i=0;i<20000;++i){AztPso x;assert(azt_pso_get(&many_psos[i],&x)&&x.pso==&many_psos[i]&&x.pure_candidate);}
+    assert(!azt_incomplete&&azt_pso_get(&pso,&meta)&&meta.object_stamp==original_stamp);
+    free(many_psos);
+    /* New object at the same address must not inherit metadata. */
+    ID3D12PipelineState recycled={.lpVtbl=&psv};
+    sr_trace_pso(&pd,&recycled,1);AztPso old;
+    assert(azt_pso_get(&recycled,&old));recycled.bytes=0;
+    assert(!azt_pso_get(&recycled,&meta));
+    sr_trace_pso(&pd,&recycled,2);assert(azt_pso_get(&recycled,&meta)&&meta.object_stamp!=old.object_stamp&&meta.origin==2);
+    /* Wrong object identity / malformed bytes cannot route. */
+    ID3D12PipelineState wrong=recycled;
+    assert(azt_pso_read(&wrong,&meta)==AZT_PSO_INVALID);
+    recycled.bytes=1;assert(azt_pso_read(&recycled,&meta)==AZT_PSO_INVALID);
+    assert(azt_pso_get(&pso,&meta)&&meta.object_stamp==original_stamp);
     memcpy(azt_hash,p->hash,16);memcpy(azt_vs_hash,p->vs_hash,16);azt_confirmed=1;azt_reg=7;azt_space=2;
     D3D12_COMMAND_QUEUE_DESC qd={D3D12_COMMAND_LIST_TYPE_DIRECT};sr_trace_queue(&q,&qd);assert(sr_trace_route_ready());
     ListState s;memset(&s,0,sizeof(s));s.pso=&pso;s.trace_graphics_rs=&rs;s.trace_tables_mask=1;s.num_heaps=1;s.heaps[0]=&vis;s.tables[0].ptr=0x8000;
@@ -77,9 +95,9 @@ int main(void){
     azt_vs_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));azt_vs_hash[0]^=1;
     s.trace_tables_mask=0;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));s.trace_tables_mask=1;
     assert(!sr_trace_draw(&cl,&s,3,2,ROLE_NONE,1,0));assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,0,0));
-    pso.stamp=original_stamp+1;
+    pso.bytes=0;
     assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0)&&stub_copies==0);
-    pso.stamp=original_stamp;
+    pso.bytes=original_bytes;
     assert(sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1&&stub_transitions==4&&stub_src==&output&&stub_dst==&target&&stub_visible);
     assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1);
     /* Regression: compact owned preview and exhausted telemetry never skip
@@ -292,6 +310,12 @@ int main(void){
     }
     pool[extra]=tex(1,1);assert(azt_state(&pool[extra],1));
     assert(azt_state_reclaimed==reclaimed+2u&&!azt_incomplete);
+    /* Publication failure remains fail closed, not an untracked live PSO. */
+    ID3D12PipelineState rejected={.lpVtbl=&psv,.fail_store=1};
+    sr_trace_pso(&pd,&rejected,1);
+    assert(azt_incomplete&&!azt_pso_get(&rejected,&meta));
+    /* Restore the pre-failure test fixture to independently test resource cap. */
+    azt_incomplete=0;
     ID3D12Resource full=tex(1,1);
     assert(!azt_state(&full,1)&&azt_incomplete);
     assert(azt_state(same[n-1],0)->known);
@@ -300,5 +324,5 @@ int main(void){
     free(pool);
     for(unsigned i=0;i<n;++i)res_destroy(same[i]);
     free(many);res_destroy(&scene);res_destroy(&output);
-    puts("PASS: metadata propagation, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision chains, cross-bucket reclaim and live capacity (host doubles)");return 0;
+    puts("PASS: metadata propagation, 20000 PSOs, publication failure, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision chains, cross-bucket reclaim and live capacity (host doubles)");return 0;
 }

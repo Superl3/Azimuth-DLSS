@@ -106,7 +106,7 @@ static void fg_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,
         if (c->w && c->h && t->desc.Width==c->w && t->desc.Height==c->h) display_size=1;
         for (UINT j=0;j<c->count;++j) if(c->buffers[j] && c->buffers[j]==(uintptr_t)t->res) snapshot_match=1;
     }
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     if (!p || p->compute) goto done;
     int priority=0;
     if(dlss_sr_debug_mode()){

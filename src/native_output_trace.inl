@@ -116,7 +116,7 @@ static void azno_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT
     if(!t||!t->res||!view||view->resource!=t->res||!azt_life_live(t->life))goto done;
     AzNativeBuffer dst={(uintptr_t)t->res,t->life->identity};
     unsigned bb=azno_buffer(&out,dst);
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     AcquireSRWLockExclusive(&azno_lock);
     if(!azno_scope(&azno_ledger,out.generation,resolve))goto unlock;
     int prior_dst=azno_candidate(&azno_ledger,out.generation,resolve,dst);

@@ -20,6 +20,24 @@ static inline int aznur_pair(const uint32_t ps[4],const uint32_t vs[4]){
     for(unsigned i=0;i<3;++i)if(!memcmp(ps,p[i],16)&&!memcmp(vs,v[i],16))return (int)i+1;
     return 0;
 }
+enum {
+    AZNUR_ROOT_WINDOW=1u<<0,AZNUR_ROOT_INCOMPLETE=1u<<1,
+    AZNUR_ROOT_PSO_ABSENT=1u<<2,AZNUR_ROOT_PSO_INVALID=1u<<3,
+    AZNUR_ROOT_GRAPHICS_ABSENT=1u<<4,AZNUR_ROOT_OBSERVED_MISMATCH=1u<<5,
+    AZNUR_ROOT_VARIANT_MISMATCH=1u<<6,AZNUR_ROOT_BITS=7
+};
+static inline unsigned aznur_root_missing(int window,int incomplete,int meta_known,int meta_valid,
+                                          uintptr_t graphics,uintptr_t observed,uintptr_t variant){
+    unsigned m=0;
+    if(!window)m|=AZNUR_ROOT_WINDOW;
+    if(incomplete)m|=AZNUR_ROOT_INCOMPLETE;
+    if(!meta_known)m|=AZNUR_ROOT_PSO_ABSENT;
+    else if(!meta_valid)m|=AZNUR_ROOT_PSO_INVALID;
+    if(!graphics)m|=AZNUR_ROOT_GRAPHICS_ABSENT;
+    if(meta_valid&&observed!=graphics)m|=AZNUR_ROOT_OBSERVED_MISMATCH;
+    if(variant!=graphics)m|=AZNUR_ROOT_VARIANT_MISMATCH;
+    return m;
+}
 /* The native draw (including any original depth writes) is never removed.
    Disable depth ONLY in the duplicate private color pass. For one sample,
    only sample-mask bit zero can affect coverage. */

@@ -37,11 +37,15 @@ class BatchEvidence(unittest.TestCase):
     def test_empty_optional_logs(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"proxy.log"
-            p.write_text("UI NATIVE_COUNTS applied=0 retired=0 displayVerified=0\n")
+            p.write_text("UI NATIVE_COUNTS applied=0 retired=0 displayVerified=0\n"
+                         "UI NATIVE_ROOT_COUNT condition=metadata_incomplete count=8 overlap=1\n"
+                         "UI NATIVE_ROOT_COUNT condition=metadata_incomplete count=16 overlap=1\n"
+                         "UI NATIVE_ROOT_COUNT condition=window_locked count=12 overlap=1\n")
             v=analyze(p)
             self.assertEqual(v["fg_exact_successful_tag_result_pairs"],0)
             self.assertEqual(v["ui_qualified_gpu_rows"],0)
             self.assertEqual(v["proxy_last"]["UI NATIVE_COUNTS"]["applied"],"0")
+            self.assertEqual(v["ui_root_cumulative_last_overlapping"],{"metadata_incomplete":16,"window_locked":12})
 
 if __name__=="__main__":
     unittest.main()

@@ -10,6 +10,12 @@ int main(void){
     uint32_t ps3[]={0x6fe1ad18,0xd8997473,0x83fc3c0f,0x03d9db51};
     uint32_t vs2[]={0xc691132f,0xe8b69a3d,0x324bcde2,0x5706dbed};
     assert(aznur_pair(ps2,vs2)==2&&aznur_pair(ps3,vs2)==3&&!aznur_pair(ps3,vs));
+    assert(!aznur_root_missing(1,0,1,1,7,7,7));
+    assert(aznur_root_missing(0,1,0,0,0,0,7)==
+           (AZNUR_ROOT_WINDOW|AZNUR_ROOT_INCOMPLETE|AZNUR_ROOT_PSO_ABSENT|AZNUR_ROOT_GRAPHICS_ABSENT|AZNUR_ROOT_VARIANT_MISMATCH));
+    assert(aznur_root_missing(1,0,1,0,7,7,7)==AZNUR_ROOT_PSO_INVALID);
+    assert(aznur_root_missing(1,0,1,1,7,8,7)==AZNUR_ROOT_OBSERVED_MISMATCH);
+    assert(aznur_root_missing(1,0,1,1,7,7,8)==AZNUR_ROOT_VARIANT_MISMATCH);
     assert(aznur_depth_independent(0,0,0));
     assert(aznur_depth_independent(1,1,0));
     assert(!aznur_depth_independent(1,0,0)&&!aznur_depth_independent(1,1,1));

@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 /* Bounded first/last event retention. Counts include overwritten events. */
-enum { AZMT_CAP=32, AZMT_HEAD=8, AZMT_LANES=5 };
+enum { AZMT_CAP=32, AZMT_HEAD=8, AZMT_LANES=6 };
 typedef struct { unsigned seen, kept, lost; } AzmtIndex;
 static inline unsigned azmt_push(AzmtIndex *p){
     unsigned n=p->seen++;
@@ -20,6 +20,15 @@ static inline int azmt_shape(AzmtRes a,AzmtRes b){
 }
 static inline int azmt_identity(AzmtRes a,AzmtRes b){
     return azmt_shape(a,b)&&a.id==b.id&&a.addr==b.addr;
+}
+/* Diagnostic candidate only: native learned velocity extent or its exact
+   double. Do not use this test to authorize an input or a replay. */
+static inline int azmt_motion_extent(uint64_t w,unsigned h,uint64_t rw,unsigned rh){
+    return w&&h&&rw&&rh&&((w==rw&&h==rh)||(w%2u==0&&h%2u==0&&w/2u==rw&&h/2u==rh));
+}
+enum { AZMT_GAP_SAMPLES=6, AZMT_GAP_INTERVAL=120, AZMT_SUBMIT_CALLS=32, AZMT_SUBMIT_LISTS=32, AZMT_DEEP_DRAWS=12000 };
+static inline int azmt_sample_due(unsigned used,uint64_t start,uint64_t now){
+    return used<AZMT_GAP_SAMPLES&&now>=start&&(now-start)%AZMT_GAP_INTERVAL==0;
 }
 /* A binding/shape match is not proof of shader access or executed velocity. */
 static inline unsigned azmt_match(AzmtRes rt,AzmtRes d,AzmtRes s,AzmtRes ref_rt,AzmtRes ref_d,AzmtRes ref_s){

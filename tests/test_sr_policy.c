@@ -15,6 +15,16 @@ int main(void) {
     AzmtRes alt=d;alt.id=3;assert(azmt_match(rt,alt,st,rt,d,st)==11);
     alt.fmt=1;assert(azmt_match(rt,alt,st,rt,d,st)==9);
     assert(!azmt_shape((AzmtRes){0},rt));
+    assert(azmt_motion_extent(960,400,960,400));
+    assert(azmt_motion_extent(1920,800,960,400));
+    assert(!azmt_motion_extent(1920,1072,960,400));
+    assert(!azmt_motion_extent(0,0,0,0));
+    assert(!azmt_motion_extent(UINT64_MAX,800,960,400));
+    assert(azmt_sample_due(0,2616,2616));
+    assert(!azmt_sample_due(1,2616,2617));
+    assert(azmt_sample_due(1,2616,2736));
+    assert(!azmt_sample_due(AZMT_GAP_SAMPLES,2616,2736));
+    assert(!azmt_sample_due(0,2616,2615));
     assert(azfh2_small_final(512,256,2592,1080,3840,1600));
     assert(azfh2_small_final(1280,720,2592,1080,3840,1600));
     assert(!azfh2_small_final(2592,1080,2592,1080,3840,1600));

@@ -15,7 +15,6 @@ static int azc_scene_enabled,azc_dsv_enabled;
 #define AZT_DESCS 524288
 #define AZT_DESC_PROBE 128
 #define AZT_ROOTS 512
-#define AZT_PSOS 8192
 #define AZT_RANGES 64
 #define AZT_SCAN_LIMIT 128
 #define AZT_STATES 8192
@@ -92,7 +91,6 @@ static unsigned (*azt_shadow_copy)(unsigned dst,unsigned src);
 static unsigned azt_desc_used;
 static int azt_desc_warned;
 static AztRoot azt_roots[AZT_ROOTS];
-static AztPso azt_psos[AZT_PSOS];
 static AztState azt_states[AZT_STATES];
 static AztState *azt_state_buckets[AZT_STATES], *azt_state_free;
 static unsigned azt_state_allocated;
@@ -403,21 +401,34 @@ static void sr_trace_root(ID3D12RootSignature *rs,const void *blob,SIZE_T bytes)
     AztRoot *r=azt_root_slot(rs,1);if(r)*r=v;
     ReleaseSRWLockExclusive(&azt_lock);
 }
-static AztPso *azt_pso_slot(ID3D12PipelineState *pso,int insert) {
-    if(!pso)return NULL;
-    unsigned i=azt_hashptr((UINT64)(uintptr_t)pso,AZT_PSOS-1);
-    for(unsigned k=0;k<AZT_PROBE;++k){AztPso *p=&azt_psos[(i+k)&(AZT_PSOS-1)];if(p->pso==pso)return p;if(!p->pso){if(insert){p->pso=pso;return p;}return NULL;}}
-    if(insert)azt_overflow();
-    return NULL;
-}
+/* Object-owned PSO metadata, like the root evidence stored as private data.
+   The old address table retained every dead PSO and could poison all SR on
+   a 32-probe collision, even below its nominal 8192 entries. The current
+   bound object's immutable record is the authority, not a cached address.
+   No extra reference to a game PSO or root is retained by this metadata.
+   Callers read only their current observed PSO while recording commands. */
 static const GUID azc_pso_key={0x4247071d,0x5e8f,0x4cd6,{0x93,0x12,0x31,0x5a,0x26,0xb2,0x43,0xe1}};
 static uint64_t azc_pso_serial;
-/* Query only on a current bound candidate; the private stamp is owned by
-   the actual PSO, not by an address-indexed metadata row. */
-static int azc_pso_live(const AztPso *p,ID3D12PipelineState *actual){
-    if(!p||!actual||p->pso!=actual||!p->object_stamp)return 0;
-    uint64_t stamp=0;UINT bytes=(UINT)sizeof(stamp);
-    return SUCCEEDED(actual->lpVtbl->GetPrivateData(actual,&azc_pso_key,&bytes,&stamp))&&bytes==sizeof(stamp)&&stamp==p->object_stamp;
+enum { AZT_PSO_ABSENT, AZT_PSO_INVALID, AZT_PSO_LIVE };
+static int azt_pso_read(ID3D12PipelineState *actual,AztPso *out){
+    if(!actual)return AZT_PSO_ABSENT;
+    AztPso v={0};UINT bytes=(UINT)sizeof(v);
+    HRESULT hr=actual->lpVtbl->GetPrivateData(actual,&azc_pso_key,&bytes,&v);
+    if(hr==DXGI_ERROR_NOT_FOUND)return AZT_PSO_ABSENT;
+    if(FAILED(hr))return AZT_PSO_INVALID;
+    if(bytes!=sizeof(v)||v.pso!=actual||!v.object_stamp)return AZT_PSO_INVALID;
+    *out=v;return AZT_PSO_LIVE;
+}
+static AztPso *azt_pso_get(ID3D12PipelineState *actual,AztPso *out){
+    return azt_pso_read(actual,out)==AZT_PSO_LIVE?out:NULL;
+}
+/* Called under exclusive tracker lock. A real failure to publish metadata
+   remains a coverage failure; no global capacity/eviction failure exists. */
+static void azt_pso_store(AztPso *v){
+    v->object_stamp=++azc_pso_serial;
+    if(!v->object_stamp||FAILED(v->pso->lpVtbl->SetPrivateData(v->pso,&azc_pso_key,(UINT)sizeof(*v),v))){
+        azt_overflow_at("pso_private_data");
+    }
 }
 static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12PipelineState *pso,unsigned origin) {
     if(!sr_trace_enabled() || !d || !pso)return;
@@ -435,11 +446,7 @@ static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipel
         d->RasterizerState.FillMode==D3D12_FILL_MODE_SOLID && !d->StreamOutput.NumEntries &&
         !d->GS.BytecodeLength && !d->HS.BytecodeLength && !d->DS.BytecodeLength;
     AcquireSRWLockExclusive(&azt_lock);
-    /* Only candidates with a recognized full shader pair require a live
-       proof; tag graphics objects when metadata is observed, never guesses. */
-    v.object_stamp=++azc_pso_serial;
-    if(FAILED(pso->lpVtbl->SetPrivateData(pso,&azc_pso_key,(UINT)sizeof(v.object_stamp),&v.object_stamp)))v.object_stamp=0;
-    AztPso *p=azt_pso_slot(pso,1);if(p)*p=v;ReleaseSRWLockExclusive(&azt_lock);
+    azt_pso_store(&v);ReleaseSRWLockExclusive(&azt_lock);
 }
 /* All unlinking and reuse is under the exclusive tracker lock. The pool
    stays bounded, but a busy bucket can use any free slot. */
@@ -712,7 +719,7 @@ static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,U
     if((dlss_sr_debug_mode() && !azdbg.active) ||
        (mode!=AZSR_ROUTE && (compact_owned || !azt_budget))){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     if(role!=ROLE_NONE || !s->trace_graphics_rs || !s->pso){ReleaseSRWLockExclusive(&azt_lock);return 0;}
-    AztPso *p=azt_pso_slot(s->pso,0);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
     if(!p || !r){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     int matched=0;UINT reg=0,space=0,root=0;AztDesc *source=NULL;
     for(UINT i=0;i<r->count;++i){const AztRange *x=&r->ranges[i];for(UINT k=0;k<x->count;++k){AztDesc *d=azt_bound_srv(s,x,k);if(!d || d->res!=azt_pending.scene)continue;
@@ -731,7 +738,7 @@ static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,U
     int known_rt=ts&&ts->known&&ts->state==D3D12_RESOURCE_STATE_RENDER_TARGET&&ts->list==cl&&s->trace_recording_id&&ts->recording==s->trace_recording_id;
     if(azt_budget){--azt_budget;log_msg("SR CONSUMER frame=%llu list=%p same=%d hash=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx t%u space%u root=%u matches=%d target=%ux%u fmt=%d vp=%ux%u pureCandidate=%d stateRT=%d unchanged=%d layout=%d draw=%u/%u",
         azt_pending.frame,(void *)cl,cl==azt_pending.list,(unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],(unsigned long)p->vs_hash[0],(unsigned long)p->vs_hash[1],(unsigned long)p->vs_hash[2],(unsigned long)p->vs_hash[3],reg,space,root,matched,size.w,size.h,target?(int)target->format:0,vp.w,vp.h,p->pure_candidate,known_rt,azt_pending.unmodified,r->complete&&!azt_incomplete,count,instances);}
-    if(dlss_sr_mode()!=AZSR_ROUTE || !azt_pending.output || azt_pending.copied || azt_disabled || azt_direct_count!=1 || !real_CopyResource||!azc_pso_live(p,s->pso)){ReleaseSRWLockExclusive(&azt_lock);return 0;}
+    if(dlss_sr_mode()!=AZSR_ROUTE || !azt_pending.output || azt_pending.copied || azt_disabled || azt_direct_count!=1 || !real_CopyResource){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     D3D12_RESOURCE_DESC out;azt_pending.output->lpVtbl->GetDesc(azt_pending.output,&out);
     AzSRSize os={(UINT)out.Width,out.Height};
     AzRouteGate gate={os,size,vp,azt_confirmed,1,cl==azt_pending.list,

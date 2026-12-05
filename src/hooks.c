@@ -534,7 +534,9 @@ static int mt_enabled(void){
 }
 static void mt_lifecycle(unsigned kind,ID3D12GraphicsCommandList *cl,const ListState *old,ID3D12PipelineState *pso,unsigned long long epoch);
 static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other);
-static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *count,UINT64 offset);
+static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 offset);
+static uint64_t mt_submit_begin(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists);
+static void mt_submit_end(uint64_t call);
 static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s);
 static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *s);
 
@@ -1133,10 +1135,10 @@ static int azc_motion_native_verified(ListState *s){
        s->vp[0].Width<=0||s->vp[0].Height<=0||s->vp[0].Width>16384||s->vp[0].Height>16384)return 0;
     AcquireSRWLockShared(&azt_lock);
     int ok=0;
-    AztPso *p=azt_pso_slot(s->pso,0);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
     AztDesc *rt=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
     static const DWORD mvps[4]={0x8a12870f,0x60f7c6e9,0x21d28459,0x07b63a84};
-    if(azt_incomplete||!p||!azc_pso_live(p,s->pso)||memcmp(p->hash,mvps,16)||
+    if(azt_incomplete||!p||memcmp(p->hash,mvps,16)||
        !(p->vs_hash[0]|p->vs_hash[1]|p->vs_hash[2]|p->vs_hash[3])||p->rs!=s->trace_graphics_rs||
        !r||!r->complete||!rt||!rt->simple||rt->format!=DXGI_FORMAT_R16G16_FLOAT||
        !azt_life_live(rt->life)||rt->desc.Width!=(UINT)s->vp[0].Width||rt->desc.Height!=(UINT)s->vp[0].Height||

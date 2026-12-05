@@ -59,8 +59,8 @@ static void azui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT
     if(azt_frame<azui_begin||azt_frame-azui_begin>=AZUI_RESOLVES)goto done;
     if(s->num_rtv!=1||!s->trace_recording_id||!s->direct_recording)goto done;
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    AztPso *p=azt_pso_slot(s->pso,0);
-    if(!t||!t->res||!azt_life_live(t->life)||!p||!azc_pso_live(p,s->pso))goto done;
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
+    if(!t||!t->res||!azt_life_live(t->life)||!p)goto done;
     int candidate=azfg_known_candidate(p);
     /* Include all single-target RGB10 draws and blended draws at observed
        input/output extents. Other targets, MRT, compute/bundles and unhooked

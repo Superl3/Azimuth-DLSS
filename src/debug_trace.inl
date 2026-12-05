@@ -295,7 +295,7 @@ static void debug_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT cou
     const ViewEntry *c=s->num_rtv?view_find(s->rtv[0].ptr):NULL;
     const ViewEntry *d=s->has_dsv?view_find(s->dsv.ptr):NULL;
     if(role!=ROLE_NONE){
-        AztPso *p=azt_pso_slot(s->pso,0);
+        AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
         if(azdbg_aux_locked()){
             log_msg("DEBUG ROLE id=%u resolve=%llu role=%d list=%p pso=%p root=%p color=%p depth=%p",
                 azdbg.id,azt_frame,role,(void *)cl,(void *)s->pso,(void *)s->trace_graphics_rs,
@@ -355,7 +355,7 @@ static void debug_trace_dispatch(ID3D12GraphicsCommandList *cl,UINT x,UINT y,UIN
     ListState *s=state_for(cl);
     AcquireSRWLockExclusive(&azt_lock);
     if(azdbg_aux_locked()){
-        AztPso *p=s?azt_pso_slot(s->pso,0):NULL;
+        AztPso pso_meta;AztPso *p=s&&s->list==cl&&s->direct_recording?azt_pso_get(s->pso,&pso_meta):NULL;
         log_msg("DEBUG DISPATCH id=%u resolve=%llu list=%p pso=%p root=%p groups=%u,%u,%u cs=%08lx-%08lx-%08lx-%08lx",
             azdbg.id,azt_frame,(void *)cl,(void *)(s?s->pso:NULL),(void *)(s?s->compute_rs:NULL),x,y,z,
             (unsigned long)(p&&p->compute?p->hash[0]:0),(unsigned long)(p&&p->compute?p->hash[1]:0),
@@ -431,7 +431,7 @@ static HRESULT STDMETHODCALLTYPE dbg_create_compute(ID3D12Device *dev,const D3D1
         if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out,&IID_ID3D12PipelineState,(void **)&pso))){
             AztPso v;memset(&v,0,sizeof(v));v.pso=pso;v.rs=d->pRootSignature;v.compute=1;
             if(d->CS.pShaderBytecode&&d->CS.BytecodeLength>=20&&!memcmp(d->CS.pShaderBytecode,"DXBC",4))memcpy(v.hash,(const BYTE *)d->CS.pShaderBytecode+4,16);
-            AcquireSRWLockExclusive(&azt_lock);AztPso *p=azt_pso_slot(pso,1);if(p)*p=v;ReleaseSRWLockExclusive(&azt_lock);
+            AcquireSRWLockExclusive(&azt_lock);azt_pso_store(&v);ReleaseSRWLockExclusive(&azt_lock);
             ID3D12PipelineState_Release(pso);
         }
     }
