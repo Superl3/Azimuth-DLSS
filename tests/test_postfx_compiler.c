@@ -9,6 +9,7 @@
 #include "../src/postfx_downsample_shader.h"
 #include "../src/fh2_blur_dxbc.h"
 #include "../src/visible_merge_shader.h"
+#include "../src/native_ui_shader.h"
 #include "../src/games/fh2.c"
 int main(void) {
     typedef HRESULT(WINAPI *CompileFn)(LPCVOID,SIZE_T,LPCSTR,const D3D_SHADER_MACRO *,ID3DInclude *,LPCSTR,LPCSTR,UINT,UINT,ID3DBlob **,ID3DBlob **);
@@ -18,6 +19,11 @@ int main(void) {
     CompileFn compile=(CompileFn)(void *)GetProcAddress(mod,"D3DCompile");
     DisasmFn disasm=(DisasmFn)(void *)GetProcAddress(mod,"D3DDisassemble");
     assert(compile&&disasm);
+    ID3DBlob *ui=NULL,*uierr=NULL;
+    HRESULT uihr=compile(aznur_combine_hlsl,strlen(aznur_combine_hlsl),"native_ui_combine",NULL,NULL,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&ui,&uierr);
+    if(FAILED(uihr)&&uierr)fprintf(stderr,"%s\n",(const char *)ID3D10Blob_GetBufferPointer(uierr));
+    assert(SUCCEEDED(uihr)&&ui);if(uierr)ID3D10Blob_Release(uierr);ID3D10Blob_Release(ui);
+    puts("PASS: native output-resolution UI combine D3DCompile");
     for(unsigned fast=0;fast<2;++fast)for(unsigned mode=0;mode<4;++mode){
         unsigned direct=mode!=0;
         char shader[sizeof(azvis_merge_hlsl)+384];

@@ -7,7 +7,6 @@ static void(STDMETHODCALLTYPE *real_CopyBufferRegion)(ID3D12GraphicsCommandList 
 static void(STDMETHODCALLTYPE *real_ClearDepthStencilView)(ID3D12GraphicsCommandList *,D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_CLEAR_FLAGS,FLOAT,UINT8,UINT,const D3D12_RECT *);
 static void(STDMETHODCALLTYPE *real_CopyTiles)(ID3D12GraphicsCommandList *,ID3D12Resource *,const D3D12_TILED_RESOURCE_COORDINATE *,const D3D12_TILE_REGION_SIZE *,ID3D12Resource *,UINT64,D3D12_TILE_COPY_FLAGS);
 static void(STDMETHODCALLTYPE *real_ResolveSubresource)(ID3D12GraphicsCommandList *,ID3D12Resource *,UINT,ID3D12Resource *,UINT,DXGI_FORMAT);
-static void(STDMETHODCALLTYPE *real_ClearRenderTargetView)(ID3D12GraphicsCommandList *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const D3D12_RECT *);
 static void(STDMETHODCALLTYPE *real_ClearUnorderedAccessViewUint)(ID3D12GraphicsCommandList *,D3D12_GPU_DESCRIPTOR_HANDLE,D3D12_CPU_DESCRIPTOR_HANDLE,ID3D12Resource *,const UINT *,UINT,const D3D12_RECT *);
 static void(STDMETHODCALLTYPE *real_ClearUnorderedAccessViewFloat)(ID3D12GraphicsCommandList *,D3D12_GPU_DESCRIPTOR_HANDLE,D3D12_CPU_DESCRIPTOR_HANDLE,ID3D12Resource *,const FLOAT *,UINT,const D3D12_RECT *);
 static void(STDMETHODCALLTYPE *real_Dispatch)(ID3D12GraphicsCommandList *,UINT,UINT,UINT);

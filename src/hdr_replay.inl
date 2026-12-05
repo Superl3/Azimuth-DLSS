@@ -3,10 +3,11 @@
    SAME SR scene outside conservative native HUD regions. No Present hook.
    Offscreen by default; native target replacement requires explicit opt-in. */
 #include "hdr_replay_policy.h"
-static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *v,AzrpBindings *a,AzrpBindings *b,AzrpBindings *f,AzrpBindings *eout,unsigned long long resolve,ID3D12DescriptorHeap **live_heap,int direct,int precompute){
+static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *v,AzrpBindings *a,AzrpBindings *b,AzrpBindings *f,AzrpBindings *eout,AzrpBindings *uout,unsigned long long resolve,ID3D12DescriptorHeap **live_heap,int direct,int precompute,int native_ui){
     memset(a,0,sizeof(*a));memset(b,0,sizeof(*b));memset(f,0,sizeof(*f));
-    memset(eout,0,sizeof(*eout));
-    unsigned base_passes=v->fg_hudless?3u:2u,passes=base_passes+(precompute?1u:0u);
+    memset(eout,0,sizeof(*eout));memset(uout,0,sizeof(*uout));
+    if(native_ui&&(!direct||precompute||v->fg_hudless||!v->ui.composed))return 0;
+    unsigned base_passes=v->fg_hudless?3u:2u,passes=base_passes+(precompute?1u:0u)+(native_ui?1u:0u);
     AzrpRootEvidence e;memset(&e,0,sizeof(e));UINT bytes=(UINT)sizeof(e);
     if(!s->trace_graphics_rs||FAILED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&bytes,&e))||
        bytes!=sizeof(e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u))return 0;
@@ -71,23 +72,26 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
     heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&cpu);
     heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap,&gpu);
     for(unsigned pass=0;pass<passes;++pass){
-        int estimate=precompute&&pass==base_passes;
-        AzrpBindings *o=estimate?eout:pass==2?f:pass?b:a;unsigned start=pass*total;
+        int estimate=precompute&&pass==base_passes,ui_pass=native_ui&&pass==base_passes;
+        AzrpBindings *o=ui_pass?uout:estimate?eout:pass==2?f:pass?b:a;unsigned start=pass*total;
         o->heap=heap;o->num_heaps=s->num_heaps;o->mask=mask;
         for(UINT i=0;i<s->num_heaps;++i)o->heaps[i]=(int)i==hi?heap:s->heaps[i];
         for(unsigned r=0;r<AZRB_TABLES;++r)if(mask&azrb_bit(r))o->tables[r].ptr=gpu.ptr+(UINT64)(start+base[r])*azrp_shadow_inc;
         if(sampler.mode==AZRB_TABLE){o->mask|=azrb_bit(sampler.root);o->tables[sampler.root]=s->tables[sampler.root];}
         for(unsigned i=0;i<count;++i){
             D3D12_CPU_DESCRIPTOR_HANDLE dst={cpu.ptr+(SIZE_T)(start+base[req[i].root]+req[i].offset)*azrp_shadow_inc};
-            if(i==0||(pass&&i==2)||(direct&&pass==0&&i<3)||(estimate&&i<3)){
+            if(i==0||(pass&&i==2)||(direct&&pass==0&&i<3)||(estimate&&i<3)||(ui_pass&&i<3)){
                 D3D12_SHADER_RESOURCE_VIEW_DESC view={0};
                 view.Format=DXGI_FORMAT_R10G10B10A2_UNORM;view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 if(pass||direct){view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;view.Texture2D.MipLevels=1;}
                 else{view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;view.Texture2DArray.MipLevels=1;view.Texture2DArray.ArraySize=3;}
-                ID3D12Resource *source=estimate?(i==0?v->sr_surface.image:i==1?h->scene_ref:h->image_ref):
+                ID3D12Resource *source=ui_pass?(i==0?v->merged:i==1?v->ui.black:v->ui.white):
+                    estimate?(i==0?v->sr_surface.image:i==1?h->scene_ref:h->image_ref):
                     pass==2?v->sr_surface.image:
-                    pass?(i==0?v->merged:(direct?v->sr_surface.image:v->hdr_scene)):
-                    direct?(i==0?v->sr_surface.image:i==1?(precompute?v->hud_overlay:h->scene_ref):h->image_ref):v->layers;
+                    pass?(i==0?(native_ui?v->ui.composed:v->merged):(direct?v->sr_surface.image:v->hdr_scene)):
+                    direct?(i==0?v->sr_surface.image:i==1?(precompute?v->hud_overlay:h->scene_ref):
+                    (native_ui?v->ui.prefix:h->image_ref)):v->layers;
+                if(ui_pass&&i>0)view.Format=DXGI_FORMAT_R16G16B16A16_UNORM;
                 if(!pass&&precompute&&i==1)view.Format=azvis_hud_overlay_format;
                 real_CreateShaderResourceView(g_device,source,&view,dst);
             }else real_CopyDescriptorsSimple(g_device,1,dst,azrp_shadow_handle(d[i]->shadow),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -115,9 +119,9 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         log_msg("VISIBLE HDR_SKIP resolve=%llu reason=contract_or_recording contract=%d copyMatch=%d recording=%d draw=%d",resolve,contract,copy_match,recording,draw);
         return 0;
     }
-    ID3D12PipelineState *merge=NULL,*scene=NULL,*direct_pso=NULL,*hud_estimate=NULL,*hud_merge=NULL;
+    ID3D12PipelineState *merge=NULL,*scene=NULL,*direct_pso=NULL,*hud_estimate=NULL,*hud_merge=NULL,*ui_combine=NULL;
     AcquireSRWLockShared(&azvis_pso_lock);
-    for(unsigned i=0;i<azvis_pso_count;++i)if(azvis_psos[i].original==s->pso){merge=azvis_psos[i].merge;scene=azvis_psos[i].scene;direct_pso=azvis_psos[i].direct;hud_estimate=azvis_psos[i].hud_estimate;hud_merge=azvis_psos[i].hud_merge;break;}
+    for(unsigned i=0;i<azvis_pso_count;++i)if(azvis_psos[i].original==s->pso){merge=azvis_psos[i].merge;scene=azvis_psos[i].scene;direct_pso=azvis_psos[i].direct;hud_estimate=azvis_psos[i].hud_estimate;hud_merge=azvis_psos[i].hud_merge;ui_combine=azvis_psos[i].ui_combine;break;}
     ReleaseSRWLockShared(&azvis_pso_lock);
     if(!merge||!scene){log_msg("VISIBLE HDR_SKIP resolve=%llu reason=no_exact_hdr_pso",resolve);return 0;}
     int direct=azhdr_lean_use(v->lean_candidate,mode,capture,direct_pso!=NULL);
@@ -130,15 +134,23 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         azvis_copy_layer(cl,v->layers,0,v->sr_surface.image);
     }
     if(direct)merge=direct_pso;
-    int precompute=direct&&azvis_hud_precompute&&hud_estimate&&hud_merge;
+    int native_ui=direct&&ui_combine&&aznur_final_ready(v,s,h,target);
+    if(native_ui){
+        if(!v->ui.composed)v->ui.composed=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        native_ui=v->ui.composed!=NULL;
+    }
+    int precompute=direct&&!native_ui&&azvis_hud_precompute&&hud_estimate&&hud_merge;
     if(precompute){v->hud_overlay=azvis_get_overlay(cl,v);precompute=v->hud_overlay!=NULL;}
     v->merged=azvis_get_texture(cl,v->reuse?&v->reuse->merged:NULL,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(!direct)v->hdr_scene=azvis_get_texture(cl,v->reuse?&v->reuse->hdr_scene:NULL,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(mode==2)v->probe_final=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(!v->merged||(!direct&&!v->hdr_scene)||(mode==2&&!v->probe_final))return 0;
     if(mode==1&&((azvis_fg_probe&&capture)||(azsl_live_available()&&azsl_fg_work_requested()&&azsl_wants_final&&azsl_wants_final(resolve))))v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
-    D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=(mode==2?3u:2u)+(v->fg_hudless?1u:0u);
-    if(!(v->rtv=azvis_get_rtv(v,&hd)))return 0;
+    if(v->fg_hudless)native_ui=0;
+    D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=(mode==2?3u:2u)+(v->fg_hudless?1u:0u)+(native_ui?1u:0u);
+    v->rtv=azvis_get_rtv(v,&hd);
+    if(!v->rtv&&native_ui){native_ui=0;--hd.NumDescriptors;v->rtv=azvis_get_rtv(v,&hd);}
+    if(!v->rtv)return 0;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv[4];v->rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(v->rtv,&rtv[0]);
     UINT inc=ID3D12Device_GetDescriptorHandleIncrementSize(g_device,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     rtv[1].ptr=rtv[0].ptr+inc;rtv[2].ptr=rtv[1].ptr+inc;rtv[3].ptr=rtv[2].ptr+inc;
@@ -146,16 +158,21 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
     if(!direct)real_CreateRenderTargetView(g_device,v->hdr_scene,NULL,rtv[1]);
     else if(precompute)real_CreateRenderTargetView(g_device,v->hud_overlay,NULL,rtv[1]);
     if(mode==2)real_CreateRenderTargetView(g_device,v->probe_final,NULL,rtv[2]);
+    if(native_ui)real_CreateRenderTargetView(g_device,v->ui.composed,NULL,rtv[2]);
     D3D12_CPU_DESCRIPTOR_HANDLE fg_rtv=rtv[mode==2?3u:2u];
     if(v->fg_hudless)real_CreateRenderTargetView(g_device,v->fg_hudless,NULL,fg_rtv);
-    AzrpBindings a,b,f,eout;
-    if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,resolve,live_heap,direct,precompute)){
-        if(!precompute)return 0;
-        /* Overlay was transitioned to RTV but never consumed; release on
-           group retirement, do not cache it as PSR. */
-        hooks_transition(cl,v->hud_overlay,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        precompute=0;
-        if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,resolve,live_heap,direct,0))return 0;
+    AzrpBindings a,b,f,eout,uout;
+    if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,precompute,native_ui)){
+        if(!precompute&&!native_ui)return 0;
+        /* No native UI/estimated-overlay draws have been recorded at this
+           boundary. On allocation/binding failure use ordinary delta. */
+        if(precompute)hooks_transition(cl,v->hud_overlay,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        precompute=0;native_ui=0;
+        if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,0,0))return 0;
+    }
+    if(native_ui&&!aznur_final_ready(v,s,h,target)){
+        native_ui=0;
+        if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,0,0))return 0;
     }
     /* Native final draw already ran. Snapshot the exact current inputs,
        not an earlier possibly stale composite. Only t0/t2 transition;
@@ -189,6 +206,26 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         real_DrawInstanced(cl,3,1,0,0);
         hooks_transition(cl,v->hdr_scene,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    if(native_ui){
+        /* Merge the original prefix with SR first. The suffix was actually
+           rasterized twice with the native PS/VS and actual draw arguments;
+           its coverage is from blending, not inferred from a pixel delta. */
+        hooks_transition(cl,v->ui.black,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        hooks_transition(cl,v->ui.white,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        azvis_set_tables(cl,&uout);real_SetPipelineState(cl,ui_combine);
+        real_OMSetRenderTargets(cl,1,&rtv[2],FALSE,NULL);real_DrawInstanced(cl,3,1,0,0);
+        hooks_transition(cl,v->ui.composed,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        v->ui.applied=1;
+    }
+    if(azvis_native_ui){
+        static unsigned rows;
+        if(rows<24u||resolve%120u==0){
+            if(rows<24u)++rows;
+            log_msg("UI NATIVE_FINAL resolve=%llu applied=%d replayedDraws=%u totalDraws=%u restarts=%u sealed=%d size=%ux%u fallback=%s",
+                resolve,native_ui,v->ui.tail.draws,v->ui.tail.total,v->ui.tail.restarts,v->ui.sealed,azrp_profile.ow,azrp_profile.oh,
+                native_ui?"prefix_delta":"full_delta");
+        }
+    }
     azvis_set_tables(cl,&b);real_SetPipelineState(cl,s->pso);
     if(mode==2)real_OMSetRenderTargets(cl,1,&rtv[2],FALSE,NULL);
     else real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,NULL);
@@ -207,7 +244,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         if(s->trace_compute_mask&azrb_bit(i))real_SetComputeRootDescriptorTable(cl,i,s->trace_compute_tables[i]);
     }
     log_msg("VISIBLE HDR_REPLAY resolve=%llu mode=%s size=%ux%u scene=%p composite=%p nativeFinalShader=1 nativeCurve=1 nativeLevels=1 outputMath=BT2020_PQ outputColorSpace=unknown presentVerified=0 hudPolicy=%s",
-        resolve,mode==1?"live":"probe",azrp_profile.ow,azrp_profile.oh,(void *)v->hdr_scene,(void *)v->merged,azvis_hud_delta?"delta_lower_bound":"native_region");
+        resolve,mode==1?"live":"probe",azrp_profile.ow,azrp_profile.oh,(void *)v->hdr_scene,(void *)(native_ui?v->ui.composed:v->merged),native_ui?"native_suffix_prefix_delta":azvis_hud_delta?"delta_lower_bound":"native_region");
     if(mode==2){log_msg("VISIBLE PROBE_FINAL_RECORDED resolve=%llu list=%p recording=%llu target=%p qpc=%lld nativePreserved=1 presentVerified=0 hdr=1",
         resolve,(void *)cl,v->recording,(void *)v->probe_final,azvis_qpc());return 2;}
     v->routed=1;v->target_id=(uintptr_t)target;

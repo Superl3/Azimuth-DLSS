@@ -11,6 +11,7 @@
 #include "native_output_trace.inl"
 #include "visible_trace.inl"
 #include "hdr_contract.inl"
+#include "native_ui_replay.inl"
 #include "hdr_replay.inl"
 #include "ui_evidence.inl"
 #include "preview_capture.inl"
