@@ -1,4 +1,4 @@
-Azimuth-DLSS 0.3.0-alpha.1 - technical preview / preparation candidate
+Azimuth-DLSS 0.3.0-alpha.2 - FH2 800p development milestone
 
 Read INSTALL.md and CONFIGURATION.md. The default remains inherited DLAA.
 SR and FG are experimental, not a stable release. No real-game validation
@@ -12,10 +12,13 @@ Only authorize replacement of files you recognize as the mod.
 Status and Uninstall use the same GameDir. Existing INIs are preserved.
 
 Supply trusted compatible NVIDIA runtimes yourself. Turn native AA Off.
-F11 legacy DLAA | F10 request FG pause/resume | F9 log FG status
+F11 owned SR / legacy DLAA | F10 request FG pause/resume
+Optional F9 log FG status and F7 blur comparison when configured.
 F8 manual diagnostic capture only. Edit azimuth_controls.ini before launch.
 New SR and owned-play profiles start disabled. Do not enable both.
-FG control does not force ON or recover freezes. Fixed profile only.
+FG control does not force ON or recover freezes. Qualified profiles only.
+Exact 800p AutoFG is opt-in; default FG remains OFF.
+Prior local evidence is described in FH2_INTEGRATION_STATUS.md.
 
 Primary log: azimuth_dlaa.log; FG: azimuth-play-logs\fg-live.log.
 Report exact commit, hardware/runtime, config, and redacted logs.
