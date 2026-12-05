@@ -20,6 +20,25 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT fg_start=GetPrivateProfileIntW(L"Play",L"FrameGeneration",1,ini);
     UINT render_height=GetPrivateProfileIntW(L"Play",L"RenderHeight",1080,ini);
     UINT render_width=GetPrivateProfileIntW(L"Play",L"RenderWidth",0,ini);
+    UINT use_azimuth_height=GetPrivateProfileIntW(L"Play",L"UseAzimuthRenderHeight",0,ini);
+    if(use_azimuth_height==1){
+        wchar_t title_ini[MAX_PATH];
+        swprintf(title_ini,ARRAYSIZE(title_ini),L"%ls\\data\\azimuth.ini",exe);
+        wchar_t height_text[8];
+        DWORD height_length=GetPrivateProfileStringW(L"title-1a96545b",L"resolution",L"",height_text,ARRAYSIZE(height_text),title_ini);
+        render_height=0;
+        if(height_length>0&&height_length<=4){
+            for(DWORD i=0;i<height_length;++i){
+                if(height_text[i]<L'0'||height_text[i]>L'9'){
+                    render_height=0;
+                    break;
+                }
+                render_height=render_height*10+(UINT)(height_text[i]-L'0');
+            }
+        }
+        render_width=0;
+        log_msg("OWNED AZIMUTH_HEIGHT configured=%u",render_height);
+    }
     UINT force_720=GetPrivateProfileIntW(L"Play",L"AllowUnsupported720",0,ini);
     UINT ui_trace=GetPrivateProfileIntW(L"Play",L"UITrace",0,ini);
     UINT nr_chain=GetPrivateProfileIntW(L"Play",L"NRChainTrace",0,ini);
@@ -62,7 +81,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
     AzOwnedResolution resolution={0};
-    int valid_resolution=azres_from_ini(render_width,render_height,(AzSRSize){output_width,output_height},force_720,&resolution);
+    int valid_resolution=use_azimuth_height<=1&&(!use_azimuth_height||render_height!=0)&&
+        azres_from_ini(render_width,render_height,(AzSRSize){output_width,output_height},force_720,&resolution);
     wchar_t quality_ini[32]={0};
     char quality_ascii[32]={0};
     DWORD quality_n=GetPrivateProfileStringW(L"Quality",L"SRQuality",L"default",quality_ini,ARRAYSIZE(quality_ini),ini);
@@ -92,6 +112,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     }
     azp_mode=selected;azp_hdr=hdr!=0;
     azp_resolution=resolution;azp_sr_only=azres_sr_only(resolution);
+    azp_uses_azimuth_height=use_azimuth_height==1;
     log_msg("OWNED RESOLUTION_CONFIG automatic=%d expectedRender=%ux%u output=%ux%u srOnly=%d allowUnsupported720=%d restartRequired=1",
         resolution.automatic,resolution.render.w,resolution.render.h,resolution.output.w,resolution.output.h,azp_sr_only,resolution.allow_720);
     azn_output_trace_requested=azp_native_sr()&&native_output_trace!=0;

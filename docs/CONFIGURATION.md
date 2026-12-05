@@ -130,3 +130,22 @@ success from these totals alone.
 
 For A/B: change only one setting per restart; start with NR and FG OFF.
 Keep existing LOD off/default preset/no-jitter baseline. See D-FINAL.md.
+
+
+### FH2 RenderHeight integration
+
+Set `[Play] UseAzimuthRenderHeight=1` to use the saved FH2 height from
+`data/azimuth.ini`. Set the launcher height through RenderHeight when using a
+custom option. Restart Azimuth after changing it. In this mode DLSS derives the
+expected internal width from the selected output aspect and uses the saved
+height for startup validation. A missing or unsupported value uses native
+fallback. Set `UseAzimuthRenderHeight=0` to use the explicit DLSS dimensions or
+the existing auto profile.
+
+For an experimental 800p run at 3840¡¿1600, use ManagedFG,
+`FrameGeneration=0`, `AllowUnsupported720=0`, `ReplaceNativePostFX=0` and
+`[Quality] SRQuality=performance`. The expected scene is 1920¡¿800. When Azimuth
+requests a different size, the proxy records the configured height, actual
+swapchain dimensions and available executable return addresses as RVAs in
+`azimuth_dlaa.log`. The existing geometry and NGX checks still decide whether
+to apply SR. Azimuth 1.0.4 produced 1728¡¿720 in the initial 800p experiment.

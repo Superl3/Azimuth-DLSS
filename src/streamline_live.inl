@@ -6,6 +6,7 @@
 static AzPresentationMode azp_mode=AZP_LEGACY;
 static int azp_hdr,azn_output_trace_requested,azp_sr_only;
 static AzOwnedResolution azp_resolution;
+static int azp_uses_azimuth_height;
 static volatile LONG64 azp_chain_input;
 static int azp_native_sr(void){return azp_mode==AZP_NATIVE_SR;}
 /* Native output proof is independent of SR request/epoch. Values only; no
@@ -120,11 +121,24 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
         desc?desc->SampleDesc.Quality:0,!fullscreen||fullscreen->Windowed);
     if(gate!=AZRES_CHAIN_OK){
         static volatile LONG rejects;
-        if(InterlockedIncrement(&rejects)<=12)
+        if(InterlockedIncrement(&rejects)<=12){
             log_msg("SR CHAIN_REQUEST_REJECT reason=%s actual=%ux%u expected=%ux%u output=%ux%u buffers=%u format=%u flags=%u windowed=%d nativeFallback=1",
                 azres_chain_reason(gate),desc?desc->Width:0,desc?desc->Height:0,azp_resolution.render.w,azp_resolution.render.h,
                 azp_resolution.output.w,azp_resolution.output.h,desc?desc->BufferCount:0,desc?(unsigned)desc->Format:0,desc?desc->Flags:0,
                 !fullscreen||fullscreen->Windowed);
+            if(azp_uses_azimuth_height&&gate==AZRES_CHAIN_GEOMETRY){
+                void *frames[20];
+                HMODULE main=GetModuleHandleW(NULL);
+                USHORT count=CaptureStackBackTrace(0,ARRAYSIZE(frames),frames,NULL);
+                for(USHORT i=0;i<count;++i){
+                    MEMORY_BASIC_INFORMATION info;
+                    if(VirtualQuery(frames[i],&info,sizeof(info))&&info.AllocationBase==main)
+                        log_msg("SR AZIMUTH_HEIGHT_CALLER requested=%ux%u observed=%ux%u stackIndex=%u returnRva=0x%llx",
+                            azp_resolution.render.w,azp_resolution.render.h,desc->Width,desc->Height,
+                            (unsigned)i,(unsigned long long)((uintptr_t)frames[i]-(uintptr_t)main));
+                }
+            }
+        }
         return 0;
     }
     wchar_t path[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_CHAIN_PROBE",path,ARRAYSIZE(path));
