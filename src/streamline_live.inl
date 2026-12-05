@@ -128,14 +128,22 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
                 !fullscreen||fullscreen->Windowed);
             if(azp_uses_azimuth_height&&gate==AZRES_CHAIN_GEOMETRY){
                 void *frames[20];
-                HMODULE main=GetModuleHandleW(NULL);
                 USHORT count=CaptureStackBackTrace(0,ARRAYSIZE(frames),frames,NULL);
+                log_msg("SR AZIMUTH_HEIGHT_STACK requested=%ux%u observed=%ux%u frames=%u",
+                    azp_resolution.render.w,azp_resolution.render.h,desc->Width,desc->Height,(unsigned)count);
                 for(USHORT i=0;i<count;++i){
                     MEMORY_BASIC_INFORMATION info;
-                    if(VirtualQuery(frames[i],&info,sizeof(info))&&info.AllocationBase==main)
-                        log_msg("SR AZIMUTH_HEIGHT_CALLER requested=%ux%u observed=%ux%u stackIndex=%u returnRva=0x%llx",
-                            azp_resolution.render.w,azp_resolution.render.h,desc->Width,desc->Height,
-                            (unsigned)i,(unsigned long long)((uintptr_t)frames[i]-(uintptr_t)main));
+                    if(!VirtualQuery(frames[i],&info,sizeof(info))||!info.AllocationBase)continue;
+                    wchar_t path[MAX_PATH];
+                    DWORD n=GetModuleFileNameW((HMODULE)info.AllocationBase,path,ARRAYSIZE(path));
+                    const wchar_t *module=L"<unregistered>";
+                    if(n>0&&n<ARRAYSIZE(path)){
+                        const wchar_t *separator=wcsrchr(path,L'\\');
+                        module=separator?separator+1:path;
+                    }
+                    log_msg("SR AZIMUTH_HEIGHT_CALLER stackIndex=%u module=%ls mapping=0x%lx returnRva=0x%llx",
+                        (unsigned)i,module,(unsigned long)info.Type,
+                        (unsigned long long)((uintptr_t)frames[i]-(uintptr_t)info.AllocationBase));
                 }
             }
         }
