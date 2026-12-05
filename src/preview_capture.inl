@@ -66,6 +66,41 @@ static unsigned azpv_count,azpv_batch_count;
 static UINT64 azpv_bytes;
 static volatile LONG azpv_queue_ready;
 static int azpv_enabled,azpv_postfx,azpv_done;
+static int azpv_gap_trace;
+/* Small CPU-only history for a Final without a matching SR group. Separate
+   from the replay state so diagnostic samples cannot authorize a draw. */
+typedef struct {
+    uint64_t resolve;
+    unsigned long epoch;
+    uint64_t producer_recording,preview_recording;
+    const char *producer,*preview;
+    unsigned producer_count;
+    int producer_ambiguous;
+} AzpvGapStamp;
+static SRWLOCK azpv_gap_lock=SRWLOCK_INIT;
+static AzpvGapStamp azpv_gap_stamps[16];
+static void preview_gap_note(uint64_t resolve,unsigned long epoch,uint64_t recording,const char *stage,int producer){
+    if(!azpv_gap_trace)return;
+    AcquireSRWLockExclusive(&azpv_gap_lock);
+    AzpvGapStamp *stamp=&azpv_gap_stamps[resolve%ARRAYSIZE(azpv_gap_stamps)];
+    if(stamp->resolve!=resolve||stamp->epoch!=epoch)*stamp=(AzpvGapStamp){.resolve=resolve,.epoch=epoch};
+    if(producer){
+        if(stamp->producer_count&&stamp->producer_recording!=recording)stamp->producer_ambiguous=1;
+        ++stamp->producer_count;stamp->producer=stage;stamp->producer_recording=recording;
+    }else {stamp->preview=stage;stamp->preview_recording=recording;}
+    ReleaseSRWLockExclusive(&azpv_gap_lock);
+}
+static void preview_gap_report(uint64_t resolve,unsigned long epoch,uint64_t recording){
+    if(!azpv_gap_trace)return;
+    AcquireSRWLockShared(&azpv_gap_lock);
+    AzpvGapStamp stamp=azpv_gap_stamps[resolve%ARRAYSIZE(azpv_gap_stamps)];
+    ReleaseSRWLockShared(&azpv_gap_lock);
+    if(stamp.resolve!=resolve||stamp.epoch!=epoch)stamp=(AzpvGapStamp){0};
+    log_msg("SR GAP_PRODUCER resolve=%llu epoch=%lu finalRecording=%llu producerRecording=%llu producer=%s producerSamples=%u ambiguous=%d previewRecording=%llu preview=%s qpc=%lld",
+        (unsigned long long)resolve,epoch,(unsigned long long)recording,(unsigned long long)stamp.producer_recording,
+        stamp.producer?stamp.producer:"unobserved",stamp.producer_count,stamp.producer_ambiguous,
+        (unsigned long long)stamp.preview_recording,stamp.preview?stamp.preview:"unobserved",azvis_qpc());
+}
 static AzPreviewReady azpv_ready;
 static AzAutoScene azpv_auto_scene,azpv_auto_sr;
 static int azpv_auto_test,azpv_temporal_probe;
@@ -112,6 +147,7 @@ static void preview_init(void) {
     if(azguide_enabled)log_msg("NR GUIDE_PROBE config=stencil_and_selected_cb_rows maxPasses=%u sameRecordingRequired=1",AZGUIDE_MAX);
     postfx_replay_init();
     visible_init();
+    azpv_gap_trace=azvis_owned_session&&azsl_d61_env(L"FH2_SR_GAP_TRACE");
     azpv_pool_enabled=azvis_owned_session&&azsl_d61_env(L"FH2_RESOURCE_POOL");
     /* Legacy launchers without explicit overrides retain their behavior. */
     wchar_t pool_setting[2];
@@ -459,7 +495,15 @@ void hooks_preview_finish_output(ID3D12Resource *out){
 void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID3D12Resource *depth,
                           ID3D12Resource *motion,ID3D12Resource *out,D3D12_RESOURCE_STATES read_state,int reset,int jitter_used,float jx,float jy,int fresh_mv) {
     if(!azpv_enabled||GetModuleHandleW(L"renderdoc.dll")||!cl||!g_device||
-       cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT||!InterlockedCompareExchange(&azpv_queue_ready,0,0))return;
+       cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT||!InterlockedCompareExchange(&azpv_queue_ready,0,0)){
+        if(azpv_gap_trace){
+            AcquireSRWLockShared(&azt_lock);
+            uint64_t resolve=azt_frame+1;
+            ReleaseSRWLockShared(&azt_lock);
+            preview_gap_note(resolve,dlss_owned_sr_epoch(),0,"preview_not_ready",0);
+        }
+        return;
+    }
     AcquireSRWLockExclusive(&azt_lock);
     uint64_t now=GetTickCount64();
     azdebug_preview_note(&azpv_ready,azt_frame+1,now,fresh_mv&&!reset);
@@ -485,7 +529,8 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     if(s&&!s->trace_recording_id)s->trace_recording_id=++azt_generation;
     unsigned long long recording=s?s->trace_recording_id:0;
     ReleaseSRWLockExclusive(&azt_lock);
-    if(!wanted&&!live)return;
+    if(!wanted&&!live){preview_gap_note(resolve,sr_epoch,recording,"window_closed",0);return;}
+    preview_gap_note(resolve,sr_epoch,recording,"evaluated",0);
     if(live&&azsl_live_available()&&azsl_fg_work_requested()&&azsl_core&&recording){
         AzftEntry *sdk=azft_begin(AZFT_SDK_CORE,motion,cl,NULL,0,recording,resolve,(uintptr_t)depth);
         azsl_core(cl,depth,motion,(unsigned)read_state,resolve,recording,(uint64_t)mv_seq,reset,fresh_mv,jitter_used);
@@ -500,19 +545,20 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
            existing->core_batch&&existing->core_batch->list==cl&&azpv_can_append(existing->core_batch->life,existing->core_batch->recording,recording)){
             group=i;break;
         }
+        preview_gap_note(resolve,sr_epoch,recording,"group_exists",0);
         goto done;
     }
     if(group!=AZPV_TOTAL){ /* pre-reserved direct output */ }
     else if(wanted&&azpv_count<azpv_capture_group_limit()&&!azpv_done)group=azpv_count++;
     else if(live)for(unsigned i=AZPV_GROUPS;i<AZPV_TOTAL;++i)if(!azpv_groups[i].resolve){group=i;break;}
     if(dlss_sr_play_mode()&&live)++azpv_play_attempts;
-    if(group==AZPV_TOTAL){if(live){if(dlss_sr_play_mode()){++azpv_play_busy;dlss_sr_play_miss();}log_msg("VISIBLE SKIP resolve=%llu stage=producer reason=slot_busy",resolve);}goto done;}
+    if(group==AZPV_TOTAL){preview_gap_note(resolve,sr_epoch,recording,"slot_busy",0);if(live){if(dlss_sr_play_mode()){++azpv_play_busy;dlss_sr_play_miss();}log_msg("VISIBLE SKIP resolve=%llu stage=producer reason=slot_busy",resolve);}goto done;}
     int capture=group<AZPV_GROUPS;
     AzpvGroup *g=&azpv_groups[group];g->resolve=resolve;g->sr_epoch=sr_epoch;g->visible.enabled=live;
     if(azpv_pool_enabled&&!capture)g->visible.reuse=&azpv_visible_cache[group];
     ID3D12Resource_AddRef(color);g->scene=color;g->scene_id=scene_id;g->requested_mask=15u;
     AzpvBatch *batch=preview_batch(group,cl,recording);
-    if(!batch){log_msg("PREVIEW FAILED resolve=%llu reason=core_batch",resolve);goto done;}
+    if(!batch){preview_gap_note(resolve,sr_epoch,recording,"core_batch_failed",0);log_msg("PREVIEW FAILED resolve=%llu reason=core_batch",resolve);goto done;}
     log_msg("PREVIEW GROUP resolve=%llu reset=%d jitter=%d list=%p jitterX=%.7f jitterY=%.7f",resolve,reset,jitter_used,(void *)cl,(double)jx,(double)jy);
     if(sample_lineage)
         log_msg("SR INPUT_LINEAGE resolve=%llu recording=%llu epoch=%lu list=%p scene=%p sceneId=%llu depth=%p depthId=%llu motion=%p motionId=%llu srOutput=%p srOutputId=%llu freshMV=%d mvSeq=%llu nrLinkVerified=0 qpc=%lld",
@@ -541,6 +587,7 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
         g->sr_snapshot=out;++azpv_direct_recorded;
         if(azpv_direct_recorded<=8||azpv_direct_recorded%120==0)log_msg("SR DIRECT_OUTPUT resolve=%llu recording=%llu avoidedCopy=1 output=%p",resolve,recording,(void *)out);
     }else g->sr_snapshot=preview_sr_snapshot(cl,out,group);
+    preview_gap_note(resolve,sr_epoch,recording,g->sr_snapshot?"snapshot_recorded":"snapshot_failed",0);
     if(capture&&!batch->count)batch->life.state=PV_FAILED;
 done: ReleaseSRWLockExclusive(&azpv_lock);
 }
@@ -1000,6 +1047,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
         if(!routed&&!in_gap)gap_resolve=resolve;
         if(!routed&&!in_gap&&loss_rows<32u){
             ++loss_rows;
+            preview_gap_report(resolve,epoch,s->trace_recording_id);
             int logged=0;
             for(unsigned i=0;i<AZPV_TOTAL;++i){
                 AzpvGroup *g=&azpv_groups[i];if(!g->resolve||g->resolve!=resolve||g->sr_epoch!=dlss_owned_sr_epoch())continue;

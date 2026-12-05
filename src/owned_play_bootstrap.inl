@@ -36,6 +36,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT force_720=GetPrivateProfileIntW(L"Play",L"AllowUnsupported720",0,ini);
     UINT ui_trace=GetPrivateProfileIntW(L"Play",L"UITrace",0,ini);
     UINT nr_chain=GetPrivateProfileIntW(L"Play",L"NRChainTrace",0,ini);
+    UINT sr_gap_trace=GetPrivateProfileIntW(L"Play",L"SRGapTrace",0,ini);
     UINT pacing_trace=GetPrivateProfileIntW(L"Play",L"DisplayPacingTrace",0,ini);
     UINT output_width=GetPrivateProfileIntW(L"Play",L"OutputWidth",3840,ini);
     UINT output_height=GetPrivateProfileIntW(L"Play",L"OutputHeight",1600,ini);
@@ -198,6 +199,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_NATIVE_UI_REPLAY",ui_allowed?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_ROOT_ARGUMENT_RESTORE",root_restore&&selected==AZP_MANAGED_FG&&!fg_start&&hdr?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_NR_CHAIN_TRACE",nr_chain?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_SR_GAP_TRACE",sr_gap_trace==1?L"1":L"0");
     if(native_ui)log_msg("UI NATIVE_CONFIG requested=%u enabled=%d suffixOnly=1 legacyFallback=1",native_ui,ui_allowed);
     SetEnvironmentVariableW(L"FH2_POSTFX_AREA_DOWNSAMPLE",area_down?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_SHADER_DISASM",shader_disasm?L"1":L"0");

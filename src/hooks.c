@@ -1310,17 +1310,21 @@ static void azprod_edge(ListState *s,ID3D12GraphicsCommandList *cl,enum AzprodRe
     static volatile LONG prior=-1,reports;
     LONG old=InterlockedExchange(&prior,(LONG)why);
     mt_result(why==AZPROD_OK?1:(why==AZPROD_NO_FRESH_MV||why==AZPROD_MV_RECORDING)?2:(why==AZPROD_USER_OFF||why==AZPROD_USER_TRANSITION)?3:0,cl,s);
-    if(old==(LONG)why||InterlockedIncrement(&reports)>128)return;
+    int report=old!=(LONG)why&&InterlockedIncrement(&reports)<=128;
+    if(!report&&!azpv_gap_trace)return;
     AcquireSRWLockShared(&azt_lock);
     unsigned long long next=azt_frame+1,gen=azt_generation;
     ReleaseSRWLockShared(&azt_lock);
+    unsigned long epoch=dlss_owned_sr_epoch();
+    preview_gap_note(next,epoch,s?s->trace_recording_id:0,reasons[why],1);
+    if(!report)return;
     log_msg("SR PRODUCER_EDGE nextResolve=%llu reason=%s prior=%ld recording=%llu traceGeneration=%llu list=%p pso=%p mvSeq=%lld consumedMvSeq=%lld nativeMvDraws=%lld replayAttempts=%lld color=%p depth=%p mv=%p rtvCount=%u dsv=%d vpCount=%u srEpoch=%lu qpc=%lld",
         next,reasons[why],(long)old,s?s->trace_recording_id:0,gen,(void *)cl,s?(void *)s->pso:NULL,
         (long long)seq,(long long)consumed,
         (long long)InterlockedCompareExchange64(&azprod_mv_draws,0,0),
         (long long)InterlockedCompareExchange64(&azprod_mv_attempts,0,0),
         (void *)scene_color,(void *)scene_depth,(void *)mv_tex,
-        s?s->num_rtv:0,s?s->has_dsv:0,s?s->num_vp:0,dlss_owned_sr_epoch(),azvis_qpc());
+        s?s->num_rtv:0,s?s->has_dsv:0,s?s->num_vp:0,epoch,azvis_qpc());
 }
 static BOOL note_scene_resources(ListState *s,ID3D12GraphicsCommandList *cl) {
     const GameProfile *profile = game_profile_active();
