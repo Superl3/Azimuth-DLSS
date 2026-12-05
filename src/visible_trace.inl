@@ -37,6 +37,7 @@ static int visible_work_detail_enabled(void){return !azsl_owned_play_compact&&!d
    Record the actual method and identities only in the short watched
    tail, never infer shader access from a bound descriptor. */
 static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const char *method,ID3D12Resource *dst,ID3D12Resource *src,UINT a,UINT b,UINT c,UINT d){
+    aznur_note_work(s);
     if(!azvis_observing()||!s)return;
     ++s->trace_work_seq;
     if(azn_output_trace_requested)azno_work(s,method,dst);
@@ -78,6 +79,12 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
     if(s->trace_watch_count==64)log_msg("VISIBLE WORK_LIMIT resolve=%llu recording=%llu",s->trace_watch_resolve,s->trace_recording_id);
 }
 static void visible_work_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UINT n,const D3D12_RESOURCE_BARRIER *b){
+    if(azvis_native_ui&&b)for(UINT i=0;i<n;++i)
+        if(b[i].Type!=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION||
+           b[i].Flags!=D3D12_RESOURCE_BARRIER_FLAG_NONE||
+           b[i].Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES){
+            aznur_note_work(NULL);break;
+        }
     if(!s||!s->trace_watch_active||!b)return;
     for(UINT i=0;i<n;++i){
         const D3D12_RESOURCE_BARRIER *x=&b[i];

@@ -54,6 +54,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT direct_output_reuse=GetPrivateProfileIntW(L"Quality",L"DirectOutputReuse",1,ini);
     UINT hud_fast=GetPrivateProfileIntW(L"Quality",L"HUDDeltaFastPath",0,ini);
     UINT hud_fp16=GetPrivateProfileIntW(L"Quality",L"HUDPrecomputeFP16",0,ini);
+    UINT native_ui=GetPrivateProfileIntW(L"Quality",L"NativeUIReplay",0,ini);
     UINT area_down=GetPrivateProfileIntW(L"Quality",L"PostFXAreaDownsample",0,ini);
     UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
@@ -146,6 +147,9 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     log_msg("SR LIFETIME_OPTIONS producerGPUWait=%u fenceReuse=%u snapshotReuse=%u hdrHeapReuse=%u directOutputReuse=%u freezeTrace=%u",producer_wait,fence_reuse,snapshot_reuse,hdr_heap_reuse,direct_output_reuse,freeze_trace);
     SetEnvironmentVariableW(L"FH2_HUD_DELTA_FAST_PATH",hud_fast?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_HUD_PRECOMPUTE_FP16",hud_fp16?L"1":L"0");
+    int ui_allowed=native_ui==1&&selected==AZP_MANAGED_FG&&hdr&&!fg_start&&lean_hdr&&!postfx;
+    SetEnvironmentVariableW(L"FH2_NATIVE_UI_REPLAY",ui_allowed?L"1":L"0");
+    if(native_ui)log_msg("UI NATIVE_CONFIG requested=%u enabled=%d suffixOnly=1 legacyFallback=1",native_ui,ui_allowed);
     SetEnvironmentVariableW(L"FH2_POSTFX_AREA_DOWNSAMPLE",area_down?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_SHADER_DISASM",shader_disasm?L"1":L"0");
     log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);

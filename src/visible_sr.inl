@@ -3,11 +3,32 @@
    The scene is full-resolution except where native HUD composition is
    retained. No guessed alpha, no game heap writes, no Present takeover. */
 #include "visible_merge_shader.h"
+#include "native_ui_policy.h"
+#include "native_ui_shader.h"
 #define AZVIS_PSO_MAX 8
 #include "preview_batch_policy.h"
 #include "hdr_replay_policy.h"
 static unsigned azvis_ms=10000u;
-static int azvis_owned_session,azvis_lean_hdr,azvis_hud_precompute,azvis_hud_fast_path;
+static int azvis_owned_session,azvis_lean_hdr,azvis_hud_precompute,azvis_hud_fast_path,azvis_native_ui;
+static volatile LONG64 aznur_serial;
+/* Every observed native work event advances the opt-in serial; no extra
+   tracking or atomics on the normal path. */
+static void aznur_note_work(ListState *s){
+    if(azvis_native_ui){
+        uint64_t serial=(uint64_t)InterlockedIncrement64(&aznur_serial);
+        if(s)s->ui_work_serial=serial;
+    }
+}
+static uint64_t aznur_current_serial(void){return (uint64_t)InterlockedCompareExchange64(&aznur_serial,0,0);}
+typedef struct {
+    AznurTail tail;
+    uint64_t composite_serial;
+    int sealed,prefix_ready,applied;
+    ID3D12Resource *prefix,*black,*white,*composed;
+    ID3D12DescriptorHeap *rtv;
+} AznurFrame;
+static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *,ID3D12PipelineState *);
+
 /* Startup-only: PSO RTV, pooled resource and SRV must use the same format.
    Never mutate this while recordings/resources can be live. */
 static DXGI_FORMAT azvis_hud_overlay_format=DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -15,11 +36,12 @@ static DXGI_FORMAT azvis_hud_overlay_format=DXGI_FORMAT_R32G32B32A32_FLOAT;
 static int azvis_enabled,azvis_marker,azvis_hdr,azvis_hdr_live,azvis_hud_delta,azvis_fg_probe;
 static volatile LONG azvis_chain_changed;
 static SRWLOCK azvis_pso_lock=SRWLOCK_INIT;
-static struct {ID3D12PipelineState *original,*merge,*scene,*direct,*hud_estimate,*hud_merge;} azvis_psos[AZVIS_PSO_MAX];
+static struct {ID3D12PipelineState *original,*merge,*scene,*direct,*hud_estimate,*hud_merge,*ui_combine;} azvis_psos[AZVIS_PSO_MAX];
 static unsigned azvis_pso_count;
 static AzrpDeferred *azvis_pending[AZVIS_PSO_MAX];
 typedef struct {
     AzrpSurface sr;
+    AznurFrame ui;
     ID3D12Resource *layers,*merged,*hdr_scene,*hud_overlay;
     ID3D12DescriptorHeap *rtv;
 } AzvisReuse;
@@ -30,6 +52,7 @@ typedef struct {
     ID3D12GraphicsCommandList *list;
     unsigned long long recording,composite_work;
     uintptr_t target_id;
+    AznurFrame ui;
     AzrpSurface sr_surface;
     ID3D12Resource *layers,*merged,*probe_final,*hdr_scene,*fg_hudless,*hud_overlay;
     ID3D12DescriptorHeap *rtv,*heap;
@@ -72,6 +95,9 @@ static void visible_init(void){
         azvis_ms=owned_play?azvis_owned_play_duration_ms(seconds):azvis_duration_ms(seconds);
     if(requested)log_msg("VISIBLE CONFIG enabled=%d durationMs=%u mode=native_hud_region_retention sdr=%d hdr=%d hdrLive=%d presentVerified=0 swapchainRefs=0",azvis_enabled,azvis_ms,!azvis_hdr,azvis_hdr,azvis_hdr_live);
     if(azvis_owned_session)log_msg("VISIBLE OWNED_SESSION_CONFIG duration=process capture=0");
+    azvis_native_ui=azvis_owned_session&&azvis_hdr_live&&azvis_hud_delta&&azvis_lean_hdr&&
+        azsl_d61_env(L"FH2_NATIVE_UI_REPLAY");
+    if(azvis_native_ui)log_msg("UI NATIVE_REPLAY_CONFIG outputResolution=1 suffixOnly=1 originalShaders=1 dualBackground=1 experimental=1");
     n=GetEnvironmentVariableA("AZIMUTH_DEBUG_FG_INPUT",b,sizeof(b));
     azvis_fg_probe=azvis_enabled&&!azp_native_sr()&&!dlss_sr_play_mode()&&n==1&&b[0]=='1';
     if(azvis_fg_probe)log_msg("FG INPUT_CONFIG groups=2 captureOnly=1 nativePresentUnchanged=1");
@@ -92,9 +118,17 @@ static void visible_cache_retired(AzvisFrame *v,AzvisReuse *p){
     AZVIS_CACHE(p->hdr_scene,v->hdr_scene);
     AZVIS_CACHE(p->hud_overlay,v->hud_overlay);
     AZVIS_CACHE(p->rtv,v->rtv);
+    if(v->ui.prefix_ready&&v->ui.black&&v->ui.white&&v->ui.rtv&&!p->ui.prefix){
+        p->ui=v->ui;memset(&v->ui,0,sizeof(v->ui));
+    }
 #undef AZVIS_CACHE
 }
 static void visible_release(AzvisFrame *v){
+    if(v->ui.rtv)ID3D12DescriptorHeap_Release(v->ui.rtv);
+    if(v->ui.prefix)ID3D12Resource_Release(v->ui.prefix);
+    if(v->ui.black)ID3D12Resource_Release(v->ui.black);
+    if(v->ui.white)ID3D12Resource_Release(v->ui.white);
+    if(v->ui.composed)ID3D12Resource_Release(v->ui.composed);
     if(v->heap)ID3D12DescriptorHeap_Release(v->heap);
     if(v->rtv)ID3D12DescriptorHeap_Release(v->rtv);
     if(v->probe_final)ID3D12Resource_Release(v->probe_final);
@@ -132,6 +166,7 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
             (int)ds->BackFace.StencilFailOp,(int)ds->BackFace.StencilDepthFailOp,(int)ds->BackFace.StencilPassOp,(int)ds->BackFace.StencilFunc,
             (int)d->DSVFormat,d->SampleDesc.Count,d->InputLayout.NumElements);
     }
+    if(azvis_native_ui)aznur_native_pso(d,pso);
     int pair=azvis_final_pair(d);
     if(pair!=(azvis_hdr?2:1))return;
     const D3D12_RENDER_TARGET_BLEND_DESC *b=&d->BlendState.RenderTarget[0];
@@ -179,6 +214,19 @@ static void visible_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipeli
     ID3D12PipelineState_AddRef(pso);unsigned i=azvis_pso_count++;
     azvis_psos[i].original=pso;azvis_psos[i].merge=variants[0];azvis_psos[i].scene=variants[1];azvis_psos[i].direct=variants[2];
     azvis_psos[i].hud_estimate=variants[3];azvis_psos[i].hud_merge=variants[4];
+    if(azvis_native_ui&&pair==2&&variants[2]){
+        ID3DBlob *code=compile(aznur_combine_hlsl,"main","ps_5_0");
+        if(code){
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc=*d;
+            desc.PS.pShaderBytecode=ID3D10Blob_GetBufferPointer(code);
+            desc.PS.BytecodeLength=ID3D10Blob_GetBufferSize(code);
+            desc.CachedPSO.pCachedBlob=NULL;desc.CachedPSO.CachedBlobSizeInBytes=0;
+            HRESULT hr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&azvis_psos[i].ui_combine);
+            if(FAILED(hr)&&azvis_psos[i].ui_combine){ID3D12PipelineState_Release(azvis_psos[i].ui_combine);azvis_psos[i].ui_combine=NULL;}
+            ID3D10Blob_Release(code);
+        }
+        log_msg("UI NATIVE_FINAL_PSO ready=%d",azvis_psos[i].ui_combine!=NULL);
+    }
     if(passes>=3)log_msg("SR LEAN_HDR_PSO original=%p ready=%d",(void *)pso,variants[2]!=NULL);
     if(passes==5)log_msg("SR HUD_PRECOMPUTE_PSO original=%p ready=%d",(void *)pso,variants[3]&&variants[4]);
     log_msg("VISIBLE PSO READY original=%p merge=%p native_final_lut=1 hdr=%d sceneMerge=%p",(void *)pso,(void *)variants[0],pair==2,(void *)variants[1]);
@@ -263,6 +311,11 @@ static void visible_composite(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListSt
         hooks_transition(cl,v->layers,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     } /* HDR snapshots the current t0/t2 at the final draw instead. */
     v->composite_ready=1;v->composite_work=s->trace_work_seq;
+    if(azvis_native_ui&&v->ui.prefix_ready&&
+       aznur_contiguous(&v->ui.tail,s->trace_work_seq,s->ui_work_serial)&&
+       s->ui_work_serial==aznur_current_serial()){
+        v->ui.sealed=1;v->ui.composite_serial=s->ui_work_serial;
+    }
     log_msg("VISIBLE HUD_INPUT_READY resolve=%llu list=%p recording=%llu native=%p",resolve,(void *)cl,v->recording,(void *)native);
 }
 /* Resolve only the original final shader's three declared bindings:

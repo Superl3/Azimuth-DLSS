@@ -509,6 +509,8 @@ typedef struct {
     D3D12_GPU_VIRTUAL_ADDRESS trace_graphics_cbv[AZRB_TABLES];
     uint64_t trace_graphics_constant_words[AZRB_TABLES];
     unsigned long long trace_recording_id,trace_work_seq,trace_watch_resolve;
+    uint64_t ui_work_serial; /* experimental native UI only; value identity */
+    int ui_pass_known,ui_pass_active;
     unsigned long long mt_epoch,mt_bind_seq; long long mt_bind_qpc; unsigned mt_origin,mt_bind_kind;
     unsigned trace_watch_count;
     int trace_watch_active;
@@ -591,6 +593,7 @@ static const ViewEntry *view_find(SIZE_T handle) {
 #include "fg_trace.inl"
 static void(STDMETHODCALLTYPE *real_ResolveQueryData)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT,UINT,ID3D12Resource *,UINT64);
 static void(STDMETHODCALLTYPE *real_EndQuery)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT);
+static void(STDMETHODCALLTYPE *real_ClearRenderTargetView)(ID3D12GraphicsCommandList *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const D3D12_RECT *);
 #include "debug_trace.inl"
 #include "sr_route_hooks.inl"
 #include "fh2_motion_trace.inl"
@@ -648,6 +651,41 @@ static void apply_viewports(ID3D12GraphicsCommandList *cl, ListState *s) {
     }
 }
 
+static void(STDMETHODCALLTYPE *real_ui_BeginRenderPass)(ID3D12GraphicsCommandList4 *,UINT,const D3D12_RENDER_PASS_RENDER_TARGET_DESC *,const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *,D3D12_RENDER_PASS_FLAGS);
+static void(STDMETHODCALLTYPE *real_ui_EndRenderPass)(ID3D12GraphicsCommandList4 *);
+static SRWLOCK ui_pass_hook_lock=SRWLOCK_INIT;
+static void STDMETHODCALLTYPE hook_ui_BeginRenderPass(ID3D12GraphicsCommandList4 *cl,UINT n,const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rt,const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *ds,D3D12_RENDER_PASS_FLAGS flags){
+    ListState *s=state_for((ID3D12GraphicsCommandList *)cl);
+    if(s)s->ui_pass_active=1;
+    aznur_note_work(NULL);
+    real_ui_BeginRenderPass(cl,n,rt,ds,flags);
+}
+static void STDMETHODCALLTYPE hook_ui_EndRenderPass(ID3D12GraphicsCommandList4 *cl){
+    real_ui_EndRenderPass(cl);
+    ListState *s=state_for((ID3D12GraphicsCommandList *)cl);
+    if(s)s->ui_pass_active=0;
+    aznur_note_work(NULL);
+}
+static int ui_pass_coverage(ID3D12GraphicsCommandList *cl){
+    if(!azvis_native_ui)return 0;
+    ID3D12GraphicsCommandList4 *v=NULL;
+    HRESULT hr=IUnknown_QueryInterface((IUnknown *)cl,&IID_ID3D12GraphicsCommandList4,(void **)&v);
+    if(hr==E_NOINTERFACE)return 1;
+    if(FAILED(hr)||!v)return 0;
+    int ok=0;
+    if((void *)v==(void *)cl){
+        AcquireSRWLockExclusive(&ui_pass_hook_lock);
+        void **begin=VT_SLOT(v,ID3D12GraphicsCommandList4Vtbl,BeginRenderPass),**end=VT_SLOT(v,ID3D12GraphicsCommandList4Vtbl,EndRenderPass);
+        if((!real_ui_BeginRenderPass||*begin==(void *)real_ui_BeginRenderPass||*begin==(void *)hook_ui_BeginRenderPass)&&
+           (!real_ui_EndRenderPass||*end==(void *)real_ui_EndRenderPass||*end==(void *)hook_ui_EndRenderPass)){
+            patch_slot(begin,(void *)hook_ui_BeginRenderPass,(void **)&real_ui_BeginRenderPass);
+            patch_slot(end,(void *)hook_ui_EndRenderPass,(void **)&real_ui_EndRenderPass);
+            ok=*begin==(void *)hook_ui_BeginRenderPass&&*end==(void *)hook_ui_EndRenderPass&&real_ui_BeginRenderPass&&real_ui_EndRenderPass;
+        }
+        ReleaseSRWLockExclusive(&ui_pass_hook_lock);
+    }
+    v->lpVtbl->Release(v);return ok;
+}
 static HRESULT STDMETHODCALLTYPE hook_Reset(ID3D12GraphicsCommandList *cl, ID3D12CommandAllocator *a,
                                             ID3D12PipelineState *pso) {
     AzftEntry *outer=azft_begin(AZFT_RESET_HOOK,a,cl,NULL,0,0,0,0);
@@ -664,6 +702,7 @@ static HRESULT STDMETHODCALLTYPE hook_Reset(ID3D12GraphicsCommandList *cl, ID3D1
         if(s){
             memset((char *)s + sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
             s->pso=pso;s->direct_recording=cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT;s->trace_bindings_known=1;s->mt_epoch=epoch;s->mt_origin=2;
+            if(s->direct_recording)s->ui_pass_known=ui_pass_coverage(cl);
             if(epoch){s->mt_bind_kind=2;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();}
         }
         preview_reset(cl);
@@ -816,6 +855,7 @@ static void STDMETHODCALLTYPE hook_SetGraphicsRoot32BitConstants(ID3D12GraphicsC
     real_SetGraphicsRoot32BitConstants(cl,index,count,data,offset);
 }
 static void STDMETHODCALLTYPE hook_ClearState(ID3D12GraphicsCommandList *cl,ID3D12PipelineState *pso){
+    aznur_note_work(NULL);
     real_ClearState(cl,pso);
     ListState *s=state_for(cl);
     if(s){
@@ -1495,6 +1535,7 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
 static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, UINT vc, UINT ic, UINT sv, UINT si) {
     ListState *s = state_for(cl);
     if(!s||s->list!=cl||!s->direct_recording){
+        aznur_note_work(NULL);
         mt_draw(11,cl,s,ROLE_NONE,0,vc,ic,NULL);
         /* S hazard tracking is required even when C copy-lineage is disabled. */
         sr_trace_write(cl,NULL);
@@ -1503,7 +1544,7 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     ID3D12PipelineState *variant = NULL;
     int role = pso_lookup(s->pso, &variant);
     if(role!=ROLE_NONE&&cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT){
-        mt_draw(11,cl,s,ROLE_NONE,0,vc,ic,NULL);real_DrawInstanced(cl,vc,ic,sv,si);return;
+        aznur_note_work(NULL);mt_draw(11,cl,s,ROLE_NONE,0,vc,ic,NULL);real_DrawInstanced(cl,vc,ic,sv,si);return;
     }
     if(role!=ROLE_RESOLVE)mt_draw(1,cl,s,role,variant!=NULL,vc,ic,NULL);
     visible_count_work(cl,s,"DrawInstanced",NULL,NULL,vc,ic,sv,si);
@@ -1531,6 +1572,7 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
         visible_trace_draw(cl,s,vc,ic,0,sv,0,si);
         preview_after_draw(cl,s,1,pending);return;
     }
+    if(role==ROLE_NONE)preview_native_ui_draw(cl,s,vc,ic,0,sv,0,si);
     real_DrawInstanced(cl, vc, ic, sv, si);
     if(role==ROLE_NONE){
         visible_trace_draw(cl,s,vc,ic,0,sv,0,si);
@@ -1543,6 +1585,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
                                                         INT base_vertex, UINT start_instance) {
     ListState *s = state_for(cl);
     if(!s||s->list!=cl||!s->direct_recording){
+        aznur_note_work(NULL);
         mt_draw(12,cl,s,ROLE_NONE,0,index_count,instance_count,NULL);
         /* S hazard tracking is required even when C copy-lineage is disabled. */
         sr_trace_write(cl,NULL);
@@ -1551,7 +1594,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     ID3D12PipelineState *variant = NULL;
     int role = pso_lookup(s->pso, &variant);
     if(role!=ROLE_NONE&&cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT){
-        mt_draw(12,cl,s,ROLE_NONE,0,index_count,instance_count,NULL);real_DrawIndexedInstanced(cl,index_count,instance_count,start_index,base_vertex,start_instance);return;
+        aznur_note_work(NULL);mt_draw(12,cl,s,ROLE_NONE,0,index_count,instance_count,NULL);real_DrawIndexedInstanced(cl,index_count,instance_count,start_index,base_vertex,start_instance);return;
     }
     if(role!=ROLE_RESOLVE)mt_draw(2,cl,s,role,variant!=NULL,index_count,instance_count,NULL);
     visible_count_work(cl,s,"DrawIndexedInstanced",NULL,NULL,index_count,instance_count,start_index,(UINT)base_vertex);
@@ -1577,6 +1620,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     }
     fg_trace_draw(cl,s,index_count,instance_count,role,1);
     if (sr_trace_draw(cl,s,index_count,instance_count,role,start_index==0 && base_vertex==0 && start_instance==0,azperf_compact_owned())) return;
+    if(role==ROLE_NONE)preview_native_ui_draw(cl,s,index_count,instance_count,1,start_index,base_vertex,start_instance);
     real_DrawIndexedInstanced(cl, index_count, instance_count, start_index, base_vertex, start_instance);
     if(role==ROLE_NONE)visible_trace_draw(cl,s,index_count,instance_count,1,start_index,base_vertex,start_instance);
 }
@@ -1627,6 +1671,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateCommandList(ID3D12Device *dev, UINT 
             if (s) {
                 memset((char *)s + sizeof(s->list),0,sizeof(*s)-sizeof(s->list));
                 s->pso = pso;s->trace_bindings_known=1;s->direct_recording=type==D3D12_COMMAND_LIST_TYPE_DIRECT;
+                if(s->direct_recording)s->ui_pass_known=ui_pass_coverage(cl);
                 if(mt_enabled()){s->mt_epoch=(unsigned long long)InterlockedIncrement64(&mt_epoch_serial);s->mt_origin=1;s->mt_bind_kind=1;s->mt_bind_seq=1;s->mt_bind_qpc=azvis_qpc();mt_lifecycle(8,cl,s,pso,s->mt_epoch);}
             }
             ID3D12GraphicsCommandList_Release(cl);
