@@ -56,4 +56,53 @@ static inline int azres_frame_matches(AzOwnedResolution p,AzSRSize request,AzSRS
     return azres_chain_input(p,request)&&azsr_equal(request,actual);
 }
 static inline int azres_fg_allowed(AzOwnedResolution p){return azres_request_valid(p)&&!azres_sr_only(p);}
+/* Startup quality request. A non-default quality is allowed only in the
+   SR-only experiment. Preserve the existing explicit 720p Performance mode
+   and the 1080p Quality/FG contract. Return NULL on incompatible requests. */
+static inline const char *azres_quality_request(AzOwnedResolution p,const char *request){
+    if(!request||!azres_request_valid(p))return NULL;
+    const char *fallback=azres_sr_only(p)?
+        (!p.automatic&&p.allow_720?"performance":"auto"):"quality";
+    if(!strcmp(request,"default"))return fallback;
+    if(!azres_sr_only(p))return !strcmp(request,"quality")?"quality":NULL;
+    if(p.allow_720){
+        /* Automatic profiles with the narrow 720 exception retain auto,
+           and exact explicit 720 retains Performance. No ambiguous override. */
+        return !strcmp(request,fallback)?fallback:NULL;
+    }
+    if(!strcmp(request,"auto"))return "auto";
+    if(!strcmp(request,"quality"))return "quality";
+    if(!strcmp(request,"balanced"))return "balanced";
+    if(!strcmp(request,"performance"))return "performance";
+    if(!strcmp(request,"ultraperformance"))return "ultraperformance";
+    return NULL;
+}
+typedef enum {AZRES_CHAIN_OK,AZRES_CHAIN_ARGUMENT,AZRES_CHAIN_GEOMETRY,AZRES_CHAIN_BUFFER_COUNT,
+    AZRES_CHAIN_FORMAT,AZRES_CHAIN_SWAP_EFFECT,AZRES_CHAIN_SAMPLE,AZRES_CHAIN_FULLSCREEN} AzresChainGate;
+/* Value-only shared creation contract. Caller supplies actual DXGI
+   facts; no output qualification or SR readiness is implied. */
+static inline AzresChainGate azres_chain_gate(int arguments,int geometry,unsigned buffers,int rgb10,
+                                              int flip_discard,unsigned samples,unsigned sample_quality,int windowed){
+    if(!arguments)return AZRES_CHAIN_ARGUMENT;
+    if(!geometry)return AZRES_CHAIN_GEOMETRY;
+    if(buffers!=3)return AZRES_CHAIN_BUFFER_COUNT;
+    if(!rgb10)return AZRES_CHAIN_FORMAT;
+    if(!flip_discard)return AZRES_CHAIN_SWAP_EFFECT;
+    if(samples!=1||sample_quality)return AZRES_CHAIN_SAMPLE;
+    if(!windowed)return AZRES_CHAIN_FULLSCREEN;
+    return AZRES_CHAIN_OK;
+}
+static inline const char *azres_chain_reason(AzresChainGate g){
+    switch(g){
+    case AZRES_CHAIN_OK:return "ok";
+    case AZRES_CHAIN_ARGUMENT:return "arguments";
+    case AZRES_CHAIN_GEOMETRY:return "render_dimensions";
+    case AZRES_CHAIN_BUFFER_COUNT:return "buffer_count";
+    case AZRES_CHAIN_FORMAT:return "format";
+    case AZRES_CHAIN_SWAP_EFFECT:return "swap_effect";
+    case AZRES_CHAIN_SAMPLE:return "sample";
+    case AZRES_CHAIN_FULLSCREEN:return "initial_fullscreen";
+    default:return "unknown";
+    }
+}
 #endif

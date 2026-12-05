@@ -112,12 +112,21 @@ static void azsl_note_gameplay_ready(void){
 static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,const DXGI_SWAP_CHAIN_DESC1 *desc,
                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen,IDXGIOutput *output,IDXGISwapChain1 **chain,HRESULT *result){
     if(!azp_managed_allowed(azp_mode))return 0;
-    if(!desc||!queue||!hwnd||!chain||
-       (azp_mode==AZP_MANAGED_FG?!azres_chain_input(azp_resolution,(AzSRSize){desc->Width,desc->Height}):
-         (desc->Width!=2592||desc->Height!=1080))||desc->BufferCount!=3||
-       desc->Format!=DXGI_FORMAT_R10G10B10A2_UNORM||desc->SwapEffect!=DXGI_SWAP_EFFECT_FLIP_DISCARD||
-       desc->SampleDesc.Count!=1||desc->SampleDesc.Quality||
-       (fullscreen&&!fullscreen->Windowed))return 0;
+    AzresChainGate gate=azres_chain_gate(desc&&queue&&hwnd&&chain,
+        desc&&(azp_mode==AZP_MANAGED_FG?azres_chain_input(azp_resolution,(AzSRSize){desc->Width,desc->Height}):
+            desc->Width==2592&&desc->Height==1080),
+        desc?desc->BufferCount:0,desc&&desc->Format==DXGI_FORMAT_R10G10B10A2_UNORM,
+        desc&&desc->SwapEffect==DXGI_SWAP_EFFECT_FLIP_DISCARD,desc?desc->SampleDesc.Count:0,
+        desc?desc->SampleDesc.Quality:0,!fullscreen||fullscreen->Windowed);
+    if(gate!=AZRES_CHAIN_OK){
+        static volatile LONG rejects;
+        if(InterlockedIncrement(&rejects)<=12)
+            log_msg("SR CHAIN_REQUEST_REJECT reason=%s actual=%ux%u expected=%ux%u output=%ux%u buffers=%u format=%u flags=%u windowed=%d nativeFallback=1",
+                azres_chain_reason(gate),desc?desc->Width:0,desc?desc->Height:0,azp_resolution.render.w,azp_resolution.render.h,
+                azp_resolution.output.w,azp_resolution.output.h,desc?desc->BufferCount:0,desc?(unsigned)desc->Format:0,desc?desc->Flags:0,
+                !fullscreen||fullscreen->Windowed);
+        return 0;
+    }
     wchar_t path[1024];DWORD n=GetEnvironmentVariableW(L"FH2_STREAMLINE_CHAIN_PROBE",path,ARRAYSIZE(path));
     if(!n||n>=ARRAYSIZE(path)||InterlockedCompareExchange(&azsl_selected,1,0)!=0)return 0;
     HMODULE m=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);

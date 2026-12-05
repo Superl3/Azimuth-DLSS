@@ -1786,6 +1786,9 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
                                                              IDXGIOutput *out, IDXGISwapChain1 **sc) {
     if(azsl_in_factory)return real_CreateSwapChainForHwnd(f,device,hwnd,desc,fs,out,sc);
     uint64_t attempt=visible_create_begin(hwnd,device,desc,fs);
+    if(desc&&azlat_requested())log_msg("DXGI PACING_REQUEST attempt=%llu hwnd=%p flags=%u appWaitableFlag=%d buffers=%u size=%ux%u windowed=%d qpc=%lld",
+        (unsigned long long)attempt,(void *)hwnd,desc->Flags,(desc->Flags&DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)!=0,
+        desc->BufferCount,desc->Width,desc->Height,!fs||fs->Windowed,azvis_qpc());
     HRESULT hr;
     AzftEntry *create_call=azft_begin(AZFT_SWAPCHAIN_CREATE,device,NULL,NULL,0,0,0,attempt);
     if(!azsl_chain_probe(f,device,hwnd,desc,fs,out,sc,&hr))hr=real_CreateSwapChainForHwnd(f,device,hwnd,desc,fs,out,sc);
@@ -1803,7 +1806,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
         azdx_install(*sc,native_candidate);
         if(*sc==azsl_managed_chain&&azsl_native_chain){IDXGISwapChain1 *physical=NULL;
             if(azsl_native_chain(*sc,&physical)&&physical){
-                if(azp_sr_only)azp_physical_chain=physical;
+                if(azp_sr_only||azlat_requested())azp_physical_chain=physical;
                 azdx_install(physical,0);IDXGISwapChain1_Release(physical);
             }else if(azp_sr_only)dlss_sr_play_disable("physical_chain_hooks_unavailable");}
     }

@@ -23,6 +23,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT force_720=GetPrivateProfileIntW(L"Play",L"AllowUnsupported720",0,ini);
     UINT ui_trace=GetPrivateProfileIntW(L"Play",L"UITrace",0,ini);
     UINT nr_chain=GetPrivateProfileIntW(L"Play",L"NRChainTrace",0,ini);
+    UINT pacing_trace=GetPrivateProfileIntW(L"Play",L"DisplayPacingTrace",0,ini);
     UINT output_width=GetPrivateProfileIntW(L"Play",L"OutputWidth",3840,ini);
     UINT output_height=GetPrivateProfileIntW(L"Play",L"OutputHeight",1600,ini);
     wchar_t presentation[32];
@@ -62,7 +63,17 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
     AzOwnedResolution resolution={0};
     int valid_resolution=azres_from_ini(render_width,render_height,(AzSRSize){output_width,output_height},force_720,&resolution);
-    if(nr_chain>1||root_restore>1||native_ui>1||ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
+    wchar_t quality_ini[32]={0};
+    char quality_ascii[32]={0};
+    DWORD quality_n=GetPrivateProfileStringW(L"Quality",L"SRQuality",L"default",quality_ini,ARRAYSIZE(quality_ini),ini);
+    int quality_chars_ok=quality_n>0&&quality_n<ARRAYSIZE(quality_ini)-1;
+    if(quality_chars_ok)for(DWORD i=0;i<quality_n;++i){
+        if(quality_ini[i]>127||quality_ini[i]<32){quality_chars_ok=0;break;}
+        quality_ascii[i]=(char)quality_ini[i];
+    }
+    const char *quality=valid_resolution&&quality_chars_ok?azres_quality_request(resolution,quality_ascii):NULL;
+    if(!quality)log_msg("OWNED QUALITY_REJECT requested=%ls reason=invalid_or_incompatible_resolution_profile nativeFallback=1",quality_ini);
+    if(!quality||pacing_trace>1||nr_chain>1||root_restore>1||native_ui>1||ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
         SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
         SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile nativeFallback=1");return TRUE;
@@ -140,6 +151,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_REPLACE_NATIVE_POSTFX",postfx?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_GPU_TIMING",gpu_timing?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_FREEZE_TRACE",freeze_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_DISPLAY_PACING_TRACE",pacing_trace?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_PRODUCER_GPU_WAIT",producer_wait?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_PRODUCER_QUEUE_ORDER",producer_order?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_FENCE_REUSE",fence_reuse?L"1":L"0");
@@ -165,8 +177,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",render_size);
     wchar_t output_size[32];swprintf(output_size,ARRAYSIZE(output_size),L"%ux%u",output_width,output_height);
     SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",output_size);
-    SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",azp_sr_only?
-        (!resolution.automatic&&force_720?L"performance":L"auto"):L"quality");
+    SetEnvironmentVariableA("AZIMUTH_SR_QUALITY",quality);
+    log_msg("OWNED SR_QUALITY_CONFIG requested=%s selected=%s geometryOnly=1 runtimeRangeRequired=1",quality_ascii,quality);
     SetEnvironmentVariableW(L"FH2_OWNED_SR_ONLY",azp_sr_only?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_UI_TRACE",ui_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",force_720?L"1":L"0");
