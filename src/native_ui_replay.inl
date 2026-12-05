@@ -1,58 +1,179 @@
-/* Opt-in actual high-resolution UI suffix. No replay of depth/stencil
-   variants, no guessed roots or descriptors. Existing game draw still runs.
-   Private targets are owned by the exact preview recording/group. */
-#define AZNUR_PSOS 24u
+/* Opt-in actual high-resolution UI suffix. Native depth writes remain;
+   no depth-dependent color replay and no guessed root arguments. */
+#define AZNUR_PSOS 64u
+typedef struct {
+    ID3D12PipelineState *original,*variant;
+    ID3D12RootSignature *root;
+    unsigned pair,n;
+    int depth_independent;
+    AznurReq req[AZNUR_MAX_REQ];
+    AznurBinding binding[AZNUR_MAX_REQ];
+    const char *reject;
+} AznurPso;
 static SRWLOCK aznur_pso_lock=SRWLOCK_INIT;
-static struct {ID3D12PipelineState *original,*variant;int pair;} aznur_psos[AZNUR_PSOS];
+static AznurPso aznur_psos[AZNUR_PSOS];
 static unsigned aznur_pso_count;
+static volatile LONG aznur_registry_generation;
+enum {NUR_NO_VARIANT,NUR_RECORDING,NUR_SHAPE,NUR_ROOT,NUR_BINDING,NUR_TARGET,NUR_GROUP,
+      NUR_LINEAGE,NUR_BUDGET,NUR_ALLOC,NUR_SERIAL,NUR_RECORDED,NUR_GATE_COUNT};
+static const char *const aznur_gate_name[NUR_GATE_COUNT]={
+    "no_variant","recording_or_renderpass","viewport_or_state","root_schema","required_binding",
+    "target_state_or_lifetime","no_live_group","postfx_copy_or_recording","suffix_budget","allocation","work_serial","recorded"};
+static volatile LONG64 aznur_gate_counts[NUR_GATE_COUNT];
+static volatile LONG64 aznur_applied,aznur_retired,aznur_not_sealed;
+static void aznur_gate(unsigned gate,const ListState *s,const AznurPso *p,uint64_t resolve,unsigned req){
+    LONG64 n=InterlockedIncrement64(&aznur_gate_counts[gate]);
+    if(gate!=NUR_RECORDED&&(n<=4||(n%8192)==0))
+        log_msg("UI NATIVE_DRAW_GATE reason=%s count=%lld pair=%u pso=%p recording=%llu work=%llu resolve=%llu requirement=%u psoReject=%s",
+            aznur_gate_name[gate],(long long)n,p->pair,(void *)p->original,
+            s->trace_recording_id,s->trace_work_seq,resolve,req,p->reject?p->reject:"none");
+}
+static void aznur_stats(uint64_t resolve){
+    if(!azvis_native_ui)return;
+    for(unsigned i=0;i<NUR_GATE_COUNT;++i)
+        log_msg("UI NATIVE_GATE_COUNT gate=%s count=%lld resolve=%llu",aznur_gate_name[i],
+            (long long)InterlockedCompareExchange64(&aznur_gate_counts[i],0,0),resolve);
+    log_msg("UI NATIVE_COUNTS applied=%lld retired=%lld suffixUnsealed=%lld resolve=%llu displayVerified=0",
+        (long long)InterlockedCompareExchange64(&aznur_applied,0,0),
+        (long long)InterlockedCompareExchange64(&aznur_retired,0,0),
+        (long long)InterlockedCompareExchange64(&aznur_not_sealed,0,0),resolve);
+}
 static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12PipelineState *original){
     DWORD ps[4],vs[4];
     if(!azsd_hash(&d->PS,ps)||!azsd_hash(&d->VS,vs))return;
     int pair=aznur_pair((const uint32_t *)ps,(const uint32_t *)vs);
     if(!pair)return;
-    const D3D12_RENDER_TARGET_BLEND_DESC *b=&d->BlendState.RenderTarget[0];
-    if(!d->pRootSignature||d->NumRenderTargets!=1||d->RTVFormats[0]!=DXGI_FORMAT_R10G10B10A2_UNORM||
-       d->DSVFormat!=DXGI_FORMAT_UNKNOWN||d->DepthStencilState.DepthEnable||d->DepthStencilState.StencilEnable||
-       !b->BlendEnable||b->LogicOpEnable||b->SrcBlend!=D3D12_BLEND_ONE||b->DestBlend!=D3D12_BLEND_INV_SRC_ALPHA||
-       b->BlendOp!=D3D12_BLEND_OP_ADD||b->RenderTargetWriteMask!=D3D12_COLOR_WRITE_ENABLE_ALL||
-       d->BlendState.AlphaToCoverageEnable||d->SampleMask!=UINT_MAX||d->SampleDesc.Count!=1||d->SampleDesc.Quality||
-       d->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||d->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
-       d->StreamOutput.NumEntries||d->GS.BytecodeLength||d->HS.BytecodeLength||d->DS.BytecodeLength)return;
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT support={0};support.Format=DXGI_FORMAT_R16G16B16A16_UNORM;
-    const D3D12_FORMAT_SUPPORT1 need=D3D12_FORMAT_SUPPORT1_TEXTURE2D|D3D12_FORMAT_SUPPORT1_RENDER_TARGET|
-        D3D12_FORMAT_SUPPORT1_BLENDABLE|D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
-    if(FAILED(ID3D12Device_CheckFeatureSupport(g_device,D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support)))||
-       (support.Support1&need)!=need)return;
     AcquireSRWLockExclusive(&aznur_pso_lock);
     for(unsigned i=0;i<aznur_pso_count;++i)if(aznur_psos[i].original==original)goto done;
-    if(aznur_pso_count>=AZNUR_PSOS)goto done;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc=*d;
-    desc.RTVFormats[0]=support.Format;
-    /* Preserve native RGB blend. Alpha records source-over opacity,
-       rather than the native RGB10A2 alpha channel's unrelated semantics. */
-    desc.BlendState.RenderTarget[0].SrcBlendAlpha=D3D12_BLEND_ONE;
-    desc.BlendState.RenderTarget[0].DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;
-    desc.BlendState.RenderTarget[0].BlendOpAlpha=D3D12_BLEND_OP_ADD;
-    desc.CachedPSO.pCachedBlob=NULL;desc.CachedPSO.CachedBlobSizeInBytes=0;
-    ID3D12PipelineState *variant=NULL;
-    HRESULT hr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&variant);
-    if(SUCCEEDED(hr)&&variant){
-        ID3D12PipelineState_AddRef(original);unsigned i=aznur_pso_count++;
-        aznur_psos[i].original=original;aznur_psos[i].variant=variant;aznur_psos[i].pair=pair;
-        log_msg("UI NATIVE_PSO pair=%d ready=1 originalColorBlend=1 depth=0 stencil=0",pair);
-    }else{
-        if(variant)ID3D12PipelineState_Release(variant);
-        log_msg("UI NATIVE_PSO pair=%d ready=0 hr=%08lx",pair,(unsigned long)hr);
+    if(aznur_pso_count>=AZNUR_PSOS){log_msg("UI NATIVE_PSO_LIMIT capacity=%u",AZNUR_PSOS);goto done;}
+    AznurPso *p=&aznur_psos[aznur_pso_count++];
+    ID3D12PipelineState_AddRef(original);p->original=original;p->pair=(unsigned)pair;
+    p->root=d->pRootSignature;
+    const D3D12_RENDER_TARGET_BLEND_DESC *b=&d->BlendState.RenderTarget[0];
+    const D3D12_DEPTH_STENCIL_DESC *ds=&d->DepthStencilState;
+    p->depth_independent=aznur_depth_independent(ds->DepthEnable,ds->DepthFunc==D3D12_COMPARISON_FUNC_ALWAYS,ds->StencilEnable);
+    if(!d->pRootSignature||d->NumRenderTargets!=1||d->RTVFormats[0]!=DXGI_FORMAT_R10G10B10A2_UNORM)
+        p->reject="root_or_rtv";
+    else if(!p->depth_independent)p->reject="depth_or_stencil_dependent";
+    else if(!b->BlendEnable||b->LogicOpEnable||b->SrcBlend!=D3D12_BLEND_ONE||b->DestBlend!=D3D12_BLEND_INV_SRC_ALPHA||
+       b->BlendOp!=D3D12_BLEND_OP_ADD||b->RenderTargetWriteMask!=D3D12_COLOR_WRITE_ENABLE_ALL||
+       d->BlendState.AlphaToCoverageEnable)p->reject="color_blend";
+    else if(!aznur_single_sample(d->SampleDesc.Count,d->SampleDesc.Quality,d->SampleMask))p->reject="sample_mask_or_count";
+    else if(d->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||d->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
+       d->StreamOutput.NumEntries||d->GS.BytecodeLength||d->HS.BytecodeLength||d->DS.BytecodeLength)p->reject="raster_or_extra_stage";
+    else{
+        AzrpRootEvidence e={0};UINT size=sizeof(e);
+        if(FAILED(d->pRootSignature->lpVtbl->GetPrivateData(d->pRootSignature,&azrp_layout_key,&size,&e))||
+           size!=sizeof(e))p->reject="root_metadata_unavailable";
+        else{
+            p->n=aznur_requirements(pair,p->req);
+            for(unsigned i=0;i<p->n;++i)if(!aznur_resolve_binding(&p->req[i],e.row,e.rows,e.parameters,e.flags,e.overflow,&p->binding[i])){
+                p->reject="exact_shader_register_unmapped";
+                log_msg("UI NATIVE_PSO_SCHEMA_REJECT pair=%d requirement=%u stage=%u type=%u reg=%u",pair,i,p->req[i].stage,p->req[i].type,p->req[i].reg);break;
+            }
+        }
     }
+    HRESULT hr=E_INVALIDARG;
+    if(!p->reject){
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support={0};support.Format=DXGI_FORMAT_R16G16B16A16_UNORM;
+        const D3D12_FORMAT_SUPPORT1 need=D3D12_FORMAT_SUPPORT1_TEXTURE2D|D3D12_FORMAT_SUPPORT1_RENDER_TARGET|
+            D3D12_FORMAT_SUPPORT1_BLENDABLE|D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+        hr=ID3D12Device_CheckFeatureSupport(g_device,D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support));
+        if(FAILED(hr)||(support.Support1&need)!=need)p->reject="private_format_unsupported";
+        else{
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc=*d;
+            desc.RTVFormats[0]=support.Format;
+            /* No color depends on depth for this exact variant. The original
+               native draw is still issued with the original PSO and DSV. */
+            desc.DSVFormat=DXGI_FORMAT_UNKNOWN;
+            desc.DepthStencilState.DepthEnable=FALSE;
+            desc.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+            desc.DepthStencilState.StencilEnable=FALSE;
+            desc.BlendState.RenderTarget[0].SrcBlendAlpha=D3D12_BLEND_ONE;
+            desc.BlendState.RenderTarget[0].DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;
+            desc.BlendState.RenderTarget[0].BlendOpAlpha=D3D12_BLEND_OP_ADD;
+            desc.CachedPSO.pCachedBlob=NULL;desc.CachedPSO.CachedBlobSizeInBytes=0;
+            hr=real_CreateGraphicsPipelineState(g_device,&desc,&IID_ID3D12PipelineState,(void **)&p->variant);
+            if(FAILED(hr)||!p->variant){
+                if(p->variant)ID3D12PipelineState_Release(p->variant);
+                p->variant=NULL;p->reject="create_failed";
+            }
+        }
+    }
+    log_msg("UI NATIVE_PSO pair=%d pso=%p ready=%d reason=%s depth=%d depthFunc=%d depthWrite=%d stencil=%d dsvFmt=%d sampleMask=0x%08x topology=%d fill=%d gs=%llu hs=%llu ds=%llu hr=%08lx",
+        pair,(void *)original,p->variant!=NULL,p->reject?p->reject:"ok",ds->DepthEnable,ds->DepthFunc,ds->DepthWriteMask,ds->StencilEnable,
+        d->DSVFormat,d->SampleMask,d->PrimitiveTopologyType,d->RasterizerState.FillMode,
+        (unsigned long long)d->GS.BytecodeLength,(unsigned long long)d->HS.BytecodeLength,(unsigned long long)d->DS.BytecodeLength,(unsigned long)hr);
+    InterlockedIncrement(&aznur_registry_generation);
 done: ReleaseSRWLockExclusive(&aznur_pso_lock);
 }
-static ID3D12PipelineState *aznur_variant(ID3D12PipelineState *original,int *pair){
-    ID3D12PipelineState *variant=NULL;
+static const AznurPso *aznur_variant(ID3D12PipelineState *original){
+    static _Thread_local ID3D12PipelineState *last;
+    static _Thread_local const AznurPso *cached;
+    static _Thread_local LONG generation;
+    LONG current=InterlockedCompareExchange(&aznur_registry_generation,0,0);
+    if(last==original&&generation==current)return cached;
+    const AznurPso *p=NULL;
     AcquireSRWLockShared(&aznur_pso_lock);
-    for(unsigned i=0;i<aznur_pso_count;++i)if(aznur_psos[i].original==original){
-        variant=aznur_psos[i].variant;*pair=aznur_psos[i].pair;break;
+    for(unsigned i=0;i<aznur_pso_count;++i)if(aznur_psos[i].original==original){p=&aznur_psos[i];break;}
+    generation=InterlockedCompareExchange(&aznur_registry_generation,0,0);
+    last=original;cached=p;
+    ReleaseSRWLockShared(&aznur_pso_lock);return p;
+}
+/* Same native binding objects, no heap/table/root/IA changes and no deferred
+   read. Require exact typed slots and live SRV identities. CBV VA is the
+   native observed argument; do not read/map it or extend its lifetime.
+   Original native draw already uses these resources in this recording. */
+static int aznur_bindings(ListState *s,const AznurPso *p,const AztDesc *target,unsigned *bad){
+    *bad=UINT_MAX;
+    const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;
+    if(s->has_dsv&&(!dsv||!dsv->resource))return 0;
+    AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+    if(!root||p->root!=s->trace_graphics_rs||azt_incomplete)return 0;
+    uint64_t valid=azrp_valid_tables(s,root,s->trace_tables_mask,s->tables);
+    if(!azrp_restore_ok(s,root,s->trace_tables_mask,valid))return 0;
+    for(unsigned i=0;i<p->n;++i){
+        const AznurReq *q=&p->req[i];const AznurBinding *b=&p->binding[i];
+        *bad=i;
+        if(b->mode==AZRB_STATIC){if(q->type!=AZRB_SAMPLER)return 0;continue;}
+        if(b->root>=AZRB_TABLES)return 0;
+        uint64_t bit=azrb_bit(b->root);
+        if(b->mode==AZRB_DIRECT){
+            if(q->type!=AZRB_CBV||!(s->trace_graphics_cbv_mask&bit))return 0;
+        }else if(b->mode==AZRB_CONSTANT){
+            if(q->reg!=13||!(s->trace_graphics_constant_words[b->root]&1))return 0;
+        }else if(b->mode==AZRB_TABLE){
+            if(!(valid&bit))return 0;
+            if(q->type==AZRB_SAMPLER){
+                /* Check actual sampler slot bounds, not only table base. */
+                unsigned hits=0;
+                for(UINT h=0;h<s->num_heaps&&h<2;++h){
+                    AztHeap *heap=azt_heap_for_ptr(s->heaps[h]);uintptr_t cpu;
+                    if(heap&&heap->type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER&&
+                       azroute_descriptor_cpu(s->tables[b->root].ptr,heap->gpu,heap->cpu,heap->inc,heap->count,b->offset,&cpu))++hits;
+                }
+                if(hits!=1)return 0;
+            }else{
+                AzvisReg reg={b->root,b->offset,AZRB_TABLE};AztDesc *d=azhdr_table_desc(s,&reg);
+                if(!d||!d->shadow_valid||d->shadow_type!=q->type)return 0;
+                if(q->type==AZRB_CBV){
+                    if(!d->cbv_address||(d->cbv_address&255u)||d->cbv_bytes<q->min_bytes)return 0;
+                }else if(q->type==AZRB_SRV){
+                    if(!d->res||!azt_life_live(d->life)||!target||d->res==target->res||
+                       (dsv&&d->res==dsv->resource)||d->desc.Dimension!=(D3D12_RESOURCE_DIMENSION)q->dimension||
+                       (d->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))return 0;
+                    /* A contradictory observed write state in this same
+                       recording is a rejection. No new state transition
+                       or inferred cross-recording state for native inputs. */
+                    AztState *st=azt_state_for_desc(d);
+                    D3D12_RESOURCE_STATES read=q->stage==AZRB_PS?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    if(st&&st->known&&st->list==s->list&&st->recording==s->trace_recording_id&&
+                       st->state!=D3D12_RESOURCE_STATE_COMMON&&!(st->state&read))return 0;
+                }else return 0;
+            }
+        }else return 0;
     }
-    ReleaseSRWLockShared(&aznur_pso_lock);return variant;
+    *bad=UINT_MAX;return 1;
 }
 static ID3D12Resource *aznur_texture(UINT w,UINT h,DXGI_FORMAT fmt,D3D12_RESOURCE_FLAGS flags,D3D12_RESOURCE_STATES state){
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
@@ -113,15 +234,23 @@ static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *
         else real_DrawInstanced(cl,count,instances,first,first_instance);
     }
     real_SetPipelineState(cl,s->pso);
-    real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,NULL);
+    real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,s->has_dsv?&s->dsv:NULL);
     real_RSSetViewports(cl,s->num_vp,s->vp);real_RSSetScissorRects(cl,s->num_sc,s->sc);
 }
-static int aznur_final_ready(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
-    if(!azvis_native_ui||!s->ui_pass_known||s->ui_pass_active||!v->ui.sealed||!v->ui.tail.draws||!v->ui.prefix_ready||!v->ui.black||!v->ui.white||
-       !v->ui.prefix||azsl_fg_requested_for_blur()!=0||s->ui_work_serial!=aznur_current_serial())return 0;
+static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
+    if(!azvis_native_ui)return "disabled";
+    if(!s->ui_pass_known||s->ui_pass_active)return "renderpass";
+    if(!v->ui.tail.draws)return "no_recorded_draw";
+    if(!v->ui.sealed)return "suffix_unsealed";
+    if(!v->ui.prefix_ready||!v->ui.black||!v->ui.white||!v->ui.prefix)return "missing_private_input";
+    if(azsl_fg_requested_for_blur()!=0)return "fg_requested";
+    if(s->ui_work_serial!=aznur_current_serial())return "work_serial";
     int adjacent=aznur_adjacent(v->composite_work,s->trace_work_seq,1)&&
         aznur_adjacent(v->ui.composite_serial,s->ui_work_serial,1);
     int clear=azvis_tail_proven(&s->trace_tail,v->composite_work,s->trace_work_seq,h->image,(uintptr_t)target)&&
         aznur_adjacent(v->ui.composite_serial,s->ui_work_serial,2);
-    return adjacent||clear;
+    return adjacent||clear?NULL:"final_not_adjacent";
+}
+static int aznur_final_ready(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
+    return aznur_final_reason(v,s,h,target)==NULL;
 }

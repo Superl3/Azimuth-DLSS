@@ -624,10 +624,17 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
     if (sr_mode >= AZSR_PROBE) {
         float sx=(float)w*sr_guides.mv_scale_x,sy=(float)h*sr_guides.mv_scale_y;
         int reset=need_reset!=0;
+        int sampled=sr_guide_log_budget||reset;
+        LARGE_INTEGER sr_enter={0},sr_exit={0};if(sampled)QueryPerformanceCounter(&sr_enter);
+        if(sampled)hooks_nr_trace_begin(cl,ngx_list);
         ok = p_evaluate_sr(ngx_list,color,depth,motion,eval_out,w,h,ow,oh,(int)sr_quality,
                           jitter_used ? jx : 0.0f,jitter_used ? jy : 0.0f,sx,sy,reset,&r);
-        if(sr_guide_log_budget||!ok||reset){
+        if(sampled)hooks_nr_trace_end(ok);
+        if(sampled||!ok){
+            QueryPerformanceCounter(&sr_exit);
             if(sr_guide_log_budget)--sr_guide_log_budget;
+            log_msg("SR NGX_BOUNDARY wrapper=%p nativeList=%p input=%p depth=%p mv=%p output=%p qpcEnter=%lld qpcExit=%lld ok=%d receiver=sr_proxy nrLinkVerified=0 gpuVerified=0",
+                (void *)cl,(void *)ngx_list,(void *)color,(void *)depth,(void *)motion,(void *)eval_out,(long long)sr_enter.QuadPart,(long long)sr_exit.QuadPart,ok);
             log_msg("NR INPUT_EVALUATE list=%p color=%p depth=%p mv=%p output=%p render=%ux%u outputSize=%ux%u quality=%d mvScale=%.7f,%.7f jitter=%.7f,%.7f depthInverted=%u mvJittered=%u reset=%d fresh=%d preExposure=%.7f exposureScale=%.7f autoExposure=1 ok=%d ngx=%08x receiverUnverified=1",
                 (void *)cl,(void *)color,(void *)depth,(void *)motion,(void *)eval_out,w,h,ow,oh,sr_quality,(double)sx,(double)sy,
                 (double)(jitter_used?jx:0),(double)(jitter_used?jy:0),sr_guides.depth_inverted,sr_guides.mv_jittered,reset,fresh_mv,(double)sr_guides.pre_exposure,(double)sr_guides.exposure_scale,ok,(unsigned)r);

@@ -75,7 +75,9 @@ static void azrp_shadow_cbv(ID3D12Device *dev,const D3D12_CONSTANT_BUFFER_VIEW_D
     if(!azrp_sr_enabled)return;
     AcquireSRWLockExclusive(&azt_lock);
     AztDesc *d=azrp_shadow_begin(h);
-    if(d){real_CreateConstantBufferView(dev,view,azrp_shadow_handle(d->shadow));d->shadow_type=AZRB_CBV;d->shadow_valid=1;}
+    if(d){real_CreateConstantBufferView(dev,view,azrp_shadow_handle(d->shadow));d->shadow_type=AZRB_CBV;d->shadow_valid=1;
+        d->cbv_address=view?view->BufferLocation:0;d->cbv_bytes=view?view->SizeInBytes:0;
+    }
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static void azrp_shadow_uav(ID3D12Device *dev,ID3D12Resource *res,ID3D12Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *view,D3D12_CPU_DESCRIPTOR_HANDLE h){

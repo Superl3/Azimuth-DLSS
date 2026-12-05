@@ -135,6 +135,11 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
     }
     if(direct)merge=direct_pso;
     int native_ui=direct&&ui_combine&&aznur_final_ready(v,s,h,target);
+    if(azvis_native_ui&&v->ui.tail.total&&!native_ui){
+        LONG64 n=InterlockedIncrement64(&aznur_not_sealed);
+        if(n<=8||n%1024==0)log_msg("UI NATIVE_FINAL_GATE resolve=%llu reason=%s recordedDraws=%u displayVerified=0",resolve,
+            !direct?"not_direct":!ui_combine?"combine_pso":aznur_final_reason(v,s,h,target),v->ui.tail.total);
+    }
     if(native_ui){
         if(!v->ui.composed)v->ui.composed=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
         native_ui=v->ui.composed!=NULL;
@@ -216,6 +221,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         real_OMSetRenderTargets(cl,1,&rtv[2],FALSE,NULL);real_DrawInstanced(cl,3,1,0,0);
         hooks_transition(cl,v->ui.composed,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         v->ui.applied=1;
+        InterlockedIncrement64(&aznur_applied);
     }
     if(azvis_native_ui){
         static unsigned rows;
