@@ -152,7 +152,7 @@ to apply SR. For the verified Azimuth 1.0.4 build, the FH2 1920¡¿800 ¡æ 3840¡¿16
 profile installs a process-local correction at the title-start resolution
 selector. It keeps 800 only when that selector returns 720 for a request of
 800. Check `OWNED AZIMUTH_HEIGHT_FIX installed=1` and the actual scene
-resource sizes after Play. The correction is limited to FH2 HDR ManagedFG, FG off, with the saved
+resource sizes after Play. The correction is limited to FH2 HDR ManagedFG, startup FG off, with the saved
 height enabled, no unsupported-720 exception and no native PostFX
 replacement. It requires the exact supported Azimuth.exe SHA-256 and
 an independent hash of the mapped selector/call-site code window before
@@ -167,3 +167,33 @@ This is not an arbitrary-version or general-purpose live code patch.
 The on-disk Azimuth executable is unchanged. Check
 OWNED AZIMUTH_HEIGHT_FIX_PROOF for the verified guards; installation
 alone is not evidence of invocation or SR output.
+
+
+### Experimental 800p FG and combined runtime validation
+
+The default 800p route remains SR-only. With the exact saved FH2 800p
+profile, HDR ManagedFG, SRQuality=performance, AllowUnsupported720=0,
+FrameGeneration=0 and successful executable correction, set
+[Play] Experiment800pFG=1 to permit a runtime F10 FG request. This does
+not generalize FG to 720p, auto or other resolutions. The historical
+FH2_OWNED_SR_ONLY internal environment continues to select strict
+geometry checks; FG permission is separate.
+
+The experiment requires current managed-buffer/physical-generation
+qualification and the existing completed-input, owned-copy, menu and
+SDK tag contracts. FG 800_CAPS reports the actual SDK minimum and
+status; unknown minimum or any supplied dimension below it is rejected
+conservatively. FG 800_GEOMETRY reports current-buffer qualification.
+A permanent SR profile disable also blocks further experimental FG
+requests; OFF is applied at the existing managed Present boundary.
+There is no new wait or forced FG path. Do not equate configuration,
+an ON request or a managed swapchain with actual frame generation.
+
+For blur comparison, MotionBlurScale=auto uses native 1000 permille
+while FG is not requested and the verified 500-permille variant while
+FG is requested. F7 toggles configured versus native, not generic
+motion-blur ON/OFF. Read SR BLUR_REPLAY and the matched FG packet's
+blurPermille; history changes must requalify before rearming FG.
+Keep NativeUIReplay and RootArgumentRestore OFF in the initial FG run.
+UI Replay remains restricted while FG is requested. All changes are
+experimental until independently exercised on real hardware.

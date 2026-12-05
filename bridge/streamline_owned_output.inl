@@ -24,8 +24,9 @@ uint64_t burst_frames=0;
 bool burst_budget(){return azplay::has_budget(owned_play_mode,burst_frames,owned_fg_burst_count);}
 bool mfg_ready(){
     if(!azplay::valid_multiplier(owned_multiplier)||token_serial==UINT32_MAX)return false;
-    if(armed)return true;
     const bool known=owned_caps_known&&owned_caps_generation==generation;
+    if(fg800_opt_in.load()&&!azres_fg800_sdk_geometry(rw,rh,ow,oh,fg800_sdk_minimum,known,fg800_sdk_status_ok))return false;
+    if(armed)return true;
     if(azplay::supported(owned_multiplier,owned_max_generated,known))return true;
     if(known){
         burst_cancelled=true;
@@ -175,6 +176,7 @@ bool copy_owned_output(Packet &p,ID3D12Resource *backbuffer,unsigned index,
         if(fg)log("FG OWNED_COPY_REJECT call=%llu resolve=%llu reason=%s qpc=%lld",call,p.resolve,reason,qpc());
         return false;
     };
+    if(fg800_opt_in.load()&&!runtime_capture_enabled())return reject("800_profile_not_ready");
     if(output_failed||(armed&&!fg)||enabled||p.owned_output||!game_copy.record||!game_copy.lifetime||
        !game_copy.execute||(!fg&&game_copy.src==p.owned_source)||
        game_copy.queue!=probe_queue_identity(present_queue.Get()))return reject("game_transfer");

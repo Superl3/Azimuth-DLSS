@@ -101,6 +101,7 @@ jobs:
           python tests/test_nr_guides.py
           python tests/test_fg_replay_contract.py
           python tests/test_streamline_evidence.py
+          python tests/test_800p_batch.py
           python tests/test_d13_owned_evidence.py
           python tests/test_fh2_copy_versions.py
           python tests/test_fh2_transition.py
@@ -222,7 +223,7 @@ jobs:
           Copy-Item tools/capture_sr.py,tools/analyze_sr_trace.py,tools/analyze_fg_trace.py,tools/analyze_debug_trace.py,tools/analyze_nr_guides.py,tools/run_fg_replay.py -Destination sr-build/tools
           Copy-Item tools/analyze_streamline_live.py,tools/analyze_fh2_copy_versions.py -Destination sr-build
           Copy-Item tools/analyze_d13_owned.py -Destination sr-build/tools
-          Copy-Item tools/analyze_fh2_transition.py,tools/write_build_manifest.py,tools/read_freeze_trace.py -Destination sr-build/tools
+          Copy-Item tools/analyze_fh2_transition.py,tools/write_build_manifest.py,tools/read_freeze_trace.py,tools/analyze_800p_batch.py -Destination sr-build/tools
           Copy-Item docs/FH2_INPUT_LINEAGE.md -Destination sr-build
           Copy-Item build/azimuth_streamline_live.pdb,docs/FH2_CHAIN_LOCK_FIX.md -Destination sr-build
           Copy-Item docs/CAPTURE_FH2.md,docs/FG_INTEGRATION.md,docs/FG_DIRECT_REPLAY.md,docs/FG_STREAMLINE_LIVE.md,docs/DEBUG_CAPTURE.md -Destination sr-build

@@ -1099,7 +1099,10 @@ static void azguide_record(ID3D12GraphicsCommandList *cl,ListState *s,UINT w,UIN
 }
 /* Render only the validated 64x1 camera shader into a sidecar ring slot. */
 static void azsl_record_camera(ID3D12GraphicsCommandList *cl,ListState *s,UINT w,UINT h,UINT vc,UINT ic,UINT sv,UINT si){
-    if(!azsl_live_available()||!azsl_fg_work_requested()||!azsl_camera_begin||!azsl_camera_end||w!=2592||h!=1080||vc!=3||ic!=1||sv||si||
+    /* Original camera shader and draw contract are unchanged. In the
+       800p experiment require the exact live managed render profile. */
+    if(!azsl_live_available()||!azsl_fg_work_requested()||!azsl_camera_begin||!azsl_camera_end||
+       (azp_fg800?!hooks_sr_managed_profile(w,h):(w!=2592||h!=1080))||vc!=3||ic!=1||sv||si||
        !s||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
        s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
     AcquireSRWLockExclusive(&azt_lock);

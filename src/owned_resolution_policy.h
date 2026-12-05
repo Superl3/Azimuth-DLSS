@@ -56,6 +56,22 @@ static inline int azres_frame_matches(AzOwnedResolution p,AzSRSize request,AzSRS
     return azres_chain_input(p,request)&&azsr_equal(request,actual);
 }
 static inline int azres_fg_allowed(AzOwnedResolution p){return azres_request_valid(p)&&!azres_sr_only(p);}
+/* This is a candidate profile, not an FG runtime qualification. Keep
+   dynamic geometry checks active even when FG is experimentally allowed.
+   No auto, unsupported-720 or arbitrary-resolution FG permission. */
+static inline int azres_fg800_candidate(AzOwnedResolution p,const char *quality){
+    return azres_request_valid(p)&&!p.automatic&&!p.allow_720&&
+        p.render.w==1920&&p.render.h==800&&p.output.w==3840&&p.output.h==1600&&
+        quality&&!strcmp(quality,"performance");
+}
+/* The pinned SDK reports a minimum supported dimension without
+   distinguishing color from guides. Conservatively qualify both. */
+static inline int azres_fg800_sdk_geometry(unsigned rw,unsigned rh,unsigned ow,unsigned oh,unsigned minimum,int known,int ok){
+    return known&&ok&&minimum&&rw>=minimum&&rh>=minimum&&ow>=minimum&&oh>=minimum;
+}
+static inline int azres_fg800_capture(int candidate,int blocked,int geometry,int runtime){
+    return candidate&&!blocked&&geometry&&runtime;
+}
 /* Startup quality request. A non-default quality is allowed only in the
    SR-only experiment. Preserve the existing explicit 720p Performance mode
    and the 1080p Quality/FG contract. Return NULL on incompatible requests. */

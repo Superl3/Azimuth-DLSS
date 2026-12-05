@@ -57,7 +57,10 @@ struct FreezeBoundary {
 };
 constexpr unsigned slots=12, d13_max_samples=3;
 unsigned rw=2592,rh=1080,ow=3840,oh=1600;
+// Historical sr_only_dynamic is strict geometry, not the experiment's
+// FG permission. Both proxy and sidecar must admit the exact profile.
 std::atomic<bool> sr_only_dynamic{false},sr_resolution_ready{false};
+std::atomic<bool> fg800_opt_in{false},fg800_blocked{false},fg800_current_ready{false};
 constexpr GUID unwrap_guid={0x7f2c9a11,0x3b4e,0x4d6a,{0x81,0x2f,0x5e,0x9c,0xd3,0x7a,0x1b,0x42}};
 constexpr GUID cookie_guid={0x5505b313,0x928e,0x4d53,{0x85,0x42,0x01,0x47,0x6a,0xf2,0x73,0x50}};
 template<class T> ComPtr<T> native(IUnknown *o){
@@ -101,13 +104,17 @@ bool owned_play_mode=false,owned_play_compact=false,transition_trace=false;
 unsigned owned_multiplier=2,owned_max_generated=0;
 uint64_t owned_caps_generation=0;
 bool owned_caps_known=false;
+unsigned fg800_sdk_minimum=0;
+bool fg800_sdk_status_ok=false;
 // Hotkey publication is lock-free; all applied state and SDK calls belong
 // to the managed Present path under the existing metadata lock.
 std::atomic<azruntime::Word> runtime_requested{azruntime::initial};
 std::atomic<bool> status_requested{false};
 azruntime::Word runtime_applied=azruntime::initial;
 bool runtime_capture_enabled(){
-    return !owned_play_mode||azruntime::capture(runtime_requested.load(),runtime_applied);
+    const bool runtime=!owned_play_mode||azruntime::capture(runtime_requested.load(),runtime_applied);
+    if(fg800_opt_in.load())return azres_fg800_capture(1,fg800_blocked.load(),sr_resolution_ready.load()&&fg800_current_ready.load(),runtime);
+    return runtime;
 }
 bool compact_detail(const char *fmt){
     static const char *const prefixes[]={"FG D5_EXECUTE ","FG D5_PRESENT ","FG D5_FENCE ","FG D5_FENCE_DONE ","FG D6_LIST ","FG D6_FINAL_EXECUTE ","FG D6_FINAL_RECORD ","FG TRANSFER_","FG PROBE_COPY ","FG INVALIDATE ","FG STAGE_SUBMIT ","FG CAMERA_RECORD ","FG CORE_RECORD ","FG FINAL_RECORD ","FG DEFERRED_READY ","FG DEFERRED_REUSE ","FG DEFERRED_PENDING ","FG MENU_GATE_FINAL ","FG MENU_GATE_READY ","FG PRESENT_SKIP ","FG D9_PRESENT "};
@@ -198,7 +205,7 @@ bool chain_current(azchain::Stamp stamp){
     return azchain::publishable(stamp,chain_stamp(),chain_resizing||chain_color_changing);
 }
 void invalidate_chain_cache(){
-    sr_resolution_ready.store(false);
+    sr_resolution_ready.store(false);fg800_current_ready.store(false);
     ++chain_revision;chain_cached=false;chain_interface=nullptr;chain_resources={};
     shape=false;uav_probe=false;
 }
@@ -1108,6 +1115,11 @@ bool refresh_chain(IDXGISwapChain1 *sc,TraceGuard &g,ChainQuery &q,bool current,
             call,generation,chain_revision,i,q.recheck,chain_resources[i],n,seen,qpc());
     }
     if(sr_only_dynamic.load())sr_resolution_ready.store(matches&&chain_cached&&physical_generation==generation&&managed_color_ready());
+    if(fg800_opt_in.load()){
+        const bool ready=sr_resolution_ready.load();
+        if(fg800_current_ready.exchange(ready)!=ready)
+            log("FG 800_GEOMETRY ready=%d generation=%llu render=%ux%u output=%ux%u",ready,generation,rw,rh,ow,oh);
+    }
     return matches;
 }
 #include "streamline_camera.inl"
@@ -1143,6 +1155,7 @@ bool prepare_owned_frame(Packet &p,const azfg::Transfer &transfer,uint64_t call,
         off("owned_fg_input_rejected");
         return false;
     };
+    if(fg800_opt_in.load()&&!runtime_capture_enabled())return reject("800_profile_not_ready");
     if(armed&&!azruntime::blur_history_compatible(last_blur_permille,p.blur_permille))return reject("blur_history");
     if(armed&&(last_generation!=p.gen||p.resolve!=last_resolve+1||p.reset))return reject("input_history");
     if(p.gen!=generation||p.tagged||p.presented)return reject("input_consumed_or_generation");
@@ -1162,6 +1175,7 @@ bool prepare_owned_frame(Packet &p,const azfg::Transfer &transfer,uint64_t call,
     return true;
 }
 bool tag_owned_frame(Packet &p,const azfg::Transfer &transfer,unsigned index,uint64_t call,sl::Constants &camera){
+    if(fg800_opt_in.load()&&!runtime_capture_enabled())return false;
     const bool reset=!armed;
     lock_event("sdk_new_token","enter",call);
     const auto token_result=new_token(p.token,&(++token_serial));
@@ -1239,8 +1253,15 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
         wchar_t start[2]{};
         if(dynamic&&(!env(L"FH2_OWNED_SR_ONLY")||
            GetEnvironmentVariableW(L"FH2_OWNED_FG_START",start,2)!=1||start[0]!=L'0'))return E_INVALIDARG;
+        const bool fg800=env(L"FH2_OWNED_FG_800");
+        if(fg800){
+            char quality[32]{};
+            DWORD n=GetEnvironmentVariableA("AZIMUTH_SR_QUALITY",quality,sizeof(quality));
+            if(!dynamic||!n||n>=sizeof(quality)||!azres_fg800_candidate(p,quality)||env(L"FH2_STREAMLINE_SDR"))
+                return E_INVALIDARG;
+        }
         rw=desc->Width;rh=desc->Height;ow=p.output.w;oh=p.output.h;
-        sr_only_dynamic.store(dynamic);
+        sr_only_dynamic.store(dynamic);fg800_opt_in.store(fg800);
     }else if(desc->Width!=rw||desc->Height!=rh)return E_INVALIDARG;
     if(desc->BufferCount!=3||desc->Format!=DXGI_FORMAT_R10G10B10A2_UNORM||
        desc->SwapEffect!=DXGI_SWAP_EFFECT_FLIP_DISCARD||desc->SampleDesc.Count!=1||
@@ -1314,7 +1335,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
     burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
     burst_reserve=burst_requested&&env(L"FH2_DEFERRED_FG_RESERVE");
-    if(sr_only_dynamic.load()){
+    if(sr_only_dynamic.load()&&!fg800_opt_in.load()){
         enabled=false;burst_requested=false;burst_reserve=false;
         burst_cancelled=true;
     }
@@ -1326,12 +1347,18 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     if(!azplay::valid_multiplier(owned_multiplier))burst_cancelled=true;
     // Play does not arm any missing preflight or override the existing opt-in.
     if(owned_play_mode&&(!burst_requested||!burst_reserve||env(L"FH2_OWNED_MENU_GATE_DISABLE")))burst_cancelled=true;
-    if(sr_only_dynamic.load())log("SR RESOLUTION_CHAIN render=%ux%u output=%ux%u fgAllowed=0 startupOnly=1",rw,rh,ow,oh);
+    if(sr_only_dynamic.load())log("SR RESOLUTION_CHAIN render=%ux%u output=%ux%u fgAllowed=%d startupOnly=1 experimentalFG800=%d",
+        rw,rh,ow,oh,fg800_opt_in.load(),fg800_opt_in.load());
     log("FG PLAY_CONFIG enabled=%d compact=%d requestedMultiplier=%u frameCap=%s cancelled=%d qpc=%lld",
         owned_play_mode,owned_play_compact,owned_multiplier,owned_play_mode?"NONE":"BURST",burst_cancelled,qpc());
     // Default ON only for the existing explicit experimental owned-FG burst.
     // Legacy comparison needs a separate deliberate opt-out, never arms FG.
     menu_gate_enabled=burst_requested&&!env(L"FH2_OWNED_MENU_GATE_DISABLE");
+    if(fg800_opt_in.load()&&(enabled||!observe_deferred_output||!verify_owned_output||
+       !verify_physical_output||!burst_requested||!burst_reserve||!menu_gate_enabled)){
+        fg800_blocked.store(true);burst_cancelled=true;
+        log("FG 800_CONFIG_REJECT reason=owned_output_contract_required srPreserved=1");
+    }
     if(burst_requested&&!menu_gate_enabled&&GetEnvironmentVariableW(L"FH2_OWNED_GAMEPLAY_PERMIT_FILE",nullptr,0)){
         // A configured lifecycle owner must not be ignored by a legacy
         // comparison opt-out.
@@ -1388,7 +1415,8 @@ AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
 }
 AZEXPORT void __cdecl azslRequestStatus(){status_requested.store(true);}
 AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
-    if(sr_only_dynamic.load()&&(action==azruntime::toggle_fg||action==azruntime::cycle_mfg))return;
+    if(sr_only_dynamic.load()&&(!fg800_opt_in.load()||fg800_blocked.load())&&
+        (action==azruntime::toggle_fg||action==azruntime::cycle_mfg))return;
     // One foreground hotkey producer; CAS also preserves ordering if
     // another request is published concurrently. No SDK/DXGI or lock.
     auto old=runtime_requested.load();
@@ -1399,7 +1427,8 @@ AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
 }
 // Blur quality follows the user request, not transient SDK arm/suspend.
 // Read-only mailbox; no metadata lock or SDK call on a recording thread.
-AZEXPORT int __cdecl azslBlurFGRequested(){return owned_play_mode?(azruntime::fg(runtime_requested.load())?1:0):-1;}
+AZEXPORT void __cdecl azslBlock800pFG(){if(fg800_opt_in.load())fg800_blocked.store(true);}
+AZEXPORT int __cdecl azslBlurFGRequested(){return owned_play_mode?(!fg800_blocked.load()&&azruntime::fg(runtime_requested.load())?1:0):-1;}
 AZEXPORT int __cdecl azslResolutionReady(){return sr_resolution_ready.load()?1:0;}
 AZEXPORT int __cdecl azslReady(){std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT void __cdecl azslSetGameplayReady(){
@@ -1426,6 +1455,7 @@ AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned co
     ChainQuery chain_query;
     TraceGuard g("chain_change",static_cast<uint64_t>(action));if(sc!=managed)return;
     if(sr_only_dynamic.load())sr_resolution_ready.store(false);
+    fg800_current_ready.store(false);
     if(action==0){
         chain_resizing=true;invalidate_chain_cache();off("resize");++generation;menu_suspend("resize_generation",true);lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
     }else if(action==1){
@@ -1607,7 +1637,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     ChainQuery chain_query; // destroyed after g; never retain swapchain/buffer refs across Present
     TraceGuard g("before_present",call);
     if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
-    if(sr_only_dynamic.load()){
+    if(sr_only_dynamic.load()&&!fg800_opt_in.load()){
         // Keep FG OFF; perform actual current-buffer checks without SDK
         // tags, owned copies, mode changes, or an extra Present.
         const bool was_ready=sr_resolution_ready.load();
@@ -1637,6 +1667,8 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     // The native producer callback only records invalidation. SDK mode
     // changes remain at the existing managed Present / DXGI boundaries.
     if(!refresh_chain(sc,g,chain_query,true,call)){
+        if(sr_only_dynamic.load())sr_resolution_ready.store(false);
+        fg800_current_ready.store(false);
         menu_suspend("chain_query_invalid",true);off("chain_query_invalid");
         d9_window(false);discard_deferred_pending();return 1;
     }
@@ -1648,7 +1680,7 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     // at this same managed boundary, before any owned output or SDK tag.
     apply_runtime_request();
     if(!runtime_capture_enabled()){
-        if(armed)off("user_runtime_paused");
+        if(armed)off(fg800_opt_in.load()&&fg800_blocked.load()?"800_profile_disabled":"user_runtime_paused");
         if(uav_probe)probe_poll_fences();
         d9_window(false);discard_deferred_pending();return 1;
     }
@@ -1809,12 +1841,24 @@ AZEXPORT void __cdecl azslAfterPresent(HRESULT hr){
     if(p&&p->token){lock_event("sdk_present_end","enter",a.call);
         const auto marker_result=marker(sl::PCLMarker::ePresentEnd,*p->token);
         lock_event("sdk_present_end","return",a.call,static_cast<HRESULT>(marker_result));}
-    sl::DLSSGState state;
+    sl::DLSSGState state{};
     const auto query_begin=transition_trace?qpc():0;
     lock_event("sdk_get_state","enter",a.call);
     auto r=get_state?get_state(sl::ViewportHandle(0),state,nullptr):static_cast<sl::Result>(-1);
     lock_event("sdk_get_state","return",a.call,static_cast<HRESULT>(r));
     const auto query_end=transition_trace?qpc():0;
+    if(fg800_opt_in.load()){
+        const unsigned minimum=r==sl::Result::eOk?state.minWidthOrHeight:0;
+        const bool ok=r==sl::Result::eOk&&state.status==sl::DLSSGStatus::eOk;
+        const bool eligible=azres_fg800_sdk_geometry(rw,rh,ow,oh,minimum,r==sl::Result::eOk,ok);
+        static bool logged=false;static uint64_t logged_generation=0;
+        if(!logged||logged_generation!=generation||fg800_sdk_minimum!=minimum||fg800_sdk_status_ok!=ok){
+            log("FG 800_CAPS generation=%llu sdkResult=%u sdkStatus=%u minDimension=%u geometryEligible=%d maxGenerated=%u",
+                generation,(unsigned)r,(unsigned)state.status,minimum,eligible,r==sl::Result::eOk?state.numFramesToGenerateMax:0);
+            logged=true;logged_generation=generation;
+        }
+        fg800_sdk_minimum=minimum;fg800_sdk_status_ok=ok;
+    }
     if(r==sl::Result::eOk){
         if(!owned_caps_known||owned_caps_generation!=generation||owned_max_generated!=state.numFramesToGenerateMax)
             log("FG MFG_CAPS generation=%llu sdkMaxGenerated=%u requestedMultiplier=%u qpc=%lld",generation,state.numFramesToGenerateMax,owned_multiplier,qpc());

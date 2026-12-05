@@ -18,6 +18,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     if(GetPrivateProfileIntW(L"Play",L"Enabled",0,ini)!=1)return TRUE;
     UINT hdr=GetPrivateProfileIntW(L"Play",L"HDR",1,ini);
     UINT fg_start=GetPrivateProfileIntW(L"Play",L"FrameGeneration",1,ini);
+    UINT fg800=GetPrivateProfileIntW(L"Play",L"Experiment800pFG",0,ini);
     UINT render_height=GetPrivateProfileIntW(L"Play",L"RenderHeight",1080,ini);
     UINT render_width=GetPrivateProfileIntW(L"Play",L"RenderWidth",0,ini);
     wchar_t launcher_title[16]={0};
@@ -87,7 +88,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     }
     const char *quality=valid_resolution&&quality_chars_ok?azres_quality_request(resolution,quality_ascii):NULL;
     if(!quality)log_msg("OWNED QUALITY_REJECT requested=%ls reason=invalid_or_incompatible_resolution_profile nativeFallback=1",quality_ini);
-    if(!quality||pacing_trace>1||nr_chain>1||root_restore>1||native_ui>1||ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
+    if(!quality||fg800>1||pacing_trace>1||nr_chain>1||root_restore>1||native_ui>1||ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
         SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
         SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile nativeFallback=1");return TRUE;
@@ -104,7 +105,13 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
         SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=missing_sidecar_runtime_or_log_directory nativeFallback=1");return TRUE;
     }
-    if(azh_profile(use_azimuth_height,fh2_title,selected==AZP_MANAGED_FG,hdr,fg_start,postfx,resolution)){
+    const int height_fix_required=azh_profile(use_azimuth_height,fh2_title,selected==AZP_MANAGED_FG,hdr,fg_start,postfx,resolution);
+    /* Opt-in only after the exact executable/selector verification below.
+       Startup FG remains OFF; only the runtime mailbox may request it. */
+    const int fg800_candidate=fg800==1&&height_fix_required&&azres_fg800_candidate(resolution,quality);
+    if(fg800&&!fg800_candidate)
+        log_msg("FG 800_CONFIG_REJECT reason=requires_exact_saved_800p_performance_hdr_managed_start_off");
+    if(height_fix_required){
         int installed=azimuth_install_height_fix();
         log_msg("OWNED AZIMUTH_HEIGHT_FIX installed=%d requested=800 nativeChoice=720",installed);
         if(!installed){
@@ -116,9 +123,10 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     }
     azp_mode=selected;azp_hdr=hdr!=0;
     azp_resolution=resolution;azp_sr_only=azres_sr_only(resolution);
+    azp_fg800=fg800_candidate;
     azp_uses_azimuth_height=use_azimuth_height==1;
-    log_msg("OWNED RESOLUTION_CONFIG automatic=%d expectedRender=%ux%u output=%ux%u srOnly=%d allowUnsupported720=%d restartRequired=1",
-        resolution.automatic,resolution.render.w,resolution.render.h,resolution.output.w,resolution.output.h,azp_sr_only,resolution.allow_720);
+    log_msg("OWNED RESOLUTION_CONFIG automatic=%d expectedRender=%ux%u output=%ux%u srOnly=%d allowUnsupported720=%d restartRequired=1 dynamicGeometry=%d experimentalFG800=%d",
+        resolution.automatic,resolution.render.w,resolution.render.h,resolution.output.w,resolution.output.h,azp_sr_only&&!azp_fg800,resolution.allow_720,azp_sr_only,azp_fg800);
     azn_output_trace_requested=azp_native_sr()&&native_output_trace!=0;
     if(azp_native_sr()){
         azsl_owned_play_compact=1;
@@ -204,7 +212,11 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",output_size);
     SetEnvironmentVariableA("AZIMUTH_SR_QUALITY",quality);
     log_msg("OWNED SR_QUALITY_CONFIG requested=%s selected=%s geometryOnly=1 runtimeRangeRequired=1",quality_ascii,quality);
+    /* Historical ABI: FH2_OWNED_SR_ONLY also selects strict dynamic
+       geometry validation. Do not clear it to enable experimental FG. */
     SetEnvironmentVariableW(L"FH2_OWNED_SR_ONLY",azp_sr_only?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_OWNED_FG_800",azp_fg800?L"1":L"0");
+    if(fg800)log_msg("FG 800_CONFIG requested=%u candidate=%d startupFG=%u dynamicGeometry=%d",fg800,azp_fg800,fg_start,azp_sr_only);
     SetEnvironmentVariableW(L"FH2_UI_TRACE",ui_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",force_720?L"1":L"0");
     /* Keep the validated profile and no-jitter contract. Expose the existing

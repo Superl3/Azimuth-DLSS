@@ -35,6 +35,25 @@ int main(void){
     assert(!azres_chain_input(p,(AzSRSize){2592,1080}));
     assert(azres_from_ini(1920,800,wide,0,&p)&&azres_sr_only(p));
     assert(!azres_fg_allowed(p)&&azres_frame_matches(p,(AzSRSize){1920,800},(AzSRSize){1920,800}));
+    assert(azres_fg800_candidate(p,"performance"));
+    assert(!azres_fg800_candidate(p,"auto")&&!azres_fg800_candidate(p,"quality"));
+    assert(!azres_fg800_candidate(p,NULL));
+    AzOwnedResolution p800=p;
+    p800.allow_720=1;assert(!azres_fg800_candidate(p800,"performance"));
+    p800=p;p800.render.h=801;assert(!azres_fg800_candidate(p800,"performance"));
+    assert(azres_fg800_sdk_geometry(1920,800,3840,1600,800,1,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,801,1,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,0,1,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,256,0,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,256,1,0));
+    assert(azres_fg800_capture(1,0,1,1));
+    for(int candidate=0;candidate<=1;++candidate)for(int blocked=0;blocked<=1;++blocked)
+        for(int geometry=0;geometry<=1;++geometry)for(int runtime=0;runtime<=1;++runtime)
+            assert(azres_fg800_capture(candidate,blocked,geometry,runtime)==(candidate&&!blocked&&geometry&&runtime));
+    AzOwnedResolution other;
+    assert(azres_from_ini(0,720,wide,1,&other)&&!azres_fg800_candidate(other,"performance"));
+    assert(azres_from_ini(0,1080,wide,0,&other)&&!azres_fg800_candidate(other,"quality"));
+    assert(azres_from_ini(0,0,wide,0,&other)&&!azres_fg800_candidate(other,"performance"));
     assert(!azres_frame_matches(p,(AzSRSize){1920,800},(AzSRSize){1920,799}));
     assert(!strcmp(azres_quality_request(p,"default"),"auto"));
     assert(!strcmp(azres_quality_request(p,"performance"),"performance"));

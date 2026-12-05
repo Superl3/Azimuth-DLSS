@@ -83,7 +83,7 @@ static void azhk_poll(void){
     const unsigned ids[]={HK_SR,HK_FG,HK_MULT,HK_BLUR,HK_STATUS};
     for(unsigned j=0;j<ARRAYSIZE(ids);++j){
         unsigned i=ids[j];if(!fired[i])continue;
-        if(azp_sr_only&&(i==HK_FG||i==HK_MULT)){
+        if(azp_sr_only&&(!azp_fg800||InterlockedCompareExchange(&azp_fg800_blocked,0,0))&&(i==HK_FG||i==HK_MULT)){
             log_msg("HOTKEY IGNORED action=%u reason=unvalidated_resolution_sr_only restartRequired=1",j+1);
             continue;
         }

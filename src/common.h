@@ -26,6 +26,7 @@ int dlss_sr_lod_bias(float *bias);
 void hooks_lod_profile_report(unsigned rw,unsigned rh,unsigned ow,unsigned oh);
 int dlss_sr_play_available(void);
 void dlss_sr_play_disable(const char *reason);
+void hooks_block_800_fg(void);
 void dlss_sr_play_miss(void);
 ID3D12Resource *hooks_preview_acquire_output(ID3D12GraphicsCommandList *cl,UINT w,UINT h);
 void hooks_preview_finish_output(ID3D12Resource *out);

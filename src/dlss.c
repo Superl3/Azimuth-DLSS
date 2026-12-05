@@ -141,8 +141,10 @@ int dlss_sr_play_mode(void){return sr_play;}
 int dlss_sr_play_available(void){return sr_play&&!InterlockedCompareExchange(&sr_play_disabled,0,0);}
 void dlss_sr_play_disable(const char *reason){
     if(sr_play&&!InterlockedExchange(&sr_play_disabled,1))log_msg("SR PLAY_DISABLED reason=%s restartRequired=1",reason);
-    if(sr_owned_dynamic&&!InterlockedExchange(&sr_owned_disabled,1))
+    hooks_block_800_fg(); /* no-op outside the explicit 800p FG experiment */
+    if(sr_owned_dynamic&&!InterlockedExchange(&sr_owned_disabled,1)){
         log_msg("SR OWNED_PROFILE_DISABLED reason=%s restartRequired=1 nativeFallback=1",reason);
+    }
 }
 void dlss_sr_play_miss(void){if(sr_play)InterlockedExchange(&sr_play_reset,1);}
 static int sr_read_guides(void){

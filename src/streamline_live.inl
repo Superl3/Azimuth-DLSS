@@ -5,6 +5,10 @@
 #include "owned_resolution_policy.h"
 static AzPresentationMode azp_mode=AZP_LEGACY;
 static int azp_hdr,azn_output_trace_requested,azp_sr_only;
+static int azp_fg800; /* permission only; strict dynamic geometry stays on */
+static volatile LONG azp_fg800_blocked;
+static void (__cdecl *azsl_block_800)(void);
+
 static AzOwnedResolution azp_resolution;
 static int azp_uses_azimuth_height;
 static volatile LONG64 azp_chain_input;
@@ -43,6 +47,13 @@ typedef HRESULT (__cdecl *AzslCreate)(IDXGIFactory2 *,IUnknown *,HWND,const DXGI
 static _Thread_local int azsl_in_factory;
 static volatile LONG azsl_selected,azsl_profile_ready;
 static IDXGISwapChain1 *azsl_managed_chain;
+void hooks_block_800_fg(void){
+    if(azp_fg800){
+        if(!InterlockedExchange(&azp_fg800_blocked,1))
+            log_msg("FG 800_PROFILE_BLOCKED restartRequired=1");
+        if(azsl_managed_chain&&azsl_block_800)azsl_block_800(); /* atomic mailbox, never SDK/COM */
+    }
+}
 static IDXGISwapChain1 *azp_physical_chain; /* borrowed identity only */
 static int azp_dynamic_chain(const void *chain){
     return azp_sr_only&&chain&&(chain==(const void *)azsl_managed_chain||chain==(const void *)azp_physical_chain);
@@ -89,10 +100,13 @@ static int azsl_requested(void){
 }
 static int azsl_lean_fg;
 static int azsl_fg_work_requested(void){
+    if(azp_fg800)return azres_fg800_capture(1,InterlockedCompareExchange(&azp_fg800_blocked,0,0)!=0,
+        azsl_resolution_ready&&azsl_resolution_ready(),azsl_blur_fg_requested&&azsl_blur_fg_requested()==1&&dlss_owned_sr_active());
     return !azp_sr_only&&azp_managed_allowed(azp_mode)&&(!azsl_lean_fg||!azsl_blur_fg_requested||azsl_blur_fg_requested()!=0);
 }
 static int azsl_live_available(void){return azp_managed_allowed(azp_mode)&&azsl_managed_chain&&InterlockedCompareExchange(&azsl_profile_ready,0,0);}
 static int azsl_fg_requested_for_blur(void){
+    if(azp_fg800)return !InterlockedCompareExchange(&azp_fg800_blocked,0,0)&&azsl_managed_chain&&azsl_blur_fg_requested?azsl_blur_fg_requested():0;
     return (azp_native_sr()||azp_sr_only)?0:azsl_managed_chain&&azsl_blur_fg_requested?azsl_blur_fg_requested():-1;
 }
 static void azsl_update_ready(void){InterlockedExchange(&azsl_profile_ready,azsl_ready&&azsl_ready());}
@@ -156,6 +170,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     if(!create){log_msg("STREAMLINE CHAIN_PREPARE sidecar_not_loaded win32=%lu",(unsigned long)GetLastError());return 0;}
 #define AZSL_LOAD(name,exp) *(FARPROC *)&name=GetProcAddress(m,exp)
     AZSL_LOAD(azsl_resolution_ready,"azslResolutionReady");
+    AZSL_LOAD(azsl_block_800,"azslBlock800pFG");
     AZSL_LOAD(azsl_ready,"azslReady");AZSL_LOAD(azsl_register_queue,"azslRegisterQueue");AZSL_LOAD(azsl_native_chain,"azslNativeChain");AZSL_LOAD(azsl_change,"azslChainChange");
     AZSL_LOAD(azsl_camera_begin,"azslCameraBegin");AZSL_LOAD(azsl_camera_end,"azslCameraEnd");
     AZSL_LOAD(azsl_core,"azslCore");AZSL_LOAD(azsl_wants_final,"azslWantsFinal");AZSL_LOAD(azsl_final,"azslFinal");
@@ -177,7 +192,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     if(azsl_d61_env(L"FH2_OWNED_NATIVE_READY")&&!azsl_set_gameplay_ready){
         log_msg("STREAMLINE CHAIN_PREPARE missing_native_gameplay_export");return 0;
     }
-    if((azp_sr_only&&!azsl_resolution_ready)||!azsl_ready||!azsl_register_queue||!azsl_native_chain||!azsl_change||!azsl_camera_begin||!azsl_camera_end||
+    if((azp_fg800&&(!azsl_block_800||!azsl_blur_fg_requested||!azsl_request_runtime))||(azp_sr_only&&!azsl_resolution_ready)||!azsl_ready||!azsl_register_queue||!azsl_native_chain||!azsl_change||!azsl_camera_begin||!azsl_camera_end||
        !azsl_core||!azsl_wants_final||!azsl_final||!azsl_before||!azsl_after||!azsl_observe_final){log_msg("STREAMLINE CHAIN_PREPARE missing_exports");return 0;}
     azsl_d61_final_write=azsl_d61_env(L"FH2_D61_FINAL_WRITE");
     azsl_transition_trace=azsl_d61_env(L"FH2_TRANSITION_TRACE");
@@ -190,6 +205,7 @@ static int azsl_chain_probe(IDXGIFactory2 *factory,IUnknown *queue,HWND hwnd,con
     log_msg("STREAMLINE CHAIN_PREPARE chain=%p queue=%p hr=%08lx",(void *)*chain,(void *)queue,(unsigned long)*result);
     if(SUCCEEDED(*result)&&*chain){
         azsl_managed_chain=*chain;
+        if(azp_fg800&&InterlockedCompareExchange(&azp_fg800_blocked,0,0))azsl_block_800();
         InterlockedExchange64(&azp_chain_input,(LONG64)(((uint64_t)desc->Width<<32)|desc->Height));
         azsl_update_ready();
         if(azsl_set_gameplay_ready&&InterlockedCompareExchange(&azsl_gameplay_ready,0,0))azsl_set_gameplay_ready();
