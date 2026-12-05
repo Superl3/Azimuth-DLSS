@@ -105,7 +105,7 @@ done:
     return ok;
 }
 static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,const AzHdrContract *h,
-    ID3D12Resource *target,unsigned long long resolve,int copy_match,int capture,ID3D12DescriptorHeap **live_heap){
+    ID3D12Resource *target,uint64_t target_id,unsigned long long resolve,int copy_match,int capture,ID3D12DescriptorHeap **live_heap){
     AcquireSRWLockShared(&azt_lock);
     int active=azvis_window_locked();
     ReleaseSRWLockShared(&azt_lock);
@@ -133,13 +133,22 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         azvis_copy_layer(cl,v->layers,0,v->sr_surface.image);
     }
     if(direct)merge=direct_pso;
-    int native_ui=direct&&ui_combine&&aznur_final_ready(v,s,h,target);
+    int native_ui=direct&&ui_combine&&aznur_final_ready(v,s,h,target,target_id);
     if(azvis_native_ui&&v->ui.tail.total&&!native_ui){
         LONG64 n=InterlockedIncrement64(&aznur_not_sealed);
-        if(n<=8||n%1024==0)log_msg("UI NATIVE_FINAL_GATE resolve=%llu reason=%s recordedDraws=%u displayVerified=0",resolve,
-            !direct?"not_direct":!ui_combine?"combine_pso":aznur_final_reason(v,s,h,target),v->ui.tail.total);
+        if(n<=8||n%1024==0){
+            const char *reason=!direct?"not_direct":!ui_combine?"combine_pso":aznur_final_reason(v,s,h,target,target_id);
+            if(!reason)reason="concurrent_work";
+            log_msg("UI NATIVE_FINAL_GATE resolve=%llu reason=%s recordedDraws=%u displayVerified=0",resolve,reason,v->ui.tail.total);
+            if(n<=8&&v->ui.sealed)aznur_final_evidence(v,s,h,target,target_id,resolve,reason);
+        }
     }
     if(native_ui){
+        static unsigned proof_rows;
+        if(proof_rows<8&&aznht_proven(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,s->trace_recording_id,
+            h->image,h->image_id,(uintptr_t)target,target_id,(unsigned)h->image_state)){
+            ++proof_rows;aznur_final_evidence(v,s,h,target,target_id,resolve,"hdr_full_clear_proof");
+        }
         if(!v->ui.composed)v->ui.composed=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
         native_ui=v->ui.composed!=NULL;
     }
@@ -174,7 +183,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         precompute=0;native_ui=0;
         if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,0,0))return 0;
     }
-    if(native_ui&&!aznur_final_ready(v,s,h,target)){
+    if(native_ui&&!aznur_final_ready(v,s,h,target,target_id)){
         native_ui=0;
         if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,0,0))return 0;
     }

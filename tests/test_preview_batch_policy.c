@@ -170,6 +170,37 @@ int main(void) {
     assert(!azpv_can_retire(old,0)); /* consumer can only share a pinned group */
     assert(!azpv_can_retire((AzpvBatchLife){PV_RECORDED,1},1));
     AzvisTail tail={0};
+    AznurHdrTail ui;
+    aznht_begin(&ui,100,1000,11,20,200);
+    /* HDR output transitions may precede the composite read transition. */
+    aznht_barrier(&ui,100,1000,1,1,30,0,4);
+    aznht_work(&ui,101,1001,AZTAIL_CLEAR,30);
+    aznht_clear(&ui,101,1001,30,300,1);
+    aznht_barrier(&ui,101,1001,1,1,20,4,192);
+    aznht_work(&ui,102,1002,AZTAIL_FINAL,30);
+    assert(aznht_proven(&ui,102,1002,11,20,200,30,300,192));
+    assert(!aznht_proven(&ui,102,1003,11,20,200,30,300,192));
+    assert(!aznht_proven(&ui,102,1002,12,20,200,30,300,192));
+    assert(!aznht_proven(&ui,102,1002,11,20,201,30,300,192));
+    assert(!aznht_proven(&ui,102,1002,11,20,200,30,301,192));
+    assert(!aznht_proven(&ui,102,1002,11,20,200,30,300,4));
+    /* Already-RT output is supported only with independently verified clear. */
+    aznht_begin(&ui,100,1000,11,20,200);
+    aznht_barrier(&ui,100,1000,1,1,20,4,128);
+    aznht_work(&ui,101,1001,AZTAIL_CLEAR,30);
+    aznht_clear(&ui,101,1001,30,300,1);
+    aznht_work(&ui,102,1002,AZTAIL_FINAL,30);
+    assert(aznht_proven(&ui,102,1002,11,20,200,30,300,128));
+    for(unsigned bad=0;bad<6;++bad){
+        aznht_begin(&ui,100,1000,11,20,200);
+        aznht_barrier(&ui,100,1000,1,bad!=0,20,4,128);
+        if(bad==1)aznht_barrier(&ui,100,1000,0,0,0,0,0);
+        if(bad==2)aznht_barrier(&ui,100,1000,1,1,99,0,4);
+        aznht_work(&ui,101,1001,bad==3?AZTAIL_OTHER:AZTAIL_CLEAR,30);
+        aznht_clear(&ui,101,1001,30,300,bad!=4);
+        aznht_work(&ui,102,bad==5?1003:1002,AZTAIL_FINAL,30);
+        assert(!aznht_proven(&ui,102,1002,11,20,200,30,300,128));
+    }
     azvis_tail_begin(&tail,210,1);
     azvis_tail_barrier(&tail,210,1,1,1,4,128);
     azvis_tail_barrier(&tail,210,1,1,2,2048,4);

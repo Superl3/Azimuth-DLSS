@@ -68,6 +68,24 @@ int main(void){
     D3D12_CPU_DESCRIPTOR_HANDLE source_cpu={0x1000},dest_cpu={0x2040},target_cpu={0x3000};
     sr_trace_srv(&scene,NULL,source_cpu);sr_trace_copy_descriptors(&dev,1,&dest_cpu,NULL,1,&source_cpu,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     AztDesc *d=azt_slot(azt_heap_for_ptr(&vis),dest_cpu.ptr,0);assert(d&&d->res==&scene&&d->simple);
+    /* Optional UAV metadata follows descriptor ownership, but does not
+       enter normal SRV lookup as a resource. */
+    D3D12_CPU_DESCRIPTOR_HANDLE uav_src={0x1080},uav_dst={0x20a0};
+    azt_write_desc(uav_src.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);
+    AztDesc *ud=azt_slot(azt_heap_for_ptr(&host),uav_src.ptr,0);assert(ud&&!ud->res);
+    AztMotionUav *uv=calloc(1,sizeof(*uv));assert(uv);
+    uv->refs=1;uv->life=azt_life_get(&scene);assert(uv->life);
+    uv->resource=(uintptr_t)&scene;uv->width=960;uv->height=400;
+    ud->motion_uav=uv;
+    azt_copy_one(uav_dst.ptr,uav_src.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    AztDesc *du=azt_slot(azt_heap_for_ptr(&vis),uav_dst.ptr,0);
+    assert(du&&du->motion_uav==uv&&uv->refs==2&&!du->res);
+    azt_copy_one(uav_dst.ptr,uav_dst.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    assert(du->motion_uav==uv&&uv->refs==2);
+    sr_trace_srv(&scene,NULL,uav_src);
+    assert(!ud->motion_uav&&du->motion_uav==uv&&uv->refs==1);
+    azt_write_desc(uav_dst.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);
+    assert(!du->motion_uav&&!du->res);
     sr_trace_rtv(&target,NULL,target_cpu);
     AztRoot *r=azt_root_slot(&rs,1);r->complete=1;UINT next=0;
     azt_add_range(r,0,1,2,0,0,0,&next); /* Two non-SRV descriptors preceding t7. */

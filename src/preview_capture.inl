@@ -983,6 +983,9 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                native tail so an earlier gate cannot hide the next gap. */
             s->trace_watch_resolve=resolve;s->trace_watch_count=0;s->trace_watch_active=1;
             azvis_tail_begin(&s->trace_tail,s->trace_work_seq,(uintptr_t)target);
+            memset(&s->trace_ui_hdr_tail,0,sizeof(s->trace_ui_hdr_tail));
+            if(azvis_native_ui&&azvis_hdr&&g->visible.ui.sealed)
+                aznht_begin(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,s->trace_recording_id,(uintptr_t)target,target_id);
             if(!azsl_owned_play_compact)
                 log_msg("VISIBLE WORK_WATCH resolve=%llu list=%p recording=%llu work=%llu composite=%p privateComposite=%d",resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,(void *)target,g->visible.composite_ready);
         }
@@ -1002,7 +1005,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                 AzpvBatch *batch=preview_batch(i,cl,s->trace_recording_id);
                 ID3D12DescriptorHeap **live_heap=i<AZPV_GROUPS||!azpv_hdr_heap_pool?NULL:&azpv_hdr_heaps[i-AZPV_GROUPS];
                 int timed=preview_timing_begin(batch,2);
-                int result=batch?visible_hdr_finalize(&g->visible,cl,s,&hdr,target,resolve,copy_match,capture||fg_capture,live_heap):0;
+                int result=batch?visible_hdr_finalize(&g->visible,cl,s,&hdr,target,target_id,resolve,copy_match,capture||fg_capture,live_heap):0;
                 preview_timing_end(batch,2,timed,result==1);
                 if(result==1)routed=1;
                 if(result==1&&fg_capture){

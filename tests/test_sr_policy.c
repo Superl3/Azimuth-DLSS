@@ -25,6 +25,13 @@ int main(void) {
     assert(azmt_sample_due(1,2616,2736));
     assert(!azmt_sample_due(AZMT_GAP_SAMPLES,2616,2736));
     assert(!azmt_sample_due(0,2616,2615));
+    assert(azmt_gap_sample_due(0,0,2616,2616));
+    assert(azmt_gap_sample_due(1,1,2616,2617));
+    assert(azmt_gap_sample_due(2,2,2616,2624));
+    assert(azmt_gap_sample_due(5,11,2616,3816));
+    assert(!azmt_gap_sample_due(6,6,2616,3816));
+    assert(!azmt_gap_sample_due(0,12,7935,7935));
+    assert(!azmt_gap_sample_due(0,0,7935,7934));
     assert(azmt_capture_allowed(1,1,1,0));
     assert(!azmt_capture_allowed(0,1,1,0));
     assert(!azmt_capture_allowed(1,0,1,0));

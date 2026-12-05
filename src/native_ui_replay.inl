@@ -260,7 +260,7 @@ static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *
     real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,s->has_dsv?&s->dsv:NULL);
     real_RSSetViewports(cl,s->num_vp,s->vp);real_RSSetScissorRects(cl,s->num_sc,s->sc);
 }
-static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
+static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target,uint64_t target_id){
     if(!azvis_native_ui)return "disabled";
     if(!s->ui_pass_known||s->ui_pass_active)return "renderpass";
     if(!v->ui.tail.draws)return "no_recorded_draw";
@@ -272,8 +272,48 @@ static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,con
         aznur_adjacent(v->ui.composite_serial,s->ui_work_serial,1);
     int clear=azvis_tail_proven(&s->trace_tail,v->composite_work,s->trace_work_seq,h->image,(uintptr_t)target)&&
         aznur_adjacent(v->ui.composite_serial,s->ui_work_serial,2);
-    return adjacent||clear?NULL:"final_not_adjacent";
+    int hdr_clear=s->trace_ui_hdr_tail.start==v->composite_work&&s->trace_ui_hdr_tail.serial==v->ui.composite_serial&&
+        aznht_proven(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,s->trace_recording_id,
+        h->image,h->image_id,(uintptr_t)target,target_id,(unsigned)h->image_state);
+    return adjacent||clear||hdr_clear?NULL:"final_not_adjacent";
 }
-static int aznur_final_ready(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
-    return aznur_final_reason(v,s,h,target)==NULL;
+static int aznur_final_ready(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target,uint64_t target_id){
+    return aznur_final_reason(v,s,h,target,target_id)==NULL;
+}
+/* First few failing and newly admitted tails, independent of compact logging.
+   Values are diagnostic only; never use a retained CPU address as admission. */
+static void aznur_final_evidence(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,
+                                 ID3D12Resource *target,uint64_t target_id,uint64_t resolve,const char *reason){
+    const AznurHdrTail *t=&s->trace_ui_hdr_tail;
+    log_msg("UI NATIVE_TAIL resolve=%llu reason=%s recording=%llu compositeWork=%llu finalWork=%llu compositeSerial=%llu finalSerial=%llu currentSerial=%llu suffixWork=%llu suffixSerial=%llu suffixDraws=%u restarts=%u oldTailStage=%u hdrInvalid=%u hdrSourceRead=%u hdrClear=%u hdrFinal=%u hdrLost=%u image=%p imageId=%llu output=%p outputId=%llu clear=%p clearId=%llu imageState=%u",
+        (unsigned long long)resolve,reason,s->trace_recording_id,v->composite_work,s->trace_work_seq,
+        (unsigned long long)v->ui.composite_serial,(unsigned long long)s->ui_work_serial,(unsigned long long)aznur_current_serial(),
+        (unsigned long long)v->ui.tail.work,(unsigned long long)v->ui.tail.serial,v->ui.tail.draws,v->ui.tail.restarts,
+        s->trace_tail.stage,t->invalid,t->source_read,t->cleared,t->final,t->lost,
+        (void *)h->image,(unsigned long long)h->image_id,(void *)target,(unsigned long long)target_id,
+        (void *)t->clear,(unsigned long long)t->clear_id,(unsigned)h->image_state);
+    for(unsigned i=0;i<t->events;++i){
+        const AznurHdrEvent *e=&t->event[i];
+        log_msg("UI NATIVE_TAIL_EVENT resolve=%llu index=%u kind=%u work=%llu serial=%llu resource=%p a=%u b=%u c=%u",
+            (unsigned long long)resolve,i,e->kind,(unsigned long long)e->work,(unsigned long long)e->serial,(void *)e->resource,e->a,e->b,e->c);
+    }
+    if(!aznur_work_trace)return;
+    AznurWorkEvent rows[AZNUR_WORK_HISTORY];memset(rows,0,sizeof(rows));
+    AcquireSRWLockShared(&aznur_work_lock);
+    memcpy(rows,aznur_work_history,sizeof(rows));
+    ReleaseSRWLockShared(&aznur_work_lock);
+    uint64_t first=v->ui.composite_serial,last=s->ui_work_serial;
+    if(!first||last<first)return;
+    if(last-first>=AZNUR_WORK_HISTORY){
+        log_msg("UI NATIVE_WORK_HISTORY_TRUNCATED resolve=%llu delta=%llu capacity=%u",(unsigned long long)resolve,(unsigned long long)(last-first),AZNUR_WORK_HISTORY);
+        first=last-(AZNUR_WORK_HISTORY-1u);
+    }
+    for(uint64_t serial=first;;++serial){
+        const AznurWorkEvent *e=&rows[serial%AZNUR_WORK_HISTORY];
+        if(e->serial==serial)log_msg("UI NATIVE_WORK_EVENT resolve=%llu serial=%llu list=%p recording=%llu work=%llu method=%s dst=%p src=%p pso=%p",
+            (unsigned long long)resolve,(unsigned long long)serial,(void *)e->list,(unsigned long long)e->recording,
+            (unsigned long long)e->work,e->method,(void *)e->dst,(void *)e->src,(void *)e->pso);
+        else log_msg("UI NATIVE_WORK_MISSING resolve=%llu serial=%llu",(unsigned long long)resolve,(unsigned long long)serial);
+        if(serial==last)break;
+    }
 }

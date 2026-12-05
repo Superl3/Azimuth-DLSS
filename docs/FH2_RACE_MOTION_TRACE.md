@@ -118,3 +118,7 @@ second game was running; no display parity is inferred from SDK counts.
 ### Targeted capture on a motion gap
 
 For a separate diagnostic run, use the owned-play `MotionGapCapture=1` option together with `MotionGapTrace=1`, `SRGapTrace=1` and FG OFF. If RenderDoc is already attached and its API is available, one fresh-to-stale edge requests a capture through the existing poll path. Record the queued Resolve/QPC, actual capture file and corresponding producer/resource observations. This is only an evidence tool: it cannot identify a producer from an absent trace, and it does not authorize stale or synthesized MV. See CONFIGURATION.md for limits.
+
+### T4 follow-up coverage
+
+Lane 6 retains half/full learned-extent texture UAV bindings from bounded graphics/compute root-table inspection (all formats). CS hash, dispatch XYZ, indirect buffer lifetime if known and bundle recording identity are captured separately. Descriptor metadata is lifetime-owned and never enters ordinary SRV admission. Direct/root UAVs, buffers, incomplete/unbound/over-budget tables, shader access, indirect executed counts and bundle execution remain unproven. Six samples per episode (offsets 0,1,8,120,360,1200 resolves), maximum twelve per process; per sample 12000 draw examinations and 8192 descriptor-slot inspections. Trace candidates are not SR inputs. MotionGapCapture supports an already-loaded PIX capturer as documented in CONFIGURATION.md, in addition to RenderDoc.

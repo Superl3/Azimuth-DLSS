@@ -37,7 +37,7 @@ static int visible_work_detail_enabled(void){return !azsl_owned_play_compact&&!d
    Record the actual method and identities only in the short watched
    tail, never infer shader access from a bound descriptor. */
 static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const char *method,ID3D12Resource *dst,ID3D12Resource *src,UINT a,UINT b,UINT c,UINT d){
-    aznur_note_work(s);
+    aznur_note_work_named(s,method,dst,src);
     if(!azvis_observing()||!s)return;
     ++s->trace_work_seq;
     if(azn_output_trace_requested)azno_work(s,method,dst);
@@ -49,6 +49,14 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
             if(r){kind=AZTAIL_FINAL;target=(uintptr_t)r->resource;}
         }
         azvis_tail_work(&s->trace_tail,s->trace_work_seq,kind,target);
+        if(s->trace_ui_hdr_tail.active){
+            unsigned ui_kind=kind;
+            uintptr_t ui_target=target;
+            /* Clear proof is supplied by its hook after exact descriptor/state
+               inspection, not inferred from a currently bound OM RTV. */
+            if(!strcmp(method,"ClearRenderTargetView")){ui_kind=AZTAIL_CLEAR;ui_target=(uintptr_t)dst;}
+            aznht_work(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,ui_kind,ui_target);
+        }
     }
     if(!visible_work_detail_enabled()||!s->trace_watch_active||s->trace_watch_count>=64)return;
     ++s->trace_watch_count;
@@ -91,6 +99,9 @@ static void visible_work_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UIN
         int transition=x->Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         int full=transition&&x->Flags==D3D12_RESOURCE_BARRIER_FLAG_NONE&&x->Transition.Subresource==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         azvis_tail_barrier(&s->trace_tail,s->trace_work_seq,transition,full,transition?(uintptr_t)x->Transition.pResource:0,transition?(unsigned)x->Transition.StateBefore:0,transition?(unsigned)x->Transition.StateAfter:0);
+        aznht_barrier(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,transition,full,
+            transition?(uintptr_t)x->Transition.pResource:0,transition?(unsigned)x->Transition.StateBefore:0,
+            transition?(unsigned)x->Transition.StateAfter:0);
     }
     if(!visible_work_detail_enabled()||s->trace_watch_count>=64)return;
     for(UINT i=0;i<n&&s->trace_watch_count<64;++i){

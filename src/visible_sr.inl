@@ -11,13 +11,27 @@
 static unsigned azvis_ms=10000u;
 static int azvis_owned_session,azvis_lean_hdr,azvis_hud_precompute,azvis_hud_fast_path,azvis_native_ui;
 static volatile LONG64 aznur_serial;
+static int aznur_work_trace;
+#define AZNUR_WORK_HISTORY 128u
+typedef struct {uint64_t serial,recording,work;uintptr_t list,pso,dst,src;const char *method;} AznurWorkEvent;
+static SRWLOCK aznur_work_lock=SRWLOCK_INIT;
+static AznurWorkEvent aznur_work_history[AZNUR_WORK_HISTORY];
+static void aznur_note_work_named(ListState *s,const char *method,ID3D12Resource *dst,ID3D12Resource *src){
+    if(!azvis_native_ui)return;
+    uint64_t serial=(uint64_t)InterlockedIncrement64(&aznur_serial);
+    if(s)s->ui_work_serial=serial;
+    if(!aznur_work_trace)return;
+    AznurWorkEvent e={serial,s?s->trace_recording_id:0,s?s->trace_work_seq+1:0,
+        s?(uintptr_t)s->list:0,s?(uintptr_t)s->pso:0,(uintptr_t)dst,(uintptr_t)src,method};
+    AcquireSRWLockExclusive(&aznur_work_lock);
+    AznurWorkEvent *slot=&aznur_work_history[serial%AZNUR_WORK_HISTORY];
+    if(slot->serial<serial)*slot=e;
+    ReleaseSRWLockExclusive(&aznur_work_lock);
+}
 /* Every observed native work event advances the opt-in serial; no extra
    tracking or atomics on the normal path. */
 static void aznur_note_work(ListState *s){
-    if(azvis_native_ui){
-        uint64_t serial=(uint64_t)InterlockedIncrement64(&aznur_serial);
-        if(s)s->ui_work_serial=serial;
-    }
+    aznur_note_work_named(s,"unclassified",NULL,NULL);
 }
 static uint64_t aznur_current_serial(void){return (uint64_t)InterlockedCompareExchange64(&aznur_serial,0,0);}
 typedef struct {
@@ -63,6 +77,7 @@ static int azvis_window_locked(void){
             (azvis_owned_session?dlss_owned_sr_active():GetTickCount64()-azdbg.started_ms<azvis_ms));
 }
 static void visible_init(void){
+    aznur_work_trace=azsl_d61_env(L"FH2_UI_TRACE");
     char b[8];DWORD n=GetEnvironmentVariableA("FH2_LEAN_HDR",b,sizeof(b));
     azvis_lean_hdr=n==1&&b[0]=='1';
     azvis_hud_precompute=azsl_d61_env(L"FH2_HUD_PRECOMPUTE");

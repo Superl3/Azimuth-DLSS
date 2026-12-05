@@ -193,6 +193,36 @@ static void debug_rdc_request(uint64_t now,int enabled,const char *reason,uint64
         azdbg_rdc_frames,reason,(unsigned long long)resolve,azvis_qpc());
 }
 static void debug_rdc_trigger(uint64_t now){debug_rdc_request(now,azdbg_renderdoc,"manual_or_auto",0);}
+/* PIX's documented PIXGpuCaptureNextFrames wrapper resolves CaptureNextFrame
+   in the already-loaded capturer. Never load/inject it here. An explicit
+   existing output directory is required and only one frame is requested. */
+static void debug_motion_gap_capture(uint64_t now,uint64_t resolve){
+    if(GetModuleHandleW(L"renderdoc.dll")){
+        debug_rdc_request(now,1,"motion_gap",resolve);return;
+    }
+    HMODULE pix=GetModuleHandleW(L"WinPixGpuCapturer.dll");
+    if(!pix){log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=no_loaded_capture_api",(unsigned long long)resolve);return;}
+    typedef HRESULT (WINAPI *PixNext)(PCWSTR,UINT32);
+    PixNext next=(PixNext)(void *)GetProcAddress(pix,"CaptureNextFrame");
+    wchar_t dir[MAX_PATH],absolute[MAX_PATH],path[MAX_PATH];
+    DWORD n=GetEnvironmentVariableW(L"FH2_MOTION_PIX_CAPTURE_DIR",dir,MAX_PATH);
+    if(!next||!n||n>=MAX_PATH){
+        log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=pix_api_or_directory",(unsigned long long)resolve);return;
+    }
+    n=GetFullPathNameW(dir,MAX_PATH,absolute,NULL);
+    DWORD attrs=n&&n<MAX_PATH?GetFileAttributesW(absolute):INVALID_FILE_ATTRIBUTES;
+    if(!n||n>=MAX_PATH||attrs==INVALID_FILE_ATTRIBUTES||!(attrs&FILE_ATTRIBUTE_DIRECTORY)||n>MAX_PATH-80){
+        log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=pix_directory_invalid",(unsigned long long)resolve);return;
+    }
+    int written=swprintf(path,MAX_PATH,L"%ls\\fh2-mv-%lu-%llu-%llu.wpix",absolute,GetCurrentProcessId(),
+        (unsigned long long)resolve,(unsigned long long)now);
+    if(written<0||written>=MAX_PATH||GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES){
+        log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=pix_path_conflict",(unsigned long long)resolve);return;
+    }
+    HRESULT hr=next(path,1);
+    log_msg("SR MV_PIX_REQUEST resolve=%llu hr=%08lx qpc=%lld frames=1 fileVerified=0 displayVerified=0",
+        (unsigned long long)resolve,(unsigned long)hr,azvis_qpc());
+}
 static int debug_trace_begin_locked(uint64_t now) {
     if(!azdebug_begin(&azdbg,azdbg_limit,now,azdbg_ms))return 0;
     if(azvis_enabled&&azdbg.id==1){InterlockedExchange(&azvis_trace_active,1);log_msg("VISIBLE TRIAL_BEGIN firstResolveAfter=%llu qpc=%lld retainedSwapchainRefs=0",azt_frame,azvis_qpc());}
@@ -266,7 +296,7 @@ static void debug_trace_poll(void) {
     if(gap){
         if(!azvis_owned_session||azsl_fg_requested_for_blur()!=0)
             log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=fg_or_mode",(unsigned long long)gap);
-        else debug_rdc_request(now,1,"motion_gap",gap);
+        else debug_motion_gap_capture(now,gap);
     }
     preview_poll();
     if(azdbg_rdc_pending && azdbg_rdc_api){

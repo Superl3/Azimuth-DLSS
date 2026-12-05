@@ -519,6 +519,7 @@ typedef struct {
     unsigned trace_watch_count;
     int trace_watch_active;
     AzvisTail trace_tail;
+    AznurHdrTail trace_ui_hdr_tail;
     AzvisBufferSamples trace_backbuffer_draws;
     D3D_PRIMITIVE_TOPOLOGY trace_topology;
     UINT trace_queries;
@@ -536,6 +537,7 @@ static int mt_enabled(void){
 static void mt_lifecycle(unsigned kind,ID3D12GraphicsCommandList *cl,const ListState *old,ID3D12PipelineState *pso,unsigned long long epoch);
 static void mt_draw(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,int role,int variant,UINT n,UINT instances,const void *other);
 static void mt_indirect(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 offset);
+static void mt_dispatch(ID3D12GraphicsCommandList *cl,ListState *s,UINT x,UINT y,UINT z);
 static uint64_t mt_submit_begin(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists);
 static void mt_submit_end(uint64_t call);
 static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s);

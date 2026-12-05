@@ -46,6 +46,19 @@ typedef struct {
     AzmetaLife *life;
     unsigned desc_head,ambiguous;
 } AztHeap;
+/* Optional, diagnostic-only UAV metadata. Keep it separate from res/life:
+   legacy SRV admission must never mistake a UAV for a readable SRV. */
+typedef struct {
+    unsigned refs,mip,plane,dimension;
+    AztLifetime *life;
+    uintptr_t resource;
+    uint64_t width;
+    unsigned height,format;
+} AztMotionUav;
+static void azt_motion_uav_hold(AztMotionUav *u){if(u)++u->refs;}
+static void azt_motion_uav_drop(AztMotionUav *u){
+    if(u&&!--u->refs){azt_life_drop(u->life);free(u);}
+}
 typedef struct {
     SIZE_T handle;
     unsigned long long generation;
@@ -58,6 +71,7 @@ typedef struct {
     uint64_t cbv_address;
     UINT cbv_bytes;
     unsigned next_bucket,next_heap;
+    AztMotionUav *motion_uav;
 } AztDesc;
 typedef struct { UINT root, offset, count, reg, space; } AztRange;
 typedef struct AztRoot {
@@ -224,7 +238,7 @@ static void azt_desc_release_heap(AztHeap *h){
         while(*link&&*link!=i)link=&azt_descs[*link-1].next_bucket;
         if(*link!=i){azt_overflow_at("descriptor_unlink");return;}
         *link=d->next_bucket;
-        azt_life_drop(d->life);
+        azt_life_drop(d->life);azt_motion_uav_drop(d->motion_uav);
         memset(d,0,sizeof(*d));d->next_bucket=azt_desc_free;azt_desc_free=i;
         --azt_desc_used;++azt_desc_reclaimed;
     }
@@ -351,6 +365,7 @@ static void azt_write_desc(SIZE_T handle,UINT type,ID3D12Resource *res,DXGI_FORM
         AztLifetime *life=res?azt_life_get(res):NULL;
         if(res&&!life&&azt_state_identity_errors++<8u)log_msg("SR STATE IDENTITY_UNKNOWN operation=descriptor resource=%p handle=%p resolve=%llu qpc=%lld",(void *)res,(void *)handle,azt_frame,azt_life_qpc());
         azt_life_drop(d->life);d->life=life;
+        azt_motion_uav_drop(d->motion_uav);d->motion_uav=NULL;
         d->res=res;d->desc=rd;d->format=format;d->simple=(unsigned)(simple!=0);d->shadow_valid=0;
         d->cbv_address=0;d->cbv_bytes=0;
     }
@@ -378,6 +393,7 @@ static void azt_copy_one(SIZE_T dst,SIZE_T src,UINT type) {
     if (!d) return;
     /* Retain before dropping, including a legal metadata self-copy. */
     AztLifetime *life=s?s->life:NULL;azt_life_hold(life);azt_life_drop(d->life);d->life=life;
+    AztMotionUav *u=s?s->motion_uav:NULL;azt_motion_uav_hold(u);azt_motion_uav_drop(d->motion_uav);d->motion_uav=u;
     if (s) {d->res=s->res;d->desc=s->desc;d->format=s->format;d->simple=s->simple;d->cbv_address=s->cbv_address;d->cbv_bytes=s->cbv_bytes;}
     else {d->res=NULL;d->simple=0;d->format=DXGI_FORMAT_UNKNOWN;d->cbv_address=0;d->cbv_bytes=0;memset(&d->desc,0,sizeof(d->desc));}
     if(azt_shadow_copy&&type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
