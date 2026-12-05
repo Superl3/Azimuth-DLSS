@@ -14,7 +14,7 @@ class NativeSR(unittest.TestCase):
         probe=sl.split("static int azsl_chain_probe(",1)[1]
         self.assertLess(probe.index("!azp_managed_allowed(azp_mode)"),probe.index("LoadLibraryExW"))
         self.assertIn("return azp_managed_allowed(azp_mode)&&azsl_managed_chain",sl)
-        self.assertIn("return azp_managed_allowed(azp_mode)&&(!azsl_lean_fg",sl)
+        self.assertIn("return !azp_sr_only&&azp_managed_allowed(azp_mode)&&(!azsl_lean_fg",sl)
     def test_native_present_never_calls_sidecar(self):
         src=read("src/present_trace.inl")
         for name,call in (("azdx_present(", "original(sc,sync,flags)"),("azdx_present1(", "original(sc,sync,flags,params)")):

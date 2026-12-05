@@ -21,6 +21,7 @@ int dlss_sr_debug_mode(void);
 int dlss_sr_preview_mode(void);
 int dlss_sr_play_mode(void);
 int hooks_sr_accept_profile(unsigned rw,unsigned rh,unsigned ow,unsigned oh);
+int hooks_sr_managed_profile(unsigned w,unsigned h);
 int dlss_sr_lod_bias(float *bias);
 void hooks_lod_profile_report(unsigned rw,unsigned rh,unsigned ow,unsigned oh);
 int dlss_sr_play_available(void);

@@ -35,6 +35,7 @@
 #include "streamline_owned_preflight_policy.h"
 #include "owned_tag_policy.h"
 #include "streamline_chain_policy.h"
+#include "../src/owned_resolution_policy.h"
 #include "../src/freeze_trace_api.h"
 using Microsoft::WRL::ComPtr;
 #define AZEXPORT extern "C" __declspec(dllexport)
@@ -54,7 +55,9 @@ struct FreezeBoundary {
     void finish(HRESULT hr=S_OK){if(entry){freeze_end(entry,static_cast<int32_t>(hr));entry=nullptr;}}
     ~FreezeBoundary(){finish();}
 };
-constexpr unsigned slots=12, d13_max_samples=3, rw=2592,rh=1080,ow=3840,oh=1600;
+constexpr unsigned slots=12, d13_max_samples=3;
+unsigned rw=2592,rh=1080,ow=3840,oh=1600;
+std::atomic<bool> sr_only_dynamic{false},sr_resolution_ready{false};
 constexpr GUID unwrap_guid={0x7f2c9a11,0x3b4e,0x4d6a,{0x81,0x2f,0x5e,0x9c,0xd3,0x7a,0x1b,0x42}};
 constexpr GUID cookie_guid={0x5505b313,0x928e,0x4d53,{0x85,0x42,0x01,0x47,0x6a,0xf2,0x73,0x50}};
 template<class T> ComPtr<T> native(IUnknown *o){
@@ -195,6 +198,7 @@ bool chain_current(azchain::Stamp stamp){
     return azchain::publishable(stamp,chain_stamp(),chain_resizing||chain_color_changing);
 }
 void invalidate_chain_cache(){
+    sr_resolution_ready.store(false);
     ++chain_revision;chain_cached=false;chain_interface=nullptr;chain_resources={};
     shape=false;uav_probe=false;
 }
@@ -980,7 +984,8 @@ struct ChainQuery {
     PhysicalQuery physical;
     bool geometry()const{
         return SUCCEEDED(qi)&&chain&&SUCCEEDED(desc_hr)&&desc.Width==ow&&desc.Height==oh&&
-            desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM&&desc.BufferCount==3;
+            desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM&&desc.BufferCount==3&&
+            (!sr_only_dynamic.load()||(desc.SampleDesc.Count==1&&!desc.SampleDesc.Quality&&desc.SwapEffect==DXGI_SWAP_EFFECT_FLIP_DISCARD));
     }
 };
 bool uav_desc(const D3D12_RESOURCE_DESC &d){
@@ -1016,7 +1021,7 @@ void query_chain(IDXGISwapChain1 *sc,ChainQuery &q,bool current,uint64_t call){
         if(q.buffers[i])q.native_desc[i]=q.buffers[i]->GetDesc();
         uav=uav&&uav_desc(q.wrapped_desc[i])&&uav_desc(q.native_desc[i]);
     }
-    if(uav&&q.physical_requested)query_physical_buffers(sc,q.physical,call);
+    if((uav||sr_only_dynamic.load())&&q.physical_requested)query_physical_buffers(sc,q.physical,call);
     if(current){
         lock_event("managed_GetIndex_recheck","enter",call);
         q.recheck=q.chain->GetCurrentBackBufferIndex();
@@ -1065,7 +1070,7 @@ bool publish_chain(ChainQuery &q){
         log("FG CHAIN_CHECK generation=%llu check=1 chain=%p qiHr=%08lx descHr=%08lx width=%u height=%u format=%u buffers=%u descOK=%d shape=%d uavProbe=%d revision=%llu cached=%d qpc=%lld",
             generation,managed,(unsigned long)q.qi,(unsigned long)q.desc_hr,q.desc.Width,q.desc.Height,(unsigned)q.desc.Format,q.desc.BufferCount,q.geometry(),shape,uav_probe,chain_revision,chain_cached,qpc());
     }
-    if(chain_cached&&uav_probe&&q.physical_requested)publish_physical_buffers(q.physical);
+    if(chain_cached&&(uav_probe||sr_only_dynamic.load())&&q.physical_requested)publish_physical_buffers(q.physical);
     return chain_cached;
 }
 bool refresh_chain(IDXGISwapChain1 *sc,TraceGuard &g,ChainQuery &q,bool current,uint64_t call=0){
@@ -1073,15 +1078,18 @@ bool refresh_chain(IDXGISwapChain1 *sc,TraceGuard &g,ChainQuery &q,bool current,
         lock_event("chain_query","reject_nested_or_transition",call);return false;
     }
     q.stamp=chain_stamp();q.full=!chain_cached;q.cached_uav=uav_probe;
-    q.physical_requested=verify_physical_output&&physical_generation!=generation;
+    q.physical_requested=(verify_physical_output||sr_only_dynamic.load())&&physical_generation!=generation;
     if(!azchain::observe_unlocked(g,metadata_depth,[&]{query_chain(sc,q,current,call);}))return false;
     if(!chain_current(q.stamp)){
         log("FG CHAIN_QUERY_REJECT call=%llu reason=stale_stamp capturedGeneration=%llu generation=%llu capturedRevision=%llu revision=%llu qpc=%lld",
             call,q.stamp.generation,generation,q.stamp.revision,chain_revision,qpc());
         return false;
     }
-    if(!publish_chain(q)||q.chain.Get()!=chain_interface)return false;
-    if(!current)return true;
+    if(!publish_chain(q)||q.chain.Get()!=chain_interface){if(sr_only_dynamic.load())sr_resolution_ready.store(false);return false;}
+    if(!current){
+        if(sr_only_dynamic.load())sr_resolution_ready.store(chain_cached&&physical_generation==generation&&managed_color_ready());
+        return true;
+    }
     if(q.index>=3||!q.buffers[q.index]||!q.wrapped[q.index]||FAILED(q.buffer_hr))return false;
     const auto i=q.index;
     auto *n=q.buffers[i].Get();
@@ -1099,6 +1107,7 @@ bool refresh_chain(IDXGISwapChain1 *sc,TraceGuard &g,ChainQuery &q,bool current,
         log("FG CHAIN_QUERY_REJECT call=%llu reason=current_buffer generation=%llu revision=%llu index=%u recheck=%u expected=%p actual=%p cookie=%llu qpc=%lld",
             call,generation,chain_revision,i,q.recheck,chain_resources[i],n,seen,qpc());
     }
+    if(sr_only_dynamic.load())sr_resolution_ready.store(matches&&chain_cached&&physical_generation==generation&&managed_color_ready());
     return matches;
 }
 #include "streamline_camera.inl"
@@ -1217,6 +1226,25 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     ChainQuery chain_query;
     TraceGuard guard("create_chain");
     if(!factory||!queue_arg||!desc||!result||managed)return E_INVALIDARG;
+    if(env(L"FH2_OWNED_PLAY")){
+        char render[32]{},output[32]{};
+        DWORD rn=GetEnvironmentVariableA("AZIMUTH_SR_RENDER",render,sizeof(render));
+        DWORD on=GetEnvironmentVariableA("AZIMUTH_SR_OUTPUT",output,sizeof(output));
+        AzOwnedResolution p{};
+        const bool allow_720=env(L"FH2_ALLOW_UNSUPPORTED_720");
+        if(!rn||rn>=sizeof(render)||!on||on>=sizeof(output)||
+           !azres_from_strings(render,output,allow_720,&p)||
+           !azres_chain_input(p,AzSRSize{desc->Width,desc->Height}))return E_INVALIDARG;
+        const bool dynamic=azres_sr_only(p);
+        wchar_t start[2]{};
+        if(dynamic&&(!env(L"FH2_OWNED_SR_ONLY")||
+           GetEnvironmentVariableW(L"FH2_OWNED_FG_START",start,2)!=1||start[0]!=L'0'))return E_INVALIDARG;
+        rw=desc->Width;rh=desc->Height;ow=p.output.w;oh=p.output.h;
+        sr_only_dynamic.store(dynamic);
+    }else if(desc->Width!=rw||desc->Height!=rh)return E_INVALIDARG;
+    if(desc->BufferCount!=3||desc->Format!=DXGI_FORMAT_R10G10B10A2_UNORM||
+       desc->SwapEffect!=DXGI_SWAP_EFFECT_FLIP_DISCARD||desc->SampleDesc.Count!=1||
+       desc->SampleDesc.Quality||(fs&&!fs->Windowed))return E_INVALIDARG;
     *result=nullptr;
     auto q=native<ID3D12CommandQueue>(queue_arg);
     if(!q||q->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT)return E_INVALIDARG;
@@ -1286,6 +1314,10 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     read_on_physical_writer=trace_physical_transfer&&env(L"FH2_DEFERRED_WRITER_READBACK");
     burst_requested=read_on_physical_writer&&env(L"FH2_DEFERRED_FG_BURST");
     burst_reserve=burst_requested&&env(L"FH2_DEFERRED_FG_RESERVE");
+    if(sr_only_dynamic.load()){
+        enabled=false;burst_requested=false;burst_reserve=false;
+        burst_cancelled=true;
+    }
     SetLastError(ERROR_SUCCESS);
     const DWORD multiplier_n=GetEnvironmentVariableW(L"FH2_OWNED_FG_MULTIPLIER",nullptr,0);
     const DWORD multiplier_error=multiplier_n?ERROR_SUCCESS:GetLastError();
@@ -1294,6 +1326,7 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     if(!azplay::valid_multiplier(owned_multiplier))burst_cancelled=true;
     // Play does not arm any missing preflight or override the existing opt-in.
     if(owned_play_mode&&(!burst_requested||!burst_reserve||env(L"FH2_OWNED_MENU_GATE_DISABLE")))burst_cancelled=true;
+    if(sr_only_dynamic.load())log("SR RESOLUTION_CHAIN render=%ux%u output=%ux%u fgAllowed=0 startupOnly=1",rw,rh,ow,oh);
     log("FG PLAY_CONFIG enabled=%d compact=%d requestedMultiplier=%u frameCap=%s cancelled=%d qpc=%lld",
         owned_play_mode,owned_play_compact,owned_multiplier,owned_play_mode?"NONE":"BURST",burst_cancelled,qpc());
     // Default ON only for the existing explicit experimental owned-FG burst.
@@ -1355,6 +1388,7 @@ AZEXPORT void __cdecl azslRegisterQueue(ID3D12CommandQueue *wrapper){
 }
 AZEXPORT void __cdecl azslRequestStatus(){status_requested.store(true);}
 AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
+    if(sr_only_dynamic.load()&&(action==azruntime::toggle_fg||action==azruntime::cycle_mfg))return;
     // One foreground hotkey producer; CAS also preserves ordering if
     // another request is published concurrently. No SDK/DXGI or lock.
     auto old=runtime_requested.load();
@@ -1366,6 +1400,7 @@ AZEXPORT void __cdecl azslRequestRuntime(unsigned action){
 // Blur quality follows the user request, not transient SDK arm/suspend.
 // Read-only mailbox; no metadata lock or SDK call on a recording thread.
 AZEXPORT int __cdecl azslBlurFGRequested(){return owned_play_mode?(azruntime::fg(runtime_requested.load())?1:0):-1;}
+AZEXPORT int __cdecl azslResolutionReady(){return sr_resolution_ready.load()?1:0;}
 AZEXPORT int __cdecl azslReady(){std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&managed_color_ready()&&producer_ready();}
 AZEXPORT void __cdecl azslSetGameplayReady(){
     std::lock_guard<MetadataMutex> g(lock);
@@ -1390,6 +1425,7 @@ AZEXPORT int __cdecl azslNativeChain(IDXGISwapChain1 *sc,IDXGISwapChain1 **out){
 AZEXPORT void __cdecl azslChainChange(IDXGISwapChain1 *sc,int action,unsigned color,HRESULT hr){
     ChainQuery chain_query;
     TraceGuard g("chain_change",static_cast<uint64_t>(action));if(sc!=managed)return;
+    if(sr_only_dynamic.load())sr_resolution_ready.store(false);
     if(action==0){
         chain_resizing=true;invalidate_chain_cache();off("resize");++generation;menu_suspend("resize_generation",true);lineage.clear();bb={};probe_bb={};probe_view_bb={};shape=false;uav_probe=false;
     }else if(action==1){
@@ -1571,6 +1607,17 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     ChainQuery chain_query; // destroyed after g; never retain swapchain/buffer refs across Present
     TraceGuard g("before_present",call);
     if(probe_managed_only||sc!=managed||flags&DXGI_PRESENT_TEST||active.call)return 0;
+    if(sr_only_dynamic.load()){
+        // Keep FG OFF; perform actual current-buffer checks without SDK
+        // tags, owned copies, mode changes, or an extra Present.
+        const bool was_ready=sr_resolution_ready.load();
+        if(!initialized||fatal||!managed_color_ready()||
+           !refresh_chain(sc,g,chain_query,true,call))sr_resolution_ready.store(false);
+        if(was_ready!=sr_resolution_ready.load())
+            log("SR RESOLUTION_READY ready=%d generation=%llu output=%ux%u physicalQualified=%d",
+                sr_resolution_ready.load(),generation,ow,oh,physical_generation==generation);
+        return 0;
+    }
     if(metadata_depth!=1){lock_event("before_present","reject_nested",call);return 0;}
     if(verify_owned_output)poll_owned_output();
     active={};active.call=call?call:UINT64_MAX;active.gen=generation;

@@ -18,6 +18,12 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     if(GetPrivateProfileIntW(L"Play",L"Enabled",0,ini)!=1)return TRUE;
     UINT hdr=GetPrivateProfileIntW(L"Play",L"HDR",1,ini);
     UINT fg_start=GetPrivateProfileIntW(L"Play",L"FrameGeneration",1,ini);
+    UINT render_height=GetPrivateProfileIntW(L"Play",L"RenderHeight",1080,ini);
+    UINT render_width=GetPrivateProfileIntW(L"Play",L"RenderWidth",0,ini);
+    UINT force_720=GetPrivateProfileIntW(L"Play",L"AllowUnsupported720",0,ini);
+    UINT ui_trace=GetPrivateProfileIntW(L"Play",L"UITrace",0,ini);
+    UINT output_width=GetPrivateProfileIntW(L"Play",L"OutputWidth",3840,ini);
+    UINT output_height=GetPrivateProfileIntW(L"Play",L"OutputHeight",1600,ini);
     wchar_t presentation[32];
     DWORD pn=GetPrivateProfileStringW(L"Play",L"PresentationMode",L"ManagedFG",presentation,ARRAYSIZE(presentation),ini);
     AzPresentationMode selected=pn&&pn<ARRAYSIZE(presentation)-1?azp_parse(presentation):AZP_INVALID;
@@ -51,8 +57,12 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT area_down=GetPrivateProfileIntW(L"Quality",L"PostFXAreaDownsample",0,ini);
     UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
-    if(selected==AZP_INVALID||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
-        log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile");return TRUE;
+    AzOwnedResolution resolution={0};
+    int valid_resolution=azres_from_ini(render_width,render_height,(AzSRSize){output_width,output_height},force_720,&resolution);
+    if(ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
+        SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
+        SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
+        log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile nativeFallback=1");return TRUE;
     }
     swprintf(sidecar,ARRAYSIZE(sidecar),L"%ls\\azimuth_streamline_live.dll",exe);
     swprintf(runtime,ARRAYSIZE(runtime),L"%ls\\azimuth-streamline",exe);
@@ -62,9 +72,14 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
        (GetFileAttributesW(sidecar)==INVALID_FILE_ATTRIBUTES||
         GetFileAttributesW(interposer)==INVALID_FILE_ATTRIBUTES||
         (!CreateDirectoryW(logs,NULL)&&GetLastError()!=ERROR_ALREADY_EXISTS))){
-        log_msg("OWNED BOOTSTRAP_SKIPPED reason=missing_sidecar_runtime_or_log_directory");return TRUE;
+        SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
+        SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
+        log_msg("OWNED BOOTSTRAP_SKIPPED reason=missing_sidecar_runtime_or_log_directory nativeFallback=1");return TRUE;
     }
     azp_mode=selected;azp_hdr=hdr!=0;
+    azp_resolution=resolution;azp_sr_only=azres_sr_only(resolution);
+    log_msg("OWNED RESOLUTION_CONFIG automatic=%d expectedRender=%ux%u output=%ux%u srOnly=%d allowUnsupported720=%d restartRequired=1",
+        resolution.automatic,resolution.render.w,resolution.render.h,resolution.output.w,resolution.output.h,azp_sr_only,resolution.allow_720);
     azn_output_trace_requested=azp_native_sr()&&native_output_trace!=0;
     if(azp_native_sr()){
         azsl_owned_play_compact=1;
@@ -136,9 +151,17 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);
     InterlockedExchange(&azperf_compact_log,!transition_trace&&!motion_trace&&!lock_trace);
     log_msg("SR PERF_CONFIG leanHDR=%u compactLog=%d motionTrace=%u",lean_hdr,!transition_trace&&!motion_trace&&!lock_trace,motion_trace);
-    SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",L"2592x1080");
-    SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",L"3840x1600");
-    SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",L"quality");
+    wchar_t render_size[32];
+    if(resolution.automatic)lstrcpyW(render_size,L"auto");
+    else swprintf(render_size,ARRAYSIZE(render_size),L"%ux%u",resolution.render.w,resolution.render.h);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_RENDER",render_size);
+    wchar_t output_size[32];swprintf(output_size,ARRAYSIZE(output_size),L"%ux%u",output_width,output_height);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_OUTPUT",output_size);
+    SetEnvironmentVariableW(L"AZIMUTH_SR_QUALITY",azp_sr_only?
+        (!resolution.automatic&&force_720?L"performance":L"auto"):L"quality");
+    SetEnvironmentVariableW(L"FH2_OWNED_SR_ONLY",azp_sr_only?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_UI_TRACE",ui_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",force_720?L"1":L"0");
     /* Keep the validated profile and no-jitter contract. Expose the existing
        NGX preset hint and bounded dynamic-sampler LOD policy for controlled
        A/B trials; omitted values keep the established baseline. */
@@ -160,6 +183,6 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_HDR_LIVE",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"preview");
     log_msg("OWNED PRESENTATION_MODE mode=%s fgRequested=%d streamlineAllowed=%d restartRequired=1",azp_native_sr()?"NativeSR":"ManagedFG",azp_fg_start(selected,fg_start),azp_managed_allowed(selected));
-    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u lockTrace=%u render=2592x1080 output=3840x1600",hdr,multiplier,transition_trace,lock_trace);
+    log_msg("OWNED BOOTSTRAP_CONFIG source=ini hdr=%u multiplier=%u transitionTrace=%u lockTrace=%u render=%ls output=%ux%u",hdr,multiplier,transition_trace,lock_trace,render_size,output_width,output_height);
     return TRUE;
 }

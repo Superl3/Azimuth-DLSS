@@ -78,7 +78,11 @@ class NonblockingContract(unittest.TestCase):
         self.assertIn("azchain::observe_unlocked(g,metadata_depth",refresh)
         self.assertIn("chain_current(q.stamp)",refresh)
         self.assertIn("q.chain.Get()!=chain_interface",refresh)
-        self.assertIn("q.physical_requested=verify_physical_output&&physical_generation!=generation",refresh)
+        self.assertIn("q.physical_requested=(verify_physical_output||sr_only_dynamic.load())&&physical_generation!=generation",refresh)
+        self.assertIn("sr_resolution_ready.store(matches&&chain_cached&&physical_generation==generation&&managed_color_ready())",refresh)
+        self.assertIn("sr_resolution_ready.store(false)",bridge.split("void invalidate_chain_cache()",1)[1].split("}",1)[0])
+        # SR-only still requires the same unlocked query/stamp boundary, not a new wait.
+        self.assertIn("if((uav||sr_only_dynamic.load())&&q.physical_requested)query_physical_buffers",bridge)
         self.assertNotIn("->GetBuffer(",output)
         self.assertNotIn("->GetDesc1(",output)
         self.assertNotIn("->QueryInterface(",output)

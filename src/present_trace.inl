@@ -169,6 +169,9 @@ static void azdx_change_trace(IDXGISwapChain1 *sc,unsigned op,unsigned value,HRE
     azsl_change(sc,op,value,hr);azft_end(sdk,S_OK);
 }
 static void azdx_resize_guard(const char *method,void *sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt){
+    if(azp_dynamic_chain(sc)&&azvis_observing()){
+        InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("managed_resize_after_gameplay");
+    }
     if(azsl_managed_chain){if(sc==(void *)azsl_managed_chain&&azsl_change){InterlockedExchange(&azsl_profile_ready,0);azdx_change_trace(azsl_managed_chain,0,0,S_OK);}}
     else if(!azp_native_sr()&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("swapchain_resize");}
     log_msg("DXGI RESIZE_BEGIN method=%s chain=%p size=%ux%u buffers=%u fmt=%u trialDisabled=%d qpc=%lld",
@@ -208,7 +211,16 @@ static HRESULT STDMETHODCALLTYPE azdx_color(IDXGISwapChain3 *sc,DXGI_COLOR_SPACE
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain3Vtbl,SetColorSpace1));
     if(!original){azft_end(outer,E_UNEXPECTED);return E_UNEXPECTED;}
     int managed=(void *)sc==(void *)azsl_managed_chain&&azsl_change;
+    static volatile LONG managed_color=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    static volatile LONG physical_color=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if(azp_sr_only&&azp_physical_chain&&(void *)sc==(void *)azp_physical_chain&&azvis_observing()&&
+       (unsigned)InterlockedCompareExchange(&physical_color,0,0)!=(unsigned)color){
+        InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("physical_colorspace_after_gameplay");
+    }
     if(managed){
+        if(azp_sr_only&&azvis_observing()&&(unsigned)InterlockedCompareExchange(&managed_color,0,0)!=(unsigned)color){
+            InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("managed_colorspace_after_gameplay");
+        }
         azdx_change_trace(azsl_managed_chain,3,(unsigned)color,E_PENDING);
         azsl_update_ready();
     }
@@ -216,7 +228,8 @@ static HRESULT STDMETHODCALLTYPE azdx_color(IDXGISwapChain3 *sc,DXGI_COLOR_SPACE
     AzftEntry *forward=azft_begin(AZFT_COLOR,sc,NULL,NULL,color,0,0,0);
     HRESULT hr=original(sc,color);azft_end(forward,hr);
     azn_change_end(generation,0,(unsigned)color,hr);
-    if(managed){azdx_change_trace(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}
+    if(SUCCEEDED(hr)&&azp_physical_chain&&(void *)sc==(void *)azp_physical_chain)InterlockedExchange(&physical_color,(LONG)color);
+    if(managed){if(SUCCEEDED(hr))InterlockedExchange(&managed_color,(LONG)color);azdx_change_trace(azsl_managed_chain,2,(unsigned)color,hr);azsl_update_ready();}
     else if(!azp_native_sr()&&!azsl_managed_chain&&SUCCEEDED(hr)&&azvis_observing()){InterlockedExchange(&azvis_chain_changed,1);dlss_sr_play_disable("colorspace_change");}
     log_msg("DXGI COLORSPACE chain=%p value=%u hr=%08lx trialDisabled=%d qpc=%lld",(void *)sc,(unsigned)color,(unsigned long)hr,SUCCEEDED(hr)&&azvis_observing(),azvis_qpc());
     azft_end(outer,hr);return hr;
@@ -228,6 +241,7 @@ static HRESULT STDMETHODCALLTYPE azdx_fullscreen(IDXGISwapChain1 *sc,BOOL fullsc
     AzftEntry *call=azft_begin(AZFT_FULLSCREEN,sc,NULL,NULL,(uint32_t)fullscreen,0,0,(uintptr_t)target);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState));
     uint64_t generation=azn_change_begin(sc,1,0);
+    if(azp_dynamic_chain(sc)&&azvis_observing())dlss_sr_play_disable("dynamic_fullscreen_change");
     HRESULT hr=original?original(sc,fullscreen,target):E_UNEXPECTED;
     azft_end(call,hr);azn_change_end(generation,1,0,hr);return hr;
 }
@@ -236,6 +250,7 @@ static HRESULT STDMETHODCALLTYPE azdx_resize_target(IDXGISwapChain1 *sc,const DX
     AzftEntry *call=azft_begin(AZFT_RESIZE_TARGET,sc,NULL,NULL,mode?((uint64_t)mode->Width<<32)|mode->Height:0,0,0,0);
     Fn original=(Fn)azdx_original(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeTarget));
     uint64_t generation=azn_change_begin(sc,1,0);
+    if(azp_dynamic_chain(sc)&&azvis_observing())dlss_sr_play_disable("dynamic_target_change");
     HRESULT hr=original?original(sc,mode):E_UNEXPECTED;
     azft_end(call,hr);azn_change_end(generation,1,0,hr);return hr;
 }
@@ -249,7 +264,7 @@ static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     int p3=0,p13=0,r3=0,r1=0,color=0,fullscreen=0,fullscreen3=0,target=0,target3=0;
     /* One hook per vtable slot: an earlier diagnostic chain can share the
        eventual native candidate vtable. Native change tracking is a no-op outside its mode. */
-    if(native_candidate||azft_enabled()){
+    if(native_candidate||azft_enabled()||azp_dynamic_chain(sc)){
         fullscreen=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
         target=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeTarget),(void *)azdx_resize_target);
     }
@@ -257,7 +272,7 @@ static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     IDXGISwapChain3 *s3=NULL;
     if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)sc,&IID_IDXGISwapChain3,(void **)&s3))&&s3){
         id3=(uintptr_t)s3;
-        if(native_candidate||azft_enabled()){
+        if(native_candidate||azft_enabled()||azp_dynamic_chain(sc)){
             fullscreen3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,SetFullscreenState),(void *)azdx_fullscreen);
             target3=azdx_patch(VT_SLOT(s3,IDXGISwapChain3Vtbl,ResizeTarget),(void *)azdx_resize_target);
         }
@@ -270,6 +285,9 @@ static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     }
     if(native_candidate)azn_register_chain(sc,id3,p&&p1&&p3&&p13&&r&&r3&&r1&&color&&fullscreen&&fullscreen3&&target&&target3);
     if(play&&(!r||!r3||!r1||!color))dlss_sr_play_disable("resize_colorspace_hook_unavailable");
+    if(azp_dynamic_chain(sc)&&(!p||!p1||!p3||!p13||!r||!r3||!r1||!color||
+       !fullscreen||!fullscreen3||!target||!target3||id3!=(uintptr_t)sc))
+        dlss_sr_play_disable("dynamic_chain_hook_identity_unavailable");
     log_msg("DXGI TRACE_INSTALL chain=%p chain3=%p present=%d present1=%d resize=%d present3=%d present13=%d resize3=%d resize1=%d color=%d noRetainedRefs=1 qpc=%lld",
         (void *)sc,(void *)id3,p,p1,r,p3,p13,r3,r1,color,azvis_qpc());
 }

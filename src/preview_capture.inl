@@ -362,7 +362,7 @@ static void preview_reap_live(unsigned long long retire_before){
         if(!cache_ok)log_msg("PREVIEW GROUP_DISCARDED resolve=%llu slot=%u cache=0",p->resolve,g);
         if(cache_ok&&p->visible.routed){
             ++azpv_final_retired;
-            log_msg("VISIBLE FINAL_GPU_COMPLETE resolve=%llu target=%p liveSlot=%u",p->resolve,(void *)p->visible.target_id,g);
+            log_msg("VISIBLE FINAL_GPU_COMPLETE resolve=%llu target=%p liveSlot=%u qpc=%lld",p->resolve,(void *)p->visible.target_id,g,azvis_qpc());
         }
         if(dlss_sr_play_mode()){if(cache_ok&&p->visible.routed)++azpv_play_completed;else {++azpv_play_native;dlss_sr_play_miss();}}
         if(p->scene)ID3D12Resource_Release(p->scene);
@@ -1056,9 +1056,9 @@ static void preview_submit_dependency(ID3D12CommandQueue *q,AzpvBatch *b,int pri
 typedef void (STDMETHODCALLTYPE *AzpvExecute)(ID3D12CommandQueue *,UINT,ID3D12CommandList *const *);
 static void preview_forward_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists,AzpvExecute original){
     AzftEntry *call=azft_begin(AZFT_EXECUTE,q,lists&&n?lists[0]:NULL,NULL,n,0,0,0);
-    uint64_t native_trace=azno_submit_begin(q,n,lists);
+    uint64_t native_trace=azno_submit_begin(q,n,lists),ui_trace=azui_submit_begin(q,n,lists);
     original(q,n,lists);azft_end(call,S_OK);
-    azno_submit_end(native_trace);
+    azui_submit_end(ui_trace);azno_submit_end(native_trace);
 }
 static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists,AzpvExecute original) {
     if(!azpv_enabled){preview_forward_execute(q,n,lists,original);return;}
@@ -1204,10 +1204,10 @@ static void preview_poll(void) {
                     (long long)InterlockedCompareExchange64(&azpv_order_same,0,0),(long long)InterlockedCompareExchange64(&azpv_order_complete,0,0),
                     (long long)InterlockedCompareExchange64(&azpv_order_wait,0,0),(long long)InterlockedCompareExchange64(&azpv_order_removed,0,0),
                     (unsigned long long)azpv_order_untrusted);
-            log_msg("SR FINAL_COUNTS candidates=%llu routed=%llu nativeFallback=%llu submitted=%llu retiredAllFences=%llu displayVerified=0",
+            log_msg("SR FINAL_COUNTS candidates=%llu routed=%llu nativeFallback=%llu submitted=%llu retiredAllFences=%llu displayVerified=0 resolve=%llu qpc=%lld",
                 (unsigned long long)azpv_final_candidates,(unsigned long long)azpv_final_routed,
                 (unsigned long long)(azpv_final_candidates-azpv_final_routed),
-                (unsigned long long)azpv_final_submitted,(unsigned long long)azpv_final_retired);
+                (unsigned long long)azpv_final_submitted,(unsigned long long)azpv_final_retired,retire_before,azvis_qpc());
             log_msg("SR PERF_SNAPSHOT allocated=%llu reused=%llu resolve=%llu",
                 (unsigned long long)azpv_owned_snapshot_alloc,(unsigned long long)azpv_owned_snapshot_reuse,retire_before);
             log_msg("SR PERF_POOL directAlloc=%llu directReuse=%llu directRecorded=%llu fenceReuse=%llu textureReuse=%llu rtvReuse=%llu postfxReuse=%llu postfxRtvReuse=%llu srvReuse=%llu",

@@ -1507,6 +1507,7 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     }
     if(role!=ROLE_RESOLVE)mt_draw(1,cl,s,role,variant!=NULL,vc,ic,NULL);
     visible_count_work(cl,s,"DrawInstanced",NULL,NULL,vc,ic,sv,si);
+    azui_draw(cl,s,vc,ic,0,sv,0,si);
     debug_trace_draw(cl,s,vc,role);
     if (role == ROLE_RESOLVE && s) {
         mt_boundary(cl,s);
@@ -1554,6 +1555,7 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     }
     if(role!=ROLE_RESOLVE)mt_draw(2,cl,s,role,variant!=NULL,index_count,instance_count,NULL);
     visible_count_work(cl,s,"DrawIndexedInstanced",NULL,NULL,index_count,instance_count,start_index,(UINT)base_vertex);
+    azui_draw(cl,s,index_count,instance_count,1,start_index,base_vertex,start_instance);
     debug_trace_draw(cl,s,index_count,role);
     if (role == ROLE_RESOLVE && s) {
         mt_boundary(cl,s);
@@ -1695,7 +1697,10 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
         int native_candidate=azp_native_sr()&&desc&&aznp_candidate(desc->Width,desc->Height,desc->BufferCount,(unsigned)desc->Format,(unsigned)desc->SwapEffect,!fs||fs->Windowed);
         azdx_install(*sc,native_candidate);
         if(*sc==azsl_managed_chain&&azsl_native_chain){IDXGISwapChain1 *physical=NULL;
-            if(azsl_native_chain(*sc,&physical)&&physical){azdx_install(physical,0);IDXGISwapChain1_Release(physical);}}
+            if(azsl_native_chain(*sc,&physical)&&physical){
+                if(azp_sr_only)azp_physical_chain=physical;
+                azdx_install(physical,0);IDXGISwapChain1_Release(physical);
+            }else if(azp_sr_only)dlss_sr_play_disable("physical_chain_hooks_unavailable");}
     }
     return hr;
 }

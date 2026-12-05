@@ -13,7 +13,7 @@
 
 #include "nvsdk_ngx.h"
 #include "nvsdk_ngx_helpers.h"
-#include "../src/sr_experiment.h"
+#include "../src/owned_resolution_policy.h"
 
 #define EXPORT extern "C" __declspec(dllexport)
 
@@ -139,7 +139,13 @@ EXPORT int azngx_evaluate_sr(ID3D12GraphicsCommandList *cl, ID3D12Resource *colo
         if (quality != AZSR_NATIVE) {
             AzSROptimal o = {};
             if (!azngx_get_optimal(ow, oh, quality, &o, ngx_result)) return 0;
-            if (!azsr_in_range(AzSRSize{w,h}, o)) {
+            wchar_t forced[2]{};
+            const bool opt_in=GetEnvironmentVariableW(L"FH2_OWNED_PLAY",forced,2)==1&&forced[0]==L'1'&&
+                GetEnvironmentVariableW(L"FH2_OWNED_SESSION",forced,2)==1&&forced[0]==L'1'&&
+                GetEnvironmentVariableW(L"FH2_OWNED_SR_ONLY",forced,2)==1&&forced[0]==L'1'&&
+                GetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",forced,2)==1&&forced[0]==L'1';
+            const bool force_720=azres_720_override(AzSRSize{w,h},AzSRSize{ow,oh},quality,opt_in);
+            if (!azsr_in_range(AzSRSize{w,h}, o)&&!force_720) {
                 *ngx_result = (int)NVSDK_NGX_Result_FAIL_InvalidParameter;
                 return 0;
             }

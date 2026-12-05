@@ -320,7 +320,15 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
                 reason=ok?"shadow_ok":!d->shadow_valid||!d->shadow?"missing_descriptor_shadow":"shadow_type_mismatch";
             }
         }
-        if(!ok)errors|=1u<<i;
+        if(!ok){
+            errors|=1u<<i;
+            static unsigned failure_rows;
+            if(failure_rows<96u){
+                ++failure_rows;
+                log_msg("SR BINDING_FAILURE resolve=%llu req=%u stage=%u type=%u reg=%u mode=%u tableRoot=%u offset=%u physical=%u reason=%s qpc=%lld",
+                    resolve,i,q->stage,q->type,q->reg,q->mode,q->root,q->offset,physical,reason,azt_life_qpc());
+            }
+        }
         if(verbose&&(q->mode==AZRB_DIRECT||q->mode==AZRB_CONSTANT))log_msg("POSTFX SR_ROOT_ARG resolve=%llu req=%u index=%u mode=%u cbv=0x%016llx words=0x%016llx observed=%d",resolve,i,q->root,q->mode,(unsigned long long)(q->root<AZRB_TABLES&&q->mode==AZRB_DIRECT?s->trace_graphics_cbv[q->root]:0),(unsigned long long)(q->root<AZRB_TABLES?s->trace_graphics_constant_words[q->root]:0),ok);
         if(verbose)log_msg("POSTFX SR_REQ resolve=%llu root=%p req=%u stage=%u type=%u reg=%u mode=%u tableRoot=%u offset=%u span=%u physical=%u shadow=%u shadowType=%u resource=%p ok=%d reason=%s",
             resolve,(void *)s->trace_graphics_rs,i,q->stage,q->type,q->reg,q->mode,q->root,q->offset,q->root<AZRB_TABLES?l->span[q->root]:0,
