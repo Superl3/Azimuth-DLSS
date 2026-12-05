@@ -52,6 +52,19 @@ static void azhk_read_config(void){
     }
 }
 static void azhk_poll(void){
+    /* Opt-in diagnostic hotkey. No gameplay actions; skip conflicts with
+       the configured controls. F6 is sampled using the same foreground rule. */
+    static AzHotkeyEdge phase_edge[3];
+    if(azui_requested){
+        int fg=azhk_foreground(),down=(GetAsyncKeyState(VK_F6)&0x8000)!=0;
+        unsigned mods=azhk_modifiers();
+        for(unsigned i=0;i<3;++i){
+            AzHotkey k={VK_F6,i==1?AZHK_SHIFT:i==2?AZHK_CTRL:0};
+            int clash=0;for(unsigned j=0;j<HK_COUNT;++j)clash|=azhk_same(k,azhk_keys[j]);
+            if(azhk_edge(&phase_edge[i],k,fg,down,mods)&&!clash)azui_mark(i+1);
+        }
+        azui_poll();
+    }
     const int foreground=azhk_foreground();const unsigned mods=azhk_modifiers();
     int fired[HK_COUNT];
     for(unsigned i=0;i<HK_COUNT;++i)
@@ -70,6 +83,10 @@ static void azhk_poll(void){
     const unsigned ids[]={HK_SR,HK_FG,HK_MULT,HK_BLUR,HK_STATUS};
     for(unsigned j=0;j<ARRAYSIZE(ids);++j){
         unsigned i=ids[j];if(!fired[i])continue;
+        if(azp_sr_only&&(i==HK_FG||i==HK_MULT)){
+            log_msg("HOTKEY IGNORED action=%u reason=unvalidated_resolution_sr_only restartRequired=1",j+1);
+            continue;
+        }
         if(native&&(i==HK_FG||i==HK_MULT)){
             log_msg("HOTKEY IGNORED action=%u reason=native_sr_requires_ManagedFG restartRequired=1",j+1);
             continue;
@@ -89,7 +106,7 @@ static void azhk_poll(void){
     }
 }
 static DWORD WINAPI hotkey_thread_main(LPVOID unused){
-    (void)unused;azhk_read_config();
+    (void)unused;azhk_read_config();azui_init();
     for(;;){if(dlss_sr_debug_mode())debug_trace_poll();azhk_poll();Sleep(10);}
 }
 static void ensure_hotkey_thread(void){

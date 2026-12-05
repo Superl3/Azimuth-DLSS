@@ -35,7 +35,7 @@ typedef struct {
     ID3D12DescriptorHeap *rtv,*heap;
 } AzvisFrame;
 static int azvis_window_locked(void){
-    return azvis_enabled&&!InterlockedCompareExchange(&azvis_chain_changed,0,0)&&azdbg.id==1&&
+    return azvis_enabled&&azsl_sr_geometry_ready()&&!InterlockedCompareExchange(&azvis_chain_changed,0,0)&&azdbg.id==1&&
         (dlss_sr_play_mode()?dlss_sr_play_available():
             (azvis_owned_session?dlss_owned_sr_active():GetTickCount64()-azdbg.started_ms<azvis_ms));
 }

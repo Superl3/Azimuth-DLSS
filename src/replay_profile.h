@@ -2,7 +2,7 @@
 #define AZIMUTH_REPLAY_PROFILE_H
 #include <stdint.h>
 #include <string.h>
-#include "sr_experiment.h"
+#include "owned_resolution_policy.h"
 typedef struct {unsigned rw,rh,ow,oh;int wide;} AzReplayProfile;
 /* Explicit, measured FH2 profiles only. Wide denotes dimensions, NOT HDR.
    The final PS identity decides SDR/PQ and the output signal is separate. */
@@ -12,19 +12,9 @@ static inline AzReplayProfile azrp_profile_for(const char *output){
     return (AzReplayProfile){0,0,0,0,0};
 }
 /* Exact explicit profile, bounded to 4K and near-matching aspect. */
-static inline int azrp_parse_size(const char *s,AzSRSize *o){
-    unsigned v[2]={0,0};if(!s||!o)return 0;
-    for(unsigned k=0;k<2;++k){
-        if(*s<'1'||*s>'9')return 0;
-        while(*s>='0'&&*s<='9'){if(v[k]>768u)return 0;v[k]=v[k]*10u+(unsigned)(*s++-'0');}
-        if(k==0&&*s++!='x')return 0;
-    }
-    if(*s||v[0]<320||v[1]<200||v[0]>3840||v[1]>2160)return 0;
-    *o=(AzSRSize){v[0],v[1]};return 1;
-}
+static inline int azrp_parse_size(const char *s,AzSRSize *o){return azres_parse_size(s,o);}
 static inline AzReplayProfile azrp_profile_sizes(AzSRSize r,AzSRSize o){
-    if(r.w<320||r.h<200||o.w>3840||o.h>2160||!azsr_less(r,o)||!azsr_same_aspect(r,o)||
-       r.w*3u<o.w||r.h*3u<o.h)return (AzReplayProfile){0};
+    if(!azres_pair(r,o))return (AzReplayProfile){0};
     return (AzReplayProfile){r.w,r.h,o.w,o.h,(uint64_t)o.w*o.h>1920ull*1080u};
 }
 static inline AzReplayProfile azrp_profile_request(const char *render,const char *output){

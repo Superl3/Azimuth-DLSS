@@ -22,7 +22,13 @@ int main(void){
     AzReplayProfile automatic=azrp_profile_request("auto","3840x1600");
     assert(!automatic.rw&&automatic.ow==3840&&automatic.oh==1600);
     assert(azrp_profile_sizes((AzSRSize){1728,720},(AzSRSize){3840,1600}).rw==1728);
+    assert(azrp_profile_sizes((AzSRSize){1920,800},(AzSRSize){3840,1600}).rw==1920);
+    assert(azrp_profile_sizes((AzSRSize){1280,720},(AzSRSize){1920,1080}).rw==1280);
+    assert(azrp_profile_request("auto","1920x1080").ow==1920);
     assert(!azrp_profile_sizes((AzSRSize){1728,720},(AzSRSize){3840,2160}).ow);
+    assert(!azrp_profile_sizes((AzSRSize){319,200},(AzSRSize){1920,1080}).ow);
+    assert(!azrp_profile_sizes((AzSRSize){640,360},(AzSRSize){3840,2160}).ow);
+    assert(!azrp_profile_sizes((AzSRSize){2560,1440},(AzSRSize){4096,2304}).ow);
     puts("PASS: explicit SDR/wide replay profiles, exact 27/40 coordinate scale, bounded wide RAW group");
     return 0;
 }

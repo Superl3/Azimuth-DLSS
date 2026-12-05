@@ -65,7 +65,9 @@ static unsigned sr_guide_log_budget=16;
 typedef int (*PfnNgxSetGuides)(const AzSRGuideOptions *);
 static PfnNgxSetGuides p_set_guides;
 static volatile LONG sr_play_disabled,sr_play_reset;
-static int sr_owned_runtime;
+static int sr_owned_runtime,sr_owned_dynamic;
+static volatile LONG sr_owned_disabled;
+static int sr_allow_720;
 static volatile LONG sr_owned_requested,sr_owned_applied;
 static AzSRSize sr_fixed_render;
 typedef int (*PfnNgxSetPreset)(int);
@@ -139,6 +141,8 @@ int dlss_sr_play_mode(void){return sr_play;}
 int dlss_sr_play_available(void){return sr_play&&!InterlockedCompareExchange(&sr_play_disabled,0,0);}
 void dlss_sr_play_disable(const char *reason){
     if(sr_play&&!InterlockedExchange(&sr_play_disabled,1))log_msg("SR PLAY_DISABLED reason=%s restartRequired=1",reason);
+    if(sr_owned_dynamic&&!InterlockedExchange(&sr_owned_disabled,1))
+        log_msg("SR OWNED_PROFILE_DISABLED reason=%s restartRequired=1 nativeFallback=1",reason);
 }
 void dlss_sr_play_miss(void){if(sr_play)InterlockedExchange(&sr_play_reset,1);}
 static int sr_read_guides(void){
@@ -237,6 +241,10 @@ static void sr_read_config(void) {
         sr_owned_runtime=!sr_play&&!sr_preview_jitter&&
             GetEnvironmentVariableW(L"FH2_OWNED_PLAY",owned,2)==1&&owned[0]==L'1'&&
             GetEnvironmentVariableW(L"FH2_OWNED_SESSION",session,2)==1&&session[0]==L'1';
+        wchar_t flag[2];
+        sr_owned_dynamic=sr_owned_runtime&&GetEnvironmentVariableW(L"FH2_OWNED_SR_ONLY",flag,2)==1&&flag[0]==L'1';
+        sr_allow_720=sr_owned_dynamic&&GetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",flag,2)==1&&flag[0]==L'1';
+        if(sr_owned_dynamic&&sr_blocked)dlss_sr_play_disable("invalid_owned_profile");
     }
     if (sr_mode == AZSR_ROUTE) {
         n = GetEnvironmentVariableA("AZIMUTH_SR_ROUTE_JITTER", b, sizeof(b));
@@ -343,6 +351,7 @@ unsigned long dlss_owned_sr_epoch(void){
 }
 int dlss_owned_sr_active(void){
     if(!sr_owned_runtime)return 1;
+    if(InterlockedCompareExchange(&sr_owned_disabled,0,0))return 0;
     LONG applied=InterlockedCompareExchange(&sr_owned_applied,0,0);
     return !(applied&1)&&applied==InterlockedCompareExchange(&sr_owned_requested,0,0);
 }
@@ -501,6 +510,19 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
         if (sr_mode >= AZSR_PROBE) {
             int eligible=decision!=AZSR_REJECT&&cd.SampleDesc.Count==1&&dd.SampleDesc.Count==1&&
                 md.SampleDesc.Count==1&&md.Format==DXGI_FORMAT_R16G16_FLOAT&&cd.Format==DXGI_FORMAT_R11G11B10_FLOAT;
+            if(sr_owned_dynamic){
+                eligible=eligible&&cd.Width<=UINT_MAX&&dd.Width<=UINT_MAX&&md.Width<=UINT_MAX&&
+                    cd.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&dd.Dimension==cd.Dimension&&md.Dimension==cd.Dimension&&
+                    cd.DepthOrArraySize==1&&dd.DepthOrArraySize==1&&md.DepthOrArraySize==1&&
+                    cd.MipLevels==1&&dd.MipLevels==1&&md.MipLevels==1&&
+                    !cd.SampleDesc.Quality&&!dd.SampleDesc.Quality&&!md.SampleDesc.Quality&&
+                    hooks_sr_managed_profile(f.motion.w,f.motion.h);
+                if(!eligible){
+                    need_reset=1;
+                    static unsigned geometry_misses;
+                    if(geometry_misses++<12)log_msg("SR OWNED_GEOMETRY_SKIP measured=%ux%u output=%ux%u nativeFallback=1",f.motion.w,f.motion.h,sr_output.w,sr_output.h);
+                }
+            }
             if(sr_auto_render&&!sr_armed){
                 eligible=eligible&&azrp_profile_sizes(f.motion,sr_output).ow!=0;
                 if(!azsr_stable(&sr_stable,f.motion,eligible))return 0;
@@ -537,6 +559,13 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
                     q,ok,(unsigned)rc,candidate.min_w,candidate.min_h,candidate.max_w,candidate.max_h,candidate.optimal_w,candidate.optimal_h,score>=0);
                 if(score>=0&&(best<0||score<best)){best=score;chosen=(AzSRQuality)q;o=candidate;}
             }
+            if(sr_allow_720&&azres_exact_720(sr_render,sr_output)){
+                AzSROptimal forced={0};int rc=0;
+                if(!p_optimal(ow,oh,AZSR_PERFORMANCE,&forced,&rc)){
+                    sr_blocked=1;dlss_sr_play_disable("ngx_720_optimal_query");return 0;
+                }
+                chosen=AZSR_PERFORMANCE;o=forced;
+            }
             if(chosen==AZSR_NATIVE){sr_blocked=1;dlss_sr_play_disable("ngx_no_supported_auto_quality");return 0;}
             sr_quality=chosen;
             log_msg("SR AUTO_QUALITY_SELECTED mode=%d actual=%ux%u",sr_quality,w,h);
@@ -548,12 +577,14 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
         }
         log_msg("SR NGX optimal=%ux%u min=%ux%u max=%ux%u actual=%ux%u", o.optimal_w,o.optimal_h,
             o.min_w,o.min_h,o.max_w,o.max_h,w,h);
-        if (!azsr_in_range(sr_render,o)) {
+        int force_720=azres_720_override(sr_render,sr_output,sr_quality,sr_allow_720);
+        if (!azsr_in_range(sr_render,o)&&!force_720) {
             sr_blocked = 1;
             log_msg("SR: actual render size outside selected NGX mode range; restart with supported size");
             dlss_sr_play_disable("ngx_render_outside_range");
             return 0;
         }
+        if(force_720&&!azsr_in_range(sr_render,o))log_msg("SR UNSUPPORTED_720_OVERRIDE actual=1728x720 output=3840x1600 mode=performance runtimeRangeBypassed=1");
         if(sr_auto_render&&!hooks_sr_accept_profile(w,h,ow,oh)){
             sr_blocked=1;dlss_sr_play_disable("auto_profile_replay");return 0;
         }
