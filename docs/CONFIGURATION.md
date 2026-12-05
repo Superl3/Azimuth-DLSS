@@ -148,4 +148,9 @@ For an experimental 800p run at 3840¡¿1600, use ManagedFG,
 requests a different size, the proxy records the configured height, actual
 swapchain dimensions and available executable return addresses as RVAs in
 `azimuth_dlaa.log`. The existing geometry and NGX checks still decide whether
-to apply SR. Azimuth 1.0.4 produced 1728¡¿720 in the initial 800p experiment.
+to apply SR. For the verified Azimuth 1.0.4 build, the FH2 1920¡¿800 ¡æ 3840¡¿1600
+profile installs a process-local correction at the title-start resolution
+selector. It keeps 800 only when that selector returns 720 for a request of
+800. Check `OWNED AZIMUTH_HEIGHT_FIX installed=1` and the actual scene
+resource sizes after Play. Other builds use the normal selector if the
+executable guards fail. The on-disk Azimuth executable is unchanged.

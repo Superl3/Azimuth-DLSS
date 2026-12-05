@@ -86,6 +86,7 @@ void log_msg(const char *fmt, ...) {
 
 #include "freeze_trace.inl"
 #include "streamline_live.inl"
+#include "azimuth_height_fix.inl"
 #include "owned_play_bootstrap.inl"
 
 /* ---------------------------------------------------------------- patching */

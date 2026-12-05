@@ -20,10 +20,12 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT fg_start=GetPrivateProfileIntW(L"Play",L"FrameGeneration",1,ini);
     UINT render_height=GetPrivateProfileIntW(L"Play",L"RenderHeight",1080,ini);
     UINT render_width=GetPrivateProfileIntW(L"Play",L"RenderWidth",0,ini);
+    wchar_t launcher_title[16]={0};
     UINT use_azimuth_height=GetPrivateProfileIntW(L"Play",L"UseAzimuthRenderHeight",0,ini);
     if(use_azimuth_height==1){
         wchar_t title_ini[MAX_PATH];
         swprintf(title_ini,ARRAYSIZE(title_ini),L"%ls\\data\\azimuth.ini",exe);
+        GetPrivateProfileStringW(L"launcher",L"game",L"",launcher_title,ARRAYSIZE(launcher_title),title_ini);
         wchar_t height_text[8];
         DWORD height_length=GetPrivateProfileStringW(L"title-1a96545b",L"resolution",L"",height_text,ARRAYSIZE(height_text),title_ini);
         render_height=0;
@@ -109,6 +111,11 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
         SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
         SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=missing_sidecar_runtime_or_log_directory nativeFallback=1");return TRUE;
+    }
+    if(use_azimuth_height&&selected==AZP_MANAGED_FG&&!lstrcmpiW(launcher_title,L"1a96545b")&&
+       resolution.render.w==1920&&resolution.render.h==800&&output_width==3840&&output_height==1600){
+        log_msg("OWNED AZIMUTH_HEIGHT_FIX installed=%d requested=800 nativeChoice=720",
+                azimuth_install_height_fix());
     }
     azp_mode=selected;azp_hdr=hdr!=0;
     azp_resolution=resolution;azp_sr_only=azres_sr_only(resolution);
