@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0-alpha.2 — FH2 800p SR / automatic FG development milestone (2026-12-05)
+
+Unreleased technical preview. Runtime source baseline: [dda72bb](https://github.com/Superl3/Azimuth-DLSS/commit/dda72bbabf918f86e7b198b8443ab10cf6002e1f); [Windows CI 47530303358](https://github.com/Superl3/Azimuth-DLSS/actions/runs/47530303358) PASS. The alpha.2 version update changes documentation and packaging metadata, not the runtime.
+
+### Integrated since alpha.1
+- NativeSR / ManagedFG startup separation; strict downstream native-output qualification.
+- GPU resource and descriptor pooling, fence reuse, direct SR output, LeanHDR, HUD precompute, exact native Final replacement, opt-in PostFX/blur experiments.
+- Expanded SR geometry and quality selection, passive display-pacing evidence, bounded UI replay and safe input-gap diagnostics.
+- Exact supported Azimuth 1.0.4 startup selector correction preserves saved FH2 800p; 1920×800 → 3840×1600 Performance admitted without the 720p override.
+- Opt-in 800p FG and AutoFG; same-queue, verified submitted backbuffer read preservation and render-target state restoration.
+- SRGapTrace captures producer-stage evidence at output-gap entry without admitting stale/zero MV or mismatched inputs.
+
+### Validation
+- Baseline Windows CI and 49-file experimental manifest verified. New alpha.2 packaging requires its own CI; exact CI binaries not hardware-tested.
+- Earlier local 800p runs observed SR GPU completion and automatic 2×/4× output counts. Latest 4× physical-chain PresentMon measurement: 109.1 displayed frames/s in one 28.46-second segment; individual generated frames not independently classified.
+- No certification of sustained FG, cutscene continuity, native-resolution HUD, controlled SR speedup, or full NR-to-SR lineage.
+- See [FH2 integration status](docs/FH2_INTEGRATION_STATUS.md) and [release gates](docs/RELEASE_CHECKLIST.md).
+
+### Next planned milestone: 0.3.0-alpha.3
+- Fresh same-frame cutscene input recovery, actual output-resolution UI, independent FG regression and map/race transition tests.
+- Beta remains gated on performance, visual fidelity, runtime endurance, integration CI and independent review.
+
 ## 0.3.0-alpha.1 — preparation candidate (unreleased)
 - Player README, compatibility matrix, installation/configuration and known-issue guides.
 - Configurable foreground-only F11/F8; F10 FG request and F9 status in direct FH2 profile. Safe fresh-input qualification, no forced FG.

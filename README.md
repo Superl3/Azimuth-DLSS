@@ -2,51 +2,91 @@
 
 **Unofficial NVIDIA DLAA, experimental DLSS Super Resolution and Frame Generation for Forza games running through [Azimuth](https://almost-there-games.itch.io/azimuth).**
 
-> **v0.3.0-alpha.1 — release preparation.** The main branch retains the upstream-derived DLAA baseline until integration. New functionality is on the [release candidate branch](https://github.com/Superl3/Azimuth-DLSS/tree/experiment/release-prep-v0.3.0); CI is not real-game validation. There is no stable release of the new SR/FG path yet.
+> **Development milestone: v0.3.0-alpha.2 — FH2 800p SR + automatic FG (2026-12-05).** Technical preview, not a stable release. The main branch retains the inherited DLAA baseline; follow the [alpha.2 development branch](https://github.com/Superl3/Azimuth-DLSS/tree/experiment/fh2-v0.3.0-alpha.2) and [active runtime integration](https://github.com/Superl3/Azimuth-DLSS/tree/experiment/fh2-renderheight-integration) for new functionality. Hardware evidence below comes from earlier local builds, not certification of the alpha.2 package.
 
-[Installation](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/INSTALL.md) · [Configuration and hotkeys](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/CONFIGURATION.md) · [Release gates](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/RELEASE_CHECKLIST.md) · [Development documentation](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/README.md) · [Issues](https://github.com/Superl3/Azimuth-DLSS/issues)
+[Development changelog](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/CHANGELOG.md) · [Installation](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/INSTALL.md) · [Configuration](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/CONFIGURATION.md) · [Release gates](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/RELEASE_CHECKLIST.md) · [Issues](https://github.com/Superl3/Azimuth-DLSS/issues)
 
-## Features and compatibility
+## Current development progress
 
-Engine-aware temporal inputs, inherited DLAA, experimental lower-resolution DLSS SR and an owned-input Streamline DLSS-G path. The FH2 implementation preserves the existing native HDR post-processing route and the tested ReShade-chain workflow.
+FH2 is the primary development target. The current path uses engine-aware scene color, depth, motion vectors and native HDR post-processing, with a managed Streamline DLSS-G presentation path.
+
+| Feature | Status |
+| --- | --- |
+| Legacy DLAA | Inherited FH2/FH3 support |
+| FH2 DLSS SR + native HDR | Observed in local hardware runs; continuity not yet guaranteed |
+| FH2 800p Performance | 1920×800 → 3840×1600; observed on the exact supported Azimuth 1.0.4 build, without the 720p exception |
+| Automatic FG | Opt-in 2× and 4× requests observed in separate local tests; 4× depended on an external multiplier unlocker |
+| Pre-SR NR / RenoDX | Existing chain retained; exact same-frame NR-to-SR color lineage is not yet proven |
+| Motion blur | Experimental velocity attenuation with FG-aware strength; independent visual validation pending |
+| Native-resolution HUD / UI | Experimental; no verified full-resolution displayed HUD yet |
+| NativeSR without managed swapchain | Implemented experimentally; actual output still requires verification |
+| Stability and performance | Map, race, cutscene, freeze, endurance, and controlled native-vs-SR performance tests remain open |
+
+### Latest hardware evidence — FH2 800p
+
+RTX 4080, HDR 3840×1600, internal 1920×800, Performance, existing ReShade front / RenoDX / NR configuration. Normal Azimuth startup retains the saved 800p height through an exact-build, process-local selector correction. The executable on disk is unchanged.
+
+| Local trial | Matched successful SDK queries | SR final GPU-completed pairs |
+| --- | --- | --- |
+| Automatic 2× | 540 of 544 reported 2 outputs | 565 |
+| 4× request with old forced 3× override | 1,009 of 1,020 reported 3 outputs | 1,036 |
+| Automatic 4×, game-controlled multiplier | 819 of 823 reported 4 outputs | 839 |
+
+In the last 4× run, PresentMon 2.6.0 measured 3,107 distinct display timestamps on the matching physical swapchain over 28.46 s (109.1 displayed frames/s). PresentMon labeled those rows Application; it could not independently distinguish individual generated frames. SDK counts are not display attribution. These were separate drives, not a comparative benchmark or proof of a native-vs-SR speedup.
+
+The 4× observation used external MFG Unlocker 1.12.1 with ForceMultiplier=0, Streamline 2.14.1 and FG runtime 310.9.1. The unlocker is not bundled, required for ordinary SR, or a project-wide compatibility goal.
+
+**Latest verified runtime source:** [`dda72bb`](https://github.com/Superl3/Azimuth-DLSS/commit/dda72bbabf918f86e7b198b8443ab10cf6002e1f) · [Windows CI #47530303358 (PASS)](https://github.com/Superl3/Azimuth-DLSS/actions/runs/47530303358). The CI archive and all 49 manifest files were checked; that exact package has not been exercised in-game.
+
+[Detailed milestone evidence and limitations](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/FH2_INTEGRATION_STATUS.md)
+
+## Development history and roadmap
+
+These are development milestones, not a retroactive list of published releases.
+
+| Milestone | Scope |
+| --- | --- |
+| Original DLAA | [Upstream foundation](https://github.com/a42-git/Azimuth-DLAA): FH2/FH3 DLAA |
+| SR experiments (v0.2 workstream) | [PR #1](https://github.com/Superl3/Azimuth-DLSS/pull/1), [PR #3](https://github.com/Superl3/Azimuth-DLSS/pull/3): actual NGX SR, engine input and native HDR investigations |
+| v0.3.0-alpha.1 | [PR #10](https://github.com/Superl3/Azimuth-DLSS/pull/10), [PR #11](https://github.com/Superl3/Azimuth-DLSS/pull/11): DLSS-G prototypes, owned frame pipeline, controls and first player-package preparation |
+| Integration phase | [PR #13](https://github.com/Superl3/Azimuth-DLSS/pull/13), [PR #19](https://github.com/Superl3/Azimuth-DLSS/pull/19), [PR #21](https://github.com/Superl3/Azimuth-DLSS/pull/21): lifetime, fence and pool reuse, native presentation separation, input lineage, HDR and quality work |
+| **v0.3.0-alpha.2** | [800p startup](https://github.com/Superl3/Azimuth-DLSS/commit/a3fa1b063312d7d03fee7c3525b4dd1668bf11e7), [automatic FG](https://github.com/Superl3/Azimuth-DLSS/commit/4193205c0e6c25256818168c97e94f89430111a5), [SR-gap tracing](https://github.com/Superl3/Azimuth-DLSS/commit/dda72bbabf918f86e7b198b8443ab10cf6002e1f): exact 800p and opt-in automatic FG |
+| v0.3.0-alpha.3 (planned) | Cutscene SR continuity, fresh MV/depth/color, real native-resolution HUD output, FG transition and lifetime regression tests |
+| v0.3.0-beta (planned) | Stable long-run gameplay, race/menu/cutscene transitions, NR/FG cooperation, controlled performance and quality measurements, independent review |
+
+No dates or release guarantees are assigned to planned milestones.
+
+## Compatibility
 
 | Game | DLAA | SR | FG |
 | --- | --- | --- | --- |
-| Forza Horizon 2 | Upstream support | Experimental | Experimental fixed profile |
+| Forza Horizon 2 | Upstream support | Experimental | Experimental, qualified profiles only |
 | FH2 Storm Island / Fast & Furious | Upstream support | Not separately verified | Not verified |
 | Forza Horizon 3 | Upstream support | Not verified | Not supported by FH2 path |
 | Forza Motorsport 5/6 | Not supported | Not supported | Not supported |
 
-Upstream DLAA was validated on Azimuth 1.0.3/1.0.4 for FH2 and 1.0.4 for FH3. These are inherited results, not new alpha tests. The owned FH2 profile is fixed at **2592×1080 → 3840×1600, Quality, HUD Delta, NoJitter**. Prior free-roam evidence does not certify the latest build: a CPU lock-order risk caused a reported hang; the mitigation builds, but endurance, map return, natural resize and race/cutscene tests remain open.
+Inherited DLAA was validated upstream on Azimuth 1.0.3/1.0.4 for FH2 and 1.0.4 for FH3. Exact 800p support is not a general resolution or executable patch; unknown builds and unsupported inputs must fall back.
 
-## Install the candidate
+## Developer / test packages
 
-1. Verify the original Azimuth installation launches, then close it.
-2. Download **Azimuth-DLSS-v0.3.0-alpha.1-windows-x64** from a successful [candidate Windows CI run](https://github.com/Superl3/Azimuth-DLSS/actions/workflows/sr-build.yml?query=branch%3Aexperiment%2Frelease-prep-v0.3.0). Extract separately and verify manifest and hashes.
-3. Use the supplied installer with explicit Direct or existing ReShade proxy mode. Do not overwrite an unknown front proxy. See [installation guide](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/INSTALL.md).
-4. Supply compatible official NVIDIA runtime binaries separately and turn native AA Off. Launch normally. Experimental SR and owned-play templates are disabled by default; enable only one and restart.
+There is no stable SR/FG release. For experienced testers, see the [alpha.2 Windows CI](https://github.com/Superl3/Azimuth-DLSS/actions/workflows/sr-build.yml?query=branch%3Aexperiment%2Ffh2-v0.3.0-alpha.2). Use a successful exact-commit run and verify its artifact digest, BUILD-MANIFEST.json and SHA256SUMS before installation. The player artifact is `Azimuth-DLSS-v0.3.0-alpha.2-windows-x64`; the separate developer artifact is `azimuth-sr-experimental-windows-x64`. Earlier dda72bb packages still carry the alpha.1 label; do not rename them or treat them as the new version.
 
-The package does not contain NVIDIA runtime binaries, game assets, ReShade, NR addons or multiplier unlockers.
+Back up your working installation. Preserve an existing ReShade front and known child proxy; use the explicit [installation and restoration guide](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/INSTALL.md). Supply compatible official NVIDIA runtimes separately. Experimental SR and owned-play modes start disabled in new templates; enable only one. FG starts OFF, and automatic FG is opt-in.
 
-## Controls
+The package does not include NVIDIA runtime binaries, game assets, ReShade, NR addons or multiplier unlockers.
 
-| Default | Action |
+## Controls and configuration
+
+| Binding | Action |
 | --- | --- |
-| F11 | Legacy DLAA toggle (original behavior) |
-| F10 | Request FG pause/resume in direct FH2 owned-play |
-| F9 | Log FG request, mode and capabilities |
-| F8 | Capture in eligible manual debug mode |
+| F11 | SR toggle in owned mode; legacy DLAA elsewhere |
+| F10 | Request FG pause/resume in ManagedFG |
+| F8 | Eligible manual debug capture |
+| F7 / F9 (optional) | Blur comparison / log FG status when configured |
 
-Change bindings in azimuth_controls.ini: F1–F24, optional Ctrl/Alt/Shift, or None. Foreground only; no key repeat. F10 never forces FG ON or recovers a stuck Present. FG resume needs fresh qualified inputs and valid SDK capabilities. SR resolution, quality, HDR and multiplier remain restart-only. No in-game overlay yet.
+`azimuth_controls.ini` overrides legacy hotkeys. `azimuth_sr.ini` is standalone SR; `azimuth_owned_play.ini` is experimental FH2 managed SR/FG. F10 cannot force qualification or recover a stuck Present. No stale/zero MV, unsupported geometry or fake UI masks are accepted as valid inputs.
 
-## Configuration
-
-- azimuth_controls.ini — hotkeys.
-- azimuth_sr.ini — standalone experimental SR.
-- azimuth_owned_play.ini — fixed FH2 owned SR + FG; new template requests FG OFF.
-- azimuth_debug.ini — developer-only diagnostics.
-
-Existing INIs are preserved by the installer. See [configuration](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/CONFIGURATION.md).
+For the exact 800p experiment, see [RenderHeight and AutoFG configuration](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/CONFIGURATION.md#experimental-800p-fg-and-combined-runtime-validation). NativeUIReplay remains opt-in and is restricted during FG.
 
 ## Repository layout
 
@@ -59,7 +99,7 @@ Existing INIs are preserved by the installer. See [configuration](https://github
 | tests/ | Host, GPU and evidence tests |
 | debug/, tools/ | Capture, analyzers and packaging |
 
-Build with pinned SDK sources through GitHub Actions. Player and developer artifacts are separate. The [development index](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/release-prep-v0.3.0/docs/README.md) preserves historical evidence links.
+Build with pinned SDK sources through GitHub Actions. Player and developer artifacts are separate. [Development index](https://github.com/Superl3/Azimuth-DLSS/blob/experiment/fh2-v0.3.0-alpha.2/docs/README.md).
 
 ## Credits and licenses
 

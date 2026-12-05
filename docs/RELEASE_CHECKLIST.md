@@ -1,20 +1,17 @@
-# Release gate — 0.3.0-alpha.1 (unreleased)
+# Release gates — v0.3.0-alpha.2 (unreleased)
 
-Base 5cb245da3d3fe24e575d6213a182c156b90b467b / CI 46831028441 PASS. The reported free-roam freeze on 2c8c663 motivated the lock fix. Hardware verification of the mitigation and new controls is pending.
+Historical runtime baseline dda72bb / CI 47530303358 PASS; earlier local 800p SR and automatic FG evidence is documented in [FH2_INTEGRATION_STATUS.md](FH2_INTEGRATION_STATUS.md). A documentation/version change does not promote the runtime to stable.
 
-- [ ] Exact candidate Windows CI and artifact manifest verified.
-- [ ] Clean install/restore, FH2/FH3 legacy DLAA, existing ReShade chain.
-- [ ] Config validation, foreground/hold behavior, F10 startup OFF -> ON -> OFF -> ON, F9 requested/armed status. Fresh cutoff, no stale tags/copies, no force-on.
-- [ ] FH2 long free roam beyond earlier hang boundary, map return, trace on/off, SR/NR regressions.
-- [ ] Separate race loading, cutscene, driving/return, natural resize/color change. Not exercised in prior freeze.
-- [ ] Actual displayed frames, pacing, HUD/color/NR quality, latency and memory endurance; SDK counts are not scan-out proof.
-- [ ] Independent GPU/driver/runtime matrix.
-- [ ] License and dependency review; no proprietary runtimes, game assets, dumps or personal diagnostics in package.
-- [ ] Maintainer approval before promotion/public pre-release tag.
+- [ ] Exact alpha.2 Windows CI, archive digest and manifest verified (dda72bb baseline CI and manifest already PASS).
+- [ ] Exact candidate clean install/restore, FH2/FH3 legacy DLAA and existing ReShade-chain regression.
+- [ ] FH2 normal-launch 800p SR on the exact supported build; unsupported builds and geometry safely fall back.
+- [ ] Fresh independent FG OFF, automatic 2x / 4x where runtime supports them, F10/F11 and map-return tests; no forced or stale inputs.
+- [ ] Real race/loading/menu/cutscene SR continuity, fresh MV/depth/color and safe recovery. Capture FreezeTrace and dump before ending hangs.
+- [ ] Native-resolution HUD/minimap GPU composition and displayed pixels; HDR/PostFX/blur/texture quality and NR-to-SR color lineage.
+- [ ] NativeSR output verification independent of Streamline-managed presentation.
+- [ ] Same-scene, FG-off native vs SR application FPS/frame-time baseline; then FG display pacing and latency, with frame-type limitations reported.
+- [ ] Long-duration resource/queue/fence stability, independent GPU/driver/runtime matrix and independent review.
+- [ ] License/dependency review; no proprietary runtimes, game assets, dumps or private diagnostics in package.
+- [ ] Maintainer approval before publishing a GitHub Release or promoting to beta/stable.
 
-Known limits: fixed owned profile only; FH3/DLC SR/FG unvalidated; no live SR/multiplier switching, overlay, in-place updater, unknown proxy chain support or automated runtime download. Other SDK/driver lock edges may remain.
-
-Suggested GitHub About (admin setting):
-Experimental DLAA, DLSS Super Resolution and Frame Generation for Forza via Azimuth; FH2-focused, derived from Azimuth-DLAA.
-
-Topics: azimuth, forza-horizon, dlss, dlaa, directx-12, frame-generation, game-modding.
+Known limits: only qualified profiles; 800p FG is an exact-build opt-in experiment, not arbitrary resolution support. FH3/DLC SR/FG unvalidated. No in-place updater or automated runtime download. No blanket multiplier-unlocker compatibility promise.
