@@ -152,5 +152,18 @@ to apply SR. For the verified Azimuth 1.0.4 build, the FH2 1920¡¿800 ¡æ 3840¡¿16
 profile installs a process-local correction at the title-start resolution
 selector. It keeps 800 only when that selector returns 720 for a request of
 800. Check `OWNED AZIMUTH_HEIGHT_FIX installed=1` and the actual scene
-resource sizes after Play. Other builds use the normal selector if the
-executable guards fail. The on-disk Azimuth executable is unchanged.
+resource sizes after Play. The correction is limited to FH2 HDR ManagedFG, FG off, with the saved
+height enabled, no unsupported-720 exception and no native PostFX
+replacement. It requires the exact supported Azimuth.exe SHA-256 and
+an independent hash of the mapped selector/call-site code window before
+publication. The native selector is called with its original arguments;
+only the 800 request / 720 result pair is changed. The thunk has a
+registered x64 unwind table and a normal stack epilogue. It is installed
+once at the early D3D12 bootstrap, not during live driving. An unknown
+file, changed mapped code, or failed installation skips the owned profile
+and uses the native path. If publication itself fails, rollback is attempted
+and any potentially reachable thunk is retained until process exit.
+This is not an arbitrary-version or general-purpose live code patch.
+The on-disk Azimuth executable is unchanged. Check
+OWNED AZIMUTH_HEIGHT_FIX_PROOF for the verified guards; installation
+alone is not evidence of invocation or SR output.

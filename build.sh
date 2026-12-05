@@ -18,5 +18,5 @@ mkdir -p build
     -o build/dxgi.dll \
     src/proxy.c src/hooks.c src/dlss.c src/game_profiles.c \
     src/games/fh2.c src/games/fh3.c src/dxgi.def \
-    -luser32 -lkernel32
+    -luser32 -lkernel32 -lbcrypt
 echo "built build/dxgi.dll"

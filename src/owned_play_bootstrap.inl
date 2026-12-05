@@ -28,16 +28,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
         GetPrivateProfileStringW(L"launcher",L"game",L"",launcher_title,ARRAYSIZE(launcher_title),title_ini);
         wchar_t height_text[8];
         DWORD height_length=GetPrivateProfileStringW(L"title-1a96545b",L"resolution",L"",height_text,ARRAYSIZE(height_text),title_ini);
-        render_height=0;
-        if(height_length>0&&height_length<=4){
-            for(DWORD i=0;i<height_length;++i){
-                if(height_text[i]<L'0'||height_text[i]>L'9'){
-                    render_height=0;
-                    break;
-                }
-                render_height=render_height*10+(UINT)(height_text[i]-L'0');
-            }
-        }
+        render_height=azh_saved_height(height_text,height_length);
         render_width=0;
         log_msg("OWNED AZIMUTH_HEIGHT configured=%u",render_height);
     }
@@ -83,7 +74,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
     AzOwnedResolution resolution={0};
-    int valid_resolution=use_azimuth_height<=1&&(!use_azimuth_height||render_height!=0)&&
+    int fh2_title=!lstrcmpiW(launcher_title,L"1a96545b");
+    int valid_resolution=use_azimuth_height<=1&&(!use_azimuth_height||(fh2_title&&render_height!=0))&&
         azres_from_ini(render_width,render_height,(AzSRSize){output_width,output_height},force_720,&resolution);
     wchar_t quality_ini[32]={0};
     char quality_ascii[32]={0};
@@ -112,10 +104,15 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
         SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=missing_sidecar_runtime_or_log_directory nativeFallback=1");return TRUE;
     }
-    if(use_azimuth_height&&selected==AZP_MANAGED_FG&&!lstrcmpiW(launcher_title,L"1a96545b")&&
-       resolution.render.w==1920&&resolution.render.h==800&&output_width==3840&&output_height==1600){
-        log_msg("OWNED AZIMUTH_HEIGHT_FIX installed=%d requested=800 nativeChoice=720",
-                azimuth_install_height_fix());
+    if(azh_profile(use_azimuth_height,fh2_title,selected==AZP_MANAGED_FG,hdr,fg_start,postfx,resolution)){
+        int installed=azimuth_install_height_fix();
+        log_msg("OWNED AZIMUTH_HEIGHT_FIX installed=%d requested=800 nativeChoice=720",installed);
+        if(!installed){
+            SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
+            SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
+            log_msg("OWNED BOOTSTRAP_SKIPPED reason=height_fix_unavailable nativeFallback=1");
+            return TRUE;
+        }
     }
     azp_mode=selected;azp_hdr=hdr!=0;
     azp_resolution=resolution;azp_sr_only=azres_sr_only(resolution);

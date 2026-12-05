@@ -54,6 +54,8 @@ jobs:
           ./build/test_sr_policy.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_owned_resolution_policy.c -o build/test_owned_resolution_policy.exe
           ./build/test_owned_resolution_policy.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror -municode tests/test_azimuth_height_fix.c -o build/test_azimuth_height_fix.exe -lbcrypt
+          ./build/test_azimuth_height_fix.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_native_ui_policy.c -o build/test_native_ui_policy.exe
           ./build/test_native_ui_policy.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_root_argument_policy.c -o build/test_root_argument_policy.exe
