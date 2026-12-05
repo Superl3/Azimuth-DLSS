@@ -254,10 +254,14 @@ static HRESULT STDMETHODCALLTYPE azdx_resize_target(IDXGISwapChain1 *sc,const DX
     HRESULT hr=original?original(sc,mode):E_UNEXPECTED;
     azft_end(call,hr);azn_change_end(generation,1,0,hr);return hr;
 }
+#include "display_pacing_trace.inl"
 static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
     char value[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PRESENT_TRACE",value,sizeof(value));
     int play=dlss_sr_play_mode();
-    if(!sc||(!native_candidate&&!play&&!azsl_requested()&&!azft_enabled()&&(n!=1||value[0]!='1')))return;
+    if(!sc)return;
+    if(!native_candidate&&!play&&!azsl_requested()&&!azft_enabled()&&(n!=1||value[0]!='1')){
+        azlat_install(sc);return;
+    }
     int p=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present),(void *)azdx_present);
     int p1=play?0:azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,Present1),(void *)azdx_present1);
     int r=azdx_patch(VT_SLOT(sc,IDXGISwapChain1Vtbl,ResizeBuffers),(void *)azdx_resize);
@@ -290,4 +294,5 @@ static void azdx_install(IDXGISwapChain1 *sc,int native_candidate){
         dlss_sr_play_disable("dynamic_chain_hook_identity_unavailable");
     log_msg("DXGI TRACE_INSTALL chain=%p chain3=%p present=%d present1=%d resize=%d present3=%d present13=%d resize3=%d resize1=%d color=%d noRetainedRefs=1 qpc=%lld",
         (void *)sc,(void *)id3,p,p1,r,p3,p13,r3,r1,color,azvis_qpc());
+    azlat_install(sc);
 }

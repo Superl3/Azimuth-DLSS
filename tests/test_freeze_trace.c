@@ -46,6 +46,17 @@ int main(void){
         if(e->state==AZFT_PUBLISHED&&e->id==id){assert(e->hr==(uint32_t)E_FAIL&&e->end>=e->begin);found=1;}
     }
     assert(found);
-    puts("PASS: mapped trace, 100000 concurrent calls, ring wrap, outstanding preservation, bounded overflow");
+    AzftEntry *latency=azft_begin(AZFT_DXGI_GET_WAITABLE,(void *)8,NULL,NULL,0,9,1,0);
+    assert(latency&&latency->value==0);
+    id=latency->id;azft_end_value(latency,S_OK,UINT64_C(0x123456789));
+    found=0;
+    for(unsigned i=0;i<AZFT_HISTORY_CAP;++i){
+        AzftEntry *row=&m->history[i];
+        if(row->state==AZFT_PUBLISHED&&row->id==id){
+            assert(row->kind==AZFT_DXGI_GET_WAITABLE&&row->value==UINT64_C(0x123456789)&&row->recording==9&&row->resolve==1);found=1;
+        }
+    }
+    assert(found);
+    puts("PASS: mapped trace, 100000 concurrent calls, ring wrap, outstanding preservation, bounded overflow, latency API result");
     return 0;
 }

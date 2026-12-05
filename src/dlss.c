@@ -578,7 +578,10 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
         log_msg("SR NGX optimal=%ux%u min=%ux%u max=%ux%u actual=%ux%u", o.optimal_w,o.optimal_h,
             o.min_w,o.min_h,o.max_w,o.max_h,w,h);
         int force_720=azres_720_override(sr_render,sr_output,sr_quality,sr_allow_720);
-        if (!azsr_in_range(sr_render,o)&&!force_720) {
+        int sdk_range=azsr_in_range(sr_render,o);
+        log_msg("SR RANGE_DECISION render=%ux%u output=%ux%u quality=%d sdkRange=%d exact720Override=%d admitted=%d",
+            w,h,ow,oh,sr_quality,sdk_range,!sdk_range&&force_720,sdk_range||force_720);
+        if (!sdk_range&&!force_720) {
             sr_blocked = 1;
             log_msg("SR: actual render size outside selected NGX mode range; restart with supported size");
             dlss_sr_play_disable("ngx_render_outside_range");

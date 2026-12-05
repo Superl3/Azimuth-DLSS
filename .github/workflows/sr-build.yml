@@ -78,6 +78,8 @@ jobs:
           ./build/warp-tests/test_producer_queue_order_warp.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_freeze_trace.c -o build/test_freeze_trace.exe
           ./build/test_freeze_trace.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_display_pacing_hooks.c -o build/test_display_pacing_hooks.exe
+          ./build/test_display_pacing_hooks.exe
           python tests/test_freeze_trace_reader.py
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_fh2_lifecycle_policy.c -o build/test_fh2_lifecycle_policy.exe
           ./build/test_fh2_lifecycle_policy.exe

@@ -78,11 +78,12 @@ static AzftEntry *azft_begin(unsigned kind,const void *object,const void *list,c
     }
     InterlockedIncrement64(&m->lost);return NULL;
 }
-static void azft_end(AzftEntry *e,HRESULT hr){
+static void azft_finish(AzftEntry *e,HRESULT hr,int replace_value,uint64_t value){
     if(!e)return;
     AzftMapping *m=azft_map;
     InterlockedExchange(&e->state,AZFT_WRITING);
     e->end=azft_qpc();e->hr=(uint32_t)hr;
+    if(replace_value)e->value=value;
     uint64_t n=(uint64_t)InterlockedIncrement64(&m->history_serial);
     AzftEntry *h=&m->history[(n-1)%AZFT_HISTORY_CAP];
     LONG prior=InterlockedCompareExchange(&h->state,AZFT_WRITING,AZFT_FREE);
@@ -95,6 +96,9 @@ static void azft_end(AzftEntry *e,HRESULT hr){
     }
     InterlockedExchange(&e->state,AZFT_FREE);
 }
+
+static void azft_end(AzftEntry *e,HRESULT hr){azft_finish(e,hr,0,0);}
+static void azft_end_value(AzftEntry *e,HRESULT hr,uint64_t value){azft_finish(e,hr,1,value);}
 
 static void *__cdecl azft_bridge_begin(unsigned kind,const void *object,const void *list,const void *fence,
     uint64_t value,uint64_t recording,uint64_t resolve,uint64_t context){
