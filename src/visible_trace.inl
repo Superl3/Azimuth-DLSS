@@ -65,7 +65,7 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
     }
     if(!strcmp(method,"DrawInstanced")||!strcmp(method,"DrawIndexedInstanced")||!strcmp(method,"Dispatch")){
         int compute=!strcmp(method,"Dispatch");
-        AztRoot *r=azt_root_slot(compute?s->compute_rs:s->trace_graphics_rs,0);
+        AztRoot *r=azt_bound_root(s,compute);
         unsigned scanned=0,rows=0;
         /* For compute the generic graphics SRV resolver is inapplicable.
            Report unknown instead of fabricating access information. */
@@ -293,7 +293,7 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
             (long)s->sc[0].left,(long)s->sc[0].top,(long)s->sc[0].right,(long)s->sc[0].bottom,(unsigned long long)s->trace_graphics_cbv_mask);
         /* Bound-resource observations, not proof of shader use. Include
            the root and physical offsets so disassembly can resolve them. */
-        AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+        AztRoot *root=azt_bound_root(s,0);
         unsigned rows=0;
         if(root)for(UINT i=0;i<root->count&&rows<48;++i)for(UINT j=0;j<root->ranges[i].count&&rows<48;++j){
             AztDesc *d=azt_bound_srv(s,&root->ranges[i],j);
@@ -323,7 +323,7 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
                 azt_frame,(void *)cl,s->trace_recording_id,(void *)t->res,(void *)bm.chain,(unsigned long long)bm.generation,bm.index,(unsigned long long)t->desc.Width,t->desc.Height,(void *)s->pso,(unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],azvis_qpc());
         }
         if(!source_count||(!bb&&(s->has_dsv||p->depth_enabled||instances!=1||(count!=3&&count!=6))))goto done;
-        AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+        AztRoot *r=azt_bound_root(s,0);
         int matched=0;unsigned scanned=0;
         if(r)for(UINT i=0;i<r->count&&!matched&&scanned<256;++i)for(UINT k=0;k<r->ranges[i].count&&!matched&&scanned<256;++k){
             ++scanned;

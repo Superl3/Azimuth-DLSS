@@ -499,6 +499,7 @@ typedef struct {
     D3D12_RECT sc[4];
     UINT num_heaps;
     ID3D12DescriptorHeap *heaps[2];
+    uint64_t trace_heap_generation[2],trace_graphics_root_id,trace_compute_root_id;
     ID3D12RootSignature *compute_rs;
     UINT tables_mask;
     D3D12_GPU_DESCRIPTOR_HANDLE tables[AZRB_TABLES];
@@ -539,6 +540,7 @@ static uint64_t mt_submit_begin(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *
 static void mt_submit_end(uint64_t call);
 static void mt_boundary(ID3D12GraphicsCommandList *cl,const ListState *s);
 static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *s);
+static uint64_t mt_take_gap_capture(void);
 
 
 #include "list_state_registry.inl"
@@ -789,11 +791,20 @@ static void STDMETHODCALLTYPE hook_SetDescriptorHeaps(ID3D12GraphicsCommandList 
     if (s) {
         UINT tracked_n = n > 2 ? 2 : n;
         if(n>2||(n&&!h))s->trace_bindings_uncertain=1;
-        if (tracked_n != s->num_heaps || (tracked_n && (!h || memcmp(s->heaps,h,tracked_n*sizeof(*h))))){
-            s->trace_tables_mask = 0;s->trace_compute_mask=0;
+        uint64_t generation[2]={0};
+        if(sr_trace_enabled()&&h){
+            AcquireSRWLockShared(&azt_lock);
+            for(UINT i=0;i<tracked_n;++i){AztHeap *meta=azt_heap_for_ptr(h[i]);if(meta)generation[i]=meta->generation;}
+            ReleaseSRWLockShared(&azt_lock);
         }
-        s->num_heaps = tracked_n;
-        if (tracked_n && h) memcpy(s->heaps, h, tracked_n * sizeof(*h));
+        if(tracked_n!=s->num_heaps||(tracked_n&&(!h||memcmp(s->heaps,h,tracked_n*sizeof(*h))))||
+           memcmp(generation,s->trace_heap_generation,sizeof(generation))){
+            s->trace_tables_mask=0;s->trace_compute_mask=0;
+        }
+        s->num_heaps=tracked_n;
+        memset(s->heaps,0,sizeof(s->heaps));
+        if(tracked_n&&h)memcpy(s->heaps,h,tracked_n*sizeof(*h));
+        memcpy(s->trace_heap_generation,generation,sizeof(generation));
     }
     real_SetDescriptorHeaps(cl, n, h);
 }
@@ -801,8 +812,13 @@ static void STDMETHODCALLTYPE hook_SetDescriptorHeaps(ID3D12GraphicsCommandList 
 static void STDMETHODCALLTYPE hook_SetComputeRootSignature(ID3D12GraphicsCommandList *cl, ID3D12RootSignature *rs) {
     ListState *s = state_for(cl);
     if (s) {
-        if(s->compute_rs!=rs)s->trace_compute_mask=0;
-        s->compute_rs = rs;
+        uint64_t identity=0;
+        if(sr_trace_enabled()&&rs){
+            AcquireSRWLockShared(&azt_lock);AztRoot *meta=azt_root_slot(rs,0);
+            if(meta)identity=meta->life->id;ReleaseSRWLockShared(&azt_lock);
+        }
+        if(s->compute_rs!=rs||s->trace_compute_root_id!=identity)s->trace_compute_mask=0;
+        s->compute_rs=rs;s->trace_compute_root_id=identity;
     }
     real_SetComputeRootSignature(cl, rs);
 }
@@ -822,12 +838,17 @@ static int azra_enabled(void){
 static void STDMETHODCALLTYPE hook_SetGraphicsRootSignature(ID3D12GraphicsCommandList *cl, ID3D12RootSignature *rs) {
     ListState *s = state_for(cl);
     if (s) {
-        if(!azrp_sr_enabled||s->trace_graphics_rs!=rs){
+        uint64_t identity=0;
+        if(sr_trace_enabled()&&rs){
+            AcquireSRWLockShared(&azt_lock);AztRoot *meta=azt_root_slot(rs,0);
+            if(meta)identity=meta->life->id;ReleaseSRWLockShared(&azt_lock);
+        }
+        if(!azrp_sr_enabled||s->trace_graphics_rs!=rs||s->trace_graphics_root_id!=identity){
             s->tables_mask=0;s->trace_tables_mask=0;s->trace_graphics_cbv_mask=0;
             memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));
             memset(&s->trace_root_values,0,sizeof(s->trace_root_values));
         }
-        s->trace_graphics_rs=rs;
+        s->trace_graphics_rs=rs;s->trace_graphics_root_id=identity;
     }
     real_SetGraphicsRootSignature(cl, rs);
 }
@@ -928,13 +949,12 @@ static int azra_validate(const ListState *s){
        !s->trace_bindings_known||s->trace_bindings_uncertain||s->trace_predicated||
        s->trace_queries||s->trace_query_unknown||!real_SetGraphicsRootSignature||
        !real_SetGraphicsRootConstantBufferView||!real_SetGraphicsRoot32BitConstant)return 0;
-    AzrpRootEvidence e={0};UINT bytes=sizeof(e);
-    if(FAILED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&bytes,&e))||
-       bytes!=sizeof(e)||!azra_schema_ok(e.row,e.rows,e.parameters,e.flags,e.overflow,
+    AzrpRootEvidence e={0};
+    if(!azrp_schema_bound(s,&e)||!azra_schema_ok(e.row,e.rows,e.parameters,e.flags,e.overflow,
           s->trace_graphics_cbv_mask,s->trace_graphics_constant_words,&s->trace_root_values))return 0;
     int ok=0;
     AcquireSRWLockShared(&azt_lock);
-    AztRoot *gr=azt_root_slot(s->trace_graphics_rs,0);
+    AztRoot *gr=azt_bound_root(s,0);
     uint64_t valid=azrp_valid_tables(s,gr,s->trace_tables_mask,s->tables);
     ok=!azt_incomplete&&azrp_restore_ok(s,gr,s->trace_tables_mask,valid);
     ReleaseSRWLockShared(&azt_lock);
@@ -1135,11 +1155,11 @@ static int azc_motion_native_verified(ListState *s){
        s->vp[0].Width<=0||s->vp[0].Height<=0||s->vp[0].Width>16384||s->vp[0].Height>16384)return 0;
     AcquireSRWLockShared(&azt_lock);
     int ok=0;
-    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);AztRoot *r=azt_bound_root(s,0);
     AztDesc *rt=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
     static const DWORD mvps[4]={0x8a12870f,0x60f7c6e9,0x21d28459,0x07b63a84};
     if(azt_incomplete||!p||memcmp(p->hash,mvps,16)||
-       !(p->vs_hash[0]|p->vs_hash[1]|p->vs_hash[2]|p->vs_hash[3])||p->rs!=s->trace_graphics_rs||
+       !(p->vs_hash[0]|p->vs_hash[1]|p->vs_hash[2]|p->vs_hash[3])||!azt_pso_root_matches(p,s)||
        !r||!r->complete||!rt||!rt->simple||rt->format!=DXGI_FORMAT_R16G16_FLOAT||
        !azt_life_live(rt->life)||rt->desc.Width!=(UINT)s->vp[0].Width||rt->desc.Height!=(UINT)s->vp[0].Height||
        s->vp[0].Width!=(float)rt->desc.Width||s->vp[0].Height!=(float)rt->desc.Height)goto done;
@@ -1558,10 +1578,10 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     ReleaseSRWLockShared(&mv_lock);
     InterlockedExchange(&scene_color_state, color_state);
     InterlockedExchange(&scene_depth_state, depth_state);
-    root_restore=root_restore&&s->trace_recording_id==saved.trace_recording_id&&s->trace_graphics_rs==saved.trace_graphics_rs&&
-        s->compute_rs==saved.compute_rs&&!s->trace_bindings_uncertain&&azra_validate(&saved);
-    if (s->trace_graphics_rs != saved.trace_graphics_rs) {
-        saved.trace_graphics_rs=NULL; saved.trace_tables_mask=0;
+    root_restore=root_restore&&s->trace_recording_id==saved.trace_recording_id&&s->trace_graphics_rs==saved.trace_graphics_rs&&s->trace_graphics_root_id==saved.trace_graphics_root_id&&
+        s->compute_rs==saved.compute_rs&&s->trace_compute_root_id==saved.trace_compute_root_id&&!s->trace_bindings_uncertain&&azra_validate(&saved);
+    if(s->trace_graphics_rs!=saved.trace_graphics_rs||s->trace_graphics_root_id!=saved.trace_graphics_root_id){
+        saved.trace_graphics_rs=NULL;saved.trace_graphics_root_id=0; saved.trace_tables_mask=0;
         saved.trace_bindings_uncertain=1;
     } else if(!azrp_sr_enabled) saved.trace_tables_mask &= saved.tables_mask;
     if(azrp_sr_enabled){
@@ -1574,7 +1594,7 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
             memset(saved.trace_graphics_constant_words,0,sizeof(saved.trace_graphics_constant_words));
             memset(&saved.trace_root_values,0,sizeof(saved.trace_root_values));
         }
-        if(s->compute_rs!=saved.compute_rs||s->trace_bindings_uncertain)saved.trace_bindings_uncertain=1;
+        if(s->compute_rs!=saved.compute_rs||s->trace_compute_root_id!=saved.trace_compute_root_id||s->trace_bindings_uncertain)saved.trace_bindings_uncertain=1;
     }
     *s = saved;
     if(root_restore){

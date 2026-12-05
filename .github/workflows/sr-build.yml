@@ -68,6 +68,8 @@ jobs:
           ./build/test_trace_metadata.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_list_state_registry.c -o build/warp-tests/test_list_state_registry.exe -ld3d12 -ldxgi
           ./build/warp-tests/test_list_state_registry.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_metadata_lifetime_warp.c -o build/warp-tests/test_metadata_lifetime_warp.exe -ld3d12 -ldxgi
+          ./build/warp-tests/test_metadata_lifetime_warp.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_fh2_input_lineage_policy.c -o build/test_fh2_input_lineage_policy.exe
           ./build/test_fh2_input_lineage_policy.exe
           python tests/test_trace_analyzer.py

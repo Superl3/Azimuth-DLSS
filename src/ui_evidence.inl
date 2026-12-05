@@ -76,8 +76,8 @@ static void azui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT
         azui_records[i]=(AzuiRecording){(uintptr_t)cl,s->trace_recording_id,0};++azui_count;
     }
     AztState *st=azt_state_for_desc(t);
-    AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
-    int layout=root&&root->complete&&!azt_incomplete&&p->rs==s->trace_graphics_rs;
+    AztRoot *root=azt_bound_root(s,0);
+    int layout=root&&root->complete&&!azt_incomplete&&azt_pso_root_matches(p,s);
     const ViewEntry *ds=s->has_dsv?view_find(s->dsv.ptr):NULL;
     log_msg("UI DRAW window=%u row=%u resolve=%llu list=%p recording=%llu work=%llu target=%p id=%llu size=%llux%u format=%u state=%d sameRecording=%d blend=%d depth=%d dsv=%p dsvSize=%ux%u mask=%u layout=%d candidate=%d pso=%llu ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx",
         azui_window,row,azt_frame,(void *)cl,s->trace_recording_id,s->trace_work_seq,(void *)t->res,t->life->identity,
@@ -92,7 +92,7 @@ static void azui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT
         (long)s->sc[0].left,(long)s->sc[0].top,(long)s->sc[0].right,(long)s->sc[0].bottom,
         (unsigned long long)s->trace_graphics_cbv_mask,s->trace_predicated,azt_life_qpc());
     unsigned scanned=0,bound=0;
-    if(root&&p->rs==s->trace_graphics_rs)for(UINT a=0;a<root->count&&scanned<128&&bound<AZUI_BINDINGS;++a)
+    if(root&&azt_pso_root_matches(p,s))for(UINT a=0;a<root->count&&scanned<128&&bound<AZUI_BINDINGS;++a)
         for(UINT b=0;b<root->ranges[a].count&&scanned<128&&bound<AZUI_BINDINGS;++b){
             ++scanned;AztDesc *d=azt_bound_srv(s,&root->ranges[a],b);
             if(!d||!d->res||!azt_life_live(d->life))continue;

@@ -202,3 +202,7 @@ blurPermille; history changes must requalify before rearming FG.
 Keep NativeUIReplay and RootArgumentRestore OFF in the initial FG run.
 UI Replay remains restricted while FG is requested. All changes are
 experimental until independently exercised on real hardware.
+
+### Motion-gap GPU capture (diagnostic, opt-in)
+
+Set `MotionGapTrace=1`, `SRGapTrace=1` and `MotionGapCapture=1` in the owned-play configuration for a separate capture run with FG OFF. The first observed fresh-to-stale MV edge queues at most one request per process. The existing hotkey poll checks for an already loaded RenderDoc API before requesting a capture. No RenderDoc injection, installation or new GPU synchronization is performed. A missing API or an FG/mode change skips the capture. Correlate `SR MV_CAPTURE_QUEUED` and the request result with the actual capture, Resolve and QPC; the next captured frame need not be the first affected frame. A request alone does not prove capture, MV contents or GPU completion. Return all trace/capture options to 0 for performance testing.

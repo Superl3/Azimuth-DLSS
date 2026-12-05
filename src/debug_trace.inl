@@ -171,8 +171,8 @@ static void debug_trace_init(void) {
         azdbg_limit,azdbg_ms,azdbg_renderdoc,azdbg_rdc_frames,azdbg_auto_resolve);
 }
 
-static void debug_rdc_trigger(uint64_t now) {
-    if(!azdbg_renderdoc)return;
+static void debug_rdc_request(uint64_t now,int enabled,const char *reason,uint64_t resolve) {
+    if(!enabled)return;
     /* Only attach to an already-instrumented process. Never load or inject
        a GPU capture runtime ourselves, and never override the active window. */
     HMODULE m=GetModuleHandleW(L"renderdoc.dll");
@@ -189,8 +189,10 @@ static void debug_rdc_trigger(uint64_t now) {
     azdbg_rdc_seen=azdbg_rdc_api->GetNumCaptures();
     azdbg_rdc_started=now;azdbg_rdc_pending=1;
     azdbg_rdc_api->TriggerMultiFrameCapture(azdbg_rdc_frames);
-    log_msg("DEBUG RENDERDOC requested=%u actualPresentFrames unverified",azdbg_rdc_frames);
+    log_msg("DEBUG RENDERDOC requested=%u source=%s resolve=%llu qpc=%lld actualPresentFrames unverified",
+        azdbg_rdc_frames,reason,(unsigned long long)resolve,azvis_qpc());
 }
+static void debug_rdc_trigger(uint64_t now){debug_rdc_request(now,azdbg_renderdoc,"manual_or_auto",0);}
 static int debug_trace_begin_locked(uint64_t now) {
     if(!azdebug_begin(&azdbg,azdbg_limit,now,azdbg_ms))return 0;
     if(azvis_enabled&&azdbg.id==1){InterlockedExchange(&azvis_trace_active,1);log_msg("VISIBLE TRIAL_BEGIN firstResolveAfter=%llu qpc=%lld retainedSwapchainRefs=0",azt_frame,azvis_qpc());}
@@ -260,6 +262,12 @@ static void debug_trace_poll(void) {
     if(notify_gameplay)azsl_note_gameplay_ready();
     /* RenderDoc API is only called on the existing hotkey thread. */
     if(started)debug_rdc_trigger(now);
+    uint64_t gap=mt_take_gap_capture();
+    if(gap){
+        if(!azvis_owned_session||azsl_fg_requested_for_blur()!=0)
+            log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=fg_or_mode",(unsigned long long)gap);
+        else debug_rdc_request(now,1,"motion_gap",gap);
+    }
     preview_poll();
     if(azdbg_rdc_pending && azdbg_rdc_api){
         uint32_t count=azdbg_rdc_api->GetNumCaptures();
@@ -303,9 +311,9 @@ static void debug_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT cou
             if(p)log_msg("DEBUG ROLE_HASH id=%u role=%d ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx",
                 azdbg.id,role,(unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],
                 (unsigned long)p->vs_hash[0],(unsigned long)p->vs_hash[1],(unsigned long)p->vs_hash[2],(unsigned long)p->vs_hash[3]);
-            AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+            AztRoot *r=azt_bound_root(s,0);
             /* Partial layouts are useful for diagnostics, never for enabling rendering. */
-            if(r && p && p->rs==s->trace_graphics_rs){
+            if(r && p && azt_pso_root_matches(p,s)){
                 int complete=r->complete&&!azt_incomplete;
                 unsigned emitted=0;
                 for(UINT i=0;i<r->count && emitted<24;++i){

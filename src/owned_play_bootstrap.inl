@@ -47,6 +47,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT transition_trace=GetPrivateProfileIntW(L"Play",L"TransitionTrace",0,ini);
     UINT lock_trace=GetPrivateProfileIntW(L"Play",L"LockTrace",0,ini);
     UINT motion_trace=GetPrivateProfileIntW(L"Play",L"MotionGapTrace",0,ini);
+    UINT motion_capture=GetPrivateProfileIntW(L"Play",L"MotionGapCapture",0,ini);
     UINT scene_copy=GetPrivateProfileIntW(L"Play",L"SceneCopyLineage",0,ini);
     UINT motion_recording=GetPrivateProfileIntW(L"Play",L"MotionRecordingGate",0,ini);
     UINT perf=GetPrivateProfileIntW(L"Quality",L"PerformanceProfile",0,ini);
@@ -174,6 +175,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_TRANSITION_TRACE",transition_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_LOCK_TRACE",lock_trace?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_MOTION_GAP_TRACE",motion_trace?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_MOTION_GAP_CAPTURE",motion_trace&&motion_capture==1?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_SCENE_COPY_LINEAGE",scene_copy?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_MOTION_RECORDING_GATE",motion_recording?L"1":L"0");
     SetEnvironmentVariableW(L"FH2_LEAN_HDR",lean_hdr?L"1":L"0");

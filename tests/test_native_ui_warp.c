@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../src/native_ui_shader.h"
+#include "../src/native_ui_policy.h"
 typedef HRESULT(WINAPI *CompileFn)(LPCVOID,SIZE_T,LPCSTR,const D3D_SHADER_MACRO *,ID3DInclude *,LPCSTR,LPCSTR,UINT,UINT,ID3DBlob **,ID3DBlob **);
 static ID3D11Device *dev;
 static ID3D11DeviceContext *ctx;
@@ -65,7 +66,7 @@ int main(void){
     assert(SUCCEEDED(D3D11CreateDevice(NULL,D3D_DRIVER_TYPE_WARP,NULL,0,NULL,0,D3D11_SDK_VERSION,&dev,&level,&ctx)));
     assert(level>=D3D_FEATURE_LEVEL_11_0);
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    D3D11_RASTERIZER_DESC rd={0};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;
+    D3D11_RASTERIZER_DESC rd={0};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;rd.ScissorEnable=TRUE;
     ID3D11RasterizerState *rs=NULL;assert(SUCCEEDED(ID3D11Device_CreateRasterizerState(dev,&rd,&rs)));
     ID3D11DeviceContext_RSSetState(ctx,rs);
     D3D11_BLEND_DESC bd={0};D3D11_RENDER_TARGET_BLEND_DESC *b=&bd.RenderTarget[0];
@@ -103,6 +104,10 @@ int main(void){
     ID3D11DeviceContext_OMSetBlendState(ctx,blend,NULL,1u);
     for(unsigned i=0;i<4;++i){
         bind_target(draws[i]);
+        AznurScissor clip;
+        assert(aznur_scale_scissor((AznurScissor){2,3,13,14},L,L,draws[i].n,draws[i].n,&clip));
+        D3D11_RECT sc={clip.left,clip.top,clip.right,clip.bottom};
+        ID3D11DeviceContext_RSSetScissorRects(ctx,1,&sc);
         ID3D11DeviceContext_OMSetDepthStencilState(ctx,i==2?always:disabled,0);
         if(i==2){
             ID3D11DeviceContext_OMSetRenderTargets(ctx,1,&draws[i].rt,dsv);
@@ -121,13 +126,14 @@ int main(void){
     for(unsigned y=0;y<N;++y)for(unsigned x=0;x<N;++x){
         float z;memcpy(&z,(const char *)dm.pData+y*dm.RowPitch+x*sizeof(z),sizeof(z));
         written+=z>.3f&&z<.7f;untouched+=z==0;
+        if(x<6||x>=39||y<9||y>=42)assert(z==0);
     }
     assert(written>30&&untouched>30);
     ID3D11DeviceContext_Unmap(ctx,(ID3D11Resource *)depth_read,0);
     ID3D11Texture2D_Release(depth_read);ID3D11DepthStencilView_Release(dsv);ID3D11Texture2D_Release(depth);
     ID3D11DepthStencilState_Release(always);ID3D11DepthStencilState_Release(disabled);
     printf("WARP: native ALWAYS depth writes=%u untouched=%u; private color replays use no DSV\n",written,untouched);
-    bind_target(out);ID3D11DeviceContext_OMSetBlendState(ctx,NULL,NULL,UINT_MAX);
+    bind_target(out);D3D11_RECT full_clip={0,0,N,N};ID3D11DeviceContext_RSSetScissorRects(ctx,1,&full_clip);ID3D11DeviceContext_OMSetBlendState(ctx,NULL,NULL,UINT_MAX);
     ID3D11ShaderResourceView *views[]={base.srv,black.srv,white.srv};
     ID3D11DeviceContext_PSSetShaderResources(ctx,0,3,views);draw(full,combine);
     ID3D11ShaderResourceView *nulls[3]={0};ID3D11DeviceContext_PSSetShaderResources(ctx,0,3,nulls);
@@ -138,6 +144,7 @@ int main(void){
             unsigned i=(y*N+x)*4+k,j=((y/3)*L+x/3)*4+k;
             unsigned e=(unsigned)abs((int)a[i]-(int)c[i]);if(e>maxerr)maxerr=e;
             if(abs((int)c[i]-(int)l[j])>1000)changed=1;
+            if(x<6||x>=39||y<9||y>=42)assert(abs((int)c[i]-(int)(bg[k]*65535.0f+.5f))<=2);
         }detail+=(unsigned)changed;
     }
     printf("WARP: 48x48 native reference max RGB error=%u/65535; pixels differing from 16x16 nearest upscale=%u\n",maxerr,detail);

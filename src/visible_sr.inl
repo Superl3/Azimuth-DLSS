@@ -352,9 +352,8 @@ static int azvis_table_span(const AzrpRootEvidence *e,UINT root,UINT *span){
 static int azvis_final_bindings(ListState *s,ID3D12Resource *native,AzvisFrame *v,AzrpBindings *a,AzrpBindings *b,AzrpBindings *f,unsigned long long resolve){
     memset(a,0,sizeof(*a));memset(b,0,sizeof(*b));memset(f,0,sizeof(*f));
     unsigned passes=v->fg_hudless?3u:2u;
-    AzrpRootEvidence e;memset(&e,0,sizeof(e));UINT size=(UINT)sizeof(e);
-    if(!s->trace_graphics_rs||FAILED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&size,&e))||
-       size!=sizeof(e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u)){
+    AzrpRootEvidence e={0};
+    if(!azrp_schema_bound(s,&e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u)){
         log_msg("VISIBLE SKIP resolve=%llu stage=final reason=root_schema",resolve);return 0;
     }
     AzvisReg t0={0},t1={0},s0={0};UINT n0=0,n1=0;
@@ -379,7 +378,7 @@ static int azvis_final_bindings(ListState *s,ID3D12Resource *native,AzvisFrame *
     }
     int ok=0;const char *reason="restore";
     AcquireSRWLockExclusive(&azt_lock);
-    AztRoot *gr=azt_root_slot(s->trace_graphics_rs,0),*cr=s->compute_rs?azt_root_slot(s->compute_rs,0):NULL;
+    AztRoot *gr=azt_bound_root(s,0),*cr=s->compute_rs?azt_bound_root(s,1):NULL;
     uint64_t gv=azrp_valid_tables(s,gr,s->trace_tables_mask,s->tables),cv=azrp_valid_tables(s,cr,s->trace_compute_mask,s->trace_compute_tables);
     int graphics=azrp_restore_ok(s,gr,s->trace_tables_mask,gv);
     int compute=s->compute_rs?azrp_restore_ok(s,cr,s->trace_compute_mask,cv):s->trace_bindings_known&&!s->trace_bindings_uncertain&&!s->trace_compute_mask;
@@ -388,7 +387,7 @@ static int azvis_final_bindings(ListState *s,ID3D12Resource *native,AzvisFrame *
     if(!(gv&azrb_bit(t0.root))||!(gv&azrb_bit(t1.root))||(s0.mode==AZRB_TABLE&&!(gv&azrb_bit(s0.root)))){reason="unbound_final_tables";goto done;}
     AztHeap *original=NULL;int hi=-1;
     for(UINT i=0;i<s->num_heaps;++i){
-        AztHeap *h=azt_heap_for_ptr(s->heaps[i]);
+        AztHeap *h=azt_bound_heap(s,i);
         if(h&&h->type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
             if(original){reason="multiple_heaps";goto done;}original=h;hi=(int)i;
         }

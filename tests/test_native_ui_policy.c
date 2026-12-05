@@ -21,6 +21,15 @@ int main(void){
     assert(!aznur_depth_independent(1,0,0)&&!aznur_depth_independent(1,1,1));
     assert(aznur_single_sample(1,0,1)&&aznur_single_sample(1,0,0xffffffffu));
     assert(!aznur_single_sample(1,0,2)&&!aznur_single_sample(2,0,1));
+    AznurScissor clip;
+    assert(aznur_scale_scissor((AznurScissor){80,45,410,280},1920,800,3840,1600,&clip));
+    assert(clip.left==160&&clip.top==90&&clip.right==820&&clip.bottom==560);
+    assert(aznur_scale_scissor((AznurScissor){0,0,1920,816},1920,800,3840,1600,&clip));
+    assert(clip.right==3840&&clip.bottom==1600);
+    assert(!aznur_scale_scissor((AznurScissor){1,1,128,128},2592,1080,3840,1600,&clip));
+    assert(!aznur_scale_scissor((AznurScissor){1920,0,1930,20},1920,800,3840,1600,&clip));
+    assert(!aznur_scale_scissor((AznurScissor){-1,0,20,20},1920,800,3840,1600,&clip));
+    assert(!aznur_scale_scissor((AznurScissor){0,0,20,20},0,800,3840,1600,&clip));
     AznurReq req[AZNUR_MAX_REQ];
     assert(aznur_requirements(1,req)==6);
     assert(aznur_requirements(2,req)==4);

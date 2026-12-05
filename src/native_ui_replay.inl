@@ -83,9 +83,8 @@ static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12P
     else if(d->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||d->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
        d->StreamOutput.NumEntries||d->GS.BytecodeLength||d->HS.BytecodeLength||d->DS.BytecodeLength)p->reject="raster_or_extra_stage";
     else{
-        AzrpRootEvidence e={0};UINT size=sizeof(e);
-        if(FAILED(d->pRootSignature->lpVtbl->GetPrivateData(d->pRootSignature,&azrp_layout_key,&size,&e))||
-           size!=sizeof(e))p->reject="root_metadata_unavailable";
+        AzrpRootEvidence e={0};
+        if(!azrp_schema_created(d->pRootSignature,&e))p->reject="root_metadata_unavailable";
         else{
             p->n=aznur_requirements(pair,p->req);
             for(unsigned i=0;i<p->n;++i)if(!aznur_resolve_binding(&p->req[i],e.row,e.rows,e.parameters,e.flags,e.overflow,&p->binding[i])){
@@ -152,7 +151,7 @@ static int aznur_bindings(ListState *s,const AznurPso *p,const AztDesc *target,u
     *bad=UINT_MAX;
     const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;
     if(s->has_dsv&&(!dsv||!dsv->resource))return 0;
-    AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+    AztRoot *root=azt_bound_root(s,0);
     if(!root||p->root!=s->trace_graphics_rs||azt_incomplete)return 0;
     uint64_t valid=azrp_valid_tables(s,root,s->trace_tables_mask,s->tables);
     if(!azrp_restore_ok(s,root,s->trace_tables_mask,valid))return 0;
@@ -172,7 +171,7 @@ static int aznur_bindings(ListState *s,const AznurPso *p,const AztDesc *target,u
                 /* Check actual sampler slot bounds, not only table base. */
                 unsigned hits=0;
                 for(UINT h=0;h<s->num_heaps&&h<2;++h){
-                    AztHeap *heap=azt_heap_for_ptr(s->heaps[h]);uintptr_t cpu;
+                    AztHeap *heap=azt_bound_heap(s,h);uintptr_t cpu;
                     if(heap&&heap->type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER&&
                        azroute_descriptor_cpu(s->tables[b->root].ptr,heap->gpu,heap->cpu,heap->inc,heap->count,b->offset,&cpu))++hits;
                 }
@@ -238,7 +237,7 @@ static int aznur_allocate(AzvisFrame *v,ID3D12GraphicsCommandList *cl){
    original draw still executes normally in the caller. */
 static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,
                          ID3D12PipelineState *variant,UINT count,UINT instances,int indexed,UINT first,INT base,UINT first_instance,
-                         int restart){
+                         int restart,const AznurScissor *clip){
     D3D12_CPU_DESCRIPTOR_HANDLE rt[2];u->rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(u->rtv,&rt[0]);
     rt[1].ptr=rt[0].ptr+ID3D12Device_GetDescriptorHandleIncrementSize(g_device,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     if(restart){
@@ -250,7 +249,7 @@ static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *
         real_ClearRenderTargetView(cl,rt[0],black,0,NULL);real_ClearRenderTargetView(cl,rt[1],white,0,NULL);
     }
     D3D12_VIEWPORT vp=s->vp[0];vp.Width=(float)azrp_profile.ow;vp.Height=(float)azrp_profile.oh;
-    D3D12_RECT sc={0,0,(LONG)azrp_profile.ow,(LONG)azrp_profile.oh};
+    D3D12_RECT sc={clip->left,clip->top,clip->right,clip->bottom};
     real_RSSetViewports(cl,1,&vp);real_RSSetScissorRects(cl,1,&sc);real_SetPipelineState(cl,variant);
     for(unsigned i=0;i<2;++i){
         real_OMSetRenderTargets(cl,1,&rt[i],FALSE,NULL);

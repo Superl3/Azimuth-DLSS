@@ -30,6 +30,11 @@ enum { AZMT_GAP_SAMPLES=6, AZMT_GAP_INTERVAL=120, AZMT_SUBMIT_CALLS=32, AZMT_SUB
 static inline int azmt_sample_due(unsigned used,uint64_t start,uint64_t now){
     return used<AZMT_GAP_SAMPLES&&now>=start&&(now-start)%AZMT_GAP_INTERVAL==0;
 }
+/* A capture request is observational, only the first fresh-to-stale edge
+   in an explicit diagnostic session. Never request with FG active. */
+static inline int azmt_capture_allowed(int enabled,int owned,int fresh_to_stale,int fg){
+    return enabled&&owned&&fresh_to_stale&&!fg;
+}
 /* A binding/shape match is not proof of shader access or executed velocity. */
 static inline unsigned azmt_match(AzmtRes rt,AzmtRes d,AzmtRes s,AzmtRes ref_rt,AzmtRes ref_d,AzmtRes ref_s){
     return (azmt_shape(rt,ref_rt)?1u:0u)|

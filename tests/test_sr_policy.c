@@ -25,6 +25,11 @@ int main(void) {
     assert(azmt_sample_due(1,2616,2736));
     assert(!azmt_sample_due(AZMT_GAP_SAMPLES,2616,2736));
     assert(!azmt_sample_due(0,2616,2615));
+    assert(azmt_capture_allowed(1,1,1,0));
+    assert(!azmt_capture_allowed(0,1,1,0));
+    assert(!azmt_capture_allowed(1,0,1,0));
+    assert(!azmt_capture_allowed(1,1,0,0));
+    assert(!azmt_capture_allowed(1,1,1,1));
     assert(azfh2_small_final(512,256,2592,1080,3840,1600));
     assert(azfh2_small_final(1280,720,2592,1080,3840,1600));
     assert(!azfh2_small_final(2592,1080,2592,1080,3840,1600));

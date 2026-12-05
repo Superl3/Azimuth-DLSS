@@ -38,6 +38,30 @@ static inline unsigned aznur_root_missing(int window,int incomplete,int meta_kno
     if(variant!=graphics)m|=AZNUR_ROOT_VARIANT_MISMATCH;
     return m;
 }
+typedef struct {int32_t left,top,right,bottom;} AznurScissor;
+static inline int aznur_scale_edge(int32_t edge,uint32_t from,uint32_t to,int32_t *out){
+    if(edge<0||!from||!to||to>INT32_MAX||(uint32_t)edge>from)return 0;
+    uint64_t value=(uint64_t)(uint32_t)edge*to;
+    if(value%from)return 0;
+    *out=(int32_t)(value/from);return 1;
+}
+/* Preserve the exact clip of known, clip-space UI shader pairs. A covering
+   native scissor can extend outside its target. Clamp only to that target.
+   Fractional output boundaries remain unsupported rather than rounding. */
+static inline int aznur_scale_scissor(AznurScissor in,uint32_t rw,uint32_t rh,
+                                      uint32_t ow,uint32_t oh,AznurScissor *out){
+    if(!out||!rw||!rh||rw>INT32_MAX||rh>INT32_MAX||
+       in.left<0||in.top<0||in.right<=in.left||in.bottom<=in.top)return 0;
+    if(in.right>(int32_t)rw)in.right=(int32_t)rw;
+    if(in.bottom>(int32_t)rh)in.bottom=(int32_t)rh;
+    if(in.left>=in.right||in.top>=in.bottom)return 0;
+    AznurScissor result;
+    if(!aznur_scale_edge(in.left,rw,ow,&result.left)||
+       !aznur_scale_edge(in.right,rw,ow,&result.right)||
+       !aznur_scale_edge(in.top,rh,oh,&result.top)||
+       !aznur_scale_edge(in.bottom,rh,oh,&result.bottom))return 0;
+    *out=result;return 1;
+}
 /* The native draw (including any original depth writes) is never removed.
    Disable depth ONLY in the duplicate private color pass. For one sample,
    only sample-mask bit zero can affect coverage. */

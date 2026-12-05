@@ -33,6 +33,20 @@ enum { MT_DETAIL_LIMIT=512 };
 
 static int mt_last,mt_in_gap;
 static unsigned mt_reports,mt_samples;
+static volatile LONG mt_capture_once;
+static volatile LONG64 mt_capture_mailbox;
+static uint64_t mt_take_gap_capture(void){
+    return (uint64_t)InterlockedExchange64(&mt_capture_mailbox,0);
+}
+static int mt_gap_capture_enabled(void){
+    static volatile LONG cached;
+    LONG c=InterlockedCompareExchange(&cached,0,0);
+    if(!c){
+        wchar_t v[2];c=GetEnvironmentVariableW(L"FH2_MOTION_GAP_CAPTURE",v,2)==1&&v[0]==L'1'?1:2;
+        InterlockedCompareExchange(&cached,c,0);
+    }
+    return c==1;
+}
 static uint64_t mt_gap_start;
 static volatile LONG mt_deep_capture,mt_submit_budget,mt_scan_budget,mt_scan_skipped,mt_scan_unknown;
 static volatile LONG64 mt_submit_serial;
@@ -145,9 +159,9 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
             e.ds=mt_res(azt_slot(azt_heap_for_cpu(s->dsv.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_DSV),s->dsv.ptr,0));
             if(!e.ds.id){const ViewEntry *v=view_find(s->dsv.ptr);if(v)e.ds=(AzmtRes){0,(uintptr_t)v->resource,v->width,v->height,(unsigned)v->format};}
         }
-        AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+        AztRoot *root=azt_bound_root(s,0);
         unsigned hits[2]={0};
-        if(root&&p&&p->rs==s->trace_graphics_rs&&!s->trace_bindings_uncertain)
+        if(root&&p&&azt_pso_root_matches(p,s)&&!s->trace_bindings_uncertain)
             for(unsigned i=0;i<root->count;++i){const AztRange *x=&root->ranges[i];if(x->space)continue;
                 for(unsigned reg=0;reg<2;++reg)if(reg>=x->reg&&reg-x->reg<x->count){
                     AzmtRes a=mt_res(azt_bound_srv(s,x,reg-x->reg));if(a.id){++hits[reg];if(reg)e.t1=a;else e.t0=a;}
@@ -254,7 +268,14 @@ static void mt_result(int result,ID3D12GraphicsCommandList *cl,const ListState *
     AcquireSRWLockShared(&azt_lock);resolve=azt_frame+1;ReleaseSRWLockShared(&azt_lock);
     AcquireSRWLockExclusive(&mt_lock);
     int edge=(result==2&&mt_last==1)||(result==1&&mt_in_gap);
-    if(result==2&&mt_last==1){mt_in_gap=1;mt_gap_start=resolve;}
+    if(result==2&&mt_last==1){
+        mt_in_gap=1;mt_gap_start=resolve;
+        if(azmt_capture_allowed(mt_gap_capture_enabled(),azvis_owned_session,1,azsl_fg_requested_for_blur())&&
+           !InterlockedCompareExchange(&mt_capture_once,1,0)){
+            InterlockedExchange64(&mt_capture_mailbox,(LONG64)resolve);
+            log_msg("SR MV_CAPTURE_QUEUED resolve=%llu qpc=%lld diagnosticOnly=1",resolve,azvis_qpc());
+        }
+    }
     if(result==1||result==3)mt_in_gap=0;
     if(edge&&mt_reports<12){
         ++mt_reports;

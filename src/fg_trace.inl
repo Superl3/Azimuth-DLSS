@@ -130,8 +130,8 @@ static void fg_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,
     }
     unsigned seq=++azfg_rows;
     if(priority)log_msg("DEBUG PRIORITY_PASS id=%u resolve=%llu seq=%u list=%p (candidate only)",azdbg.id,azt_frame,seq,(void *)cl);
-    AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
-    int complete=r && r->complete && !azt_incomplete && p->rs==s->trace_graphics_rs;
+    AztRoot *r=azt_bound_root(s,0);
+    int complete=r && r->complete && !azt_incomplete && azt_pso_root_matches(p,s);
     /* Unknown state/format or unknown layout is logged, never guessed. */
     log_msg("FG PASS resolve=%llu seq=%u list=%p target=%p size=%ux%u fmt=%d bbSnapshot=%d blend=%d depth=%d dsv=%d writeMask=%u layout=%d viewport=%.2f,%.2f,%.2f,%.2f draw=%u/%u indexed=%d ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx",
         azt_frame,seq,(void *)cl,(void *)t->res,(UINT)t->desc.Width,t->desc.Height,(int)t->format,snapshot_match,p->blend_enabled,p->depth_enabled,s->has_dsv,p->color_write_mask,complete,
@@ -140,7 +140,7 @@ static void fg_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,
         (unsigned long)p->vs_hash[0],(unsigned long)p->vs_hash[1],(unsigned long)p->vs_hash[2],(unsigned long)p->vs_hash[3]);
     /* Debug can log known ranges from a partial layout as candidate evidence.
        layout=0 above explicitly marks the observation as unverified. */
-    if (complete || (dlss_sr_debug_mode() && r && p->rs==s->trace_graphics_rs)) {
+    if (complete || (dlss_sr_debug_mode() && r && azt_pso_root_matches(p,s))) {
         uintptr_t seen[AZFG_INPUTS]={0};
         unsigned n=0,excess=0,limit=priority?AZFG_INPUTS:8;
         for (UINT i=0;i<r->count;++i) {

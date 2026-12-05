@@ -2,12 +2,30 @@
    source, never overwrite a game descriptor, and never dereference a stale
    resource pointer to recreate a view during replay. */
 #include "replay_binding_policy.h"
-#define AZRP_ROOTS 64
 #define AZRP_SCHEMA_ROWS 128
-/* Metadata belongs to the actual COM object, not a reused pointer. */
-static const GUID azrp_layout_key={0x5c5901a7,0xf1b5,0x4bce,{0x91,0x15,0x37,0x86,0x7c,0xa3,0x92,0xd4}};
+/* Parsed schema is immutable CPU metadata owned by the live root row.
+   It is copied while azt_lock is held, never recovered from a saved COM
+   pointer or a separately retained, address-indexed fallback. */
 typedef AzrbSchemaRow AzrpSchemaRow;
 typedef struct {AzrbLayout layout;UINT version,flags,parameters,rows,overflow;AzrpSchemaRow row[AZRP_SCHEMA_ROWS];} AzrpRootEvidence;
+static int azrp_schema_copy(const AztRoot *r,AzrpRootEvidence *out){
+    if(!r||!azmeta_live(r->life)||!r->schema||r->schema_bytes!=sizeof(*out))return 0;
+    memcpy(out,r->schema,sizeof(*out));
+    return out->rows<=AZRP_SCHEMA_ROWS;
+}
+static int azrp_schema_bound_locked(const ListState *s,AzrpRootEvidence *out){
+    return azrp_schema_copy(azt_bound_root(s,0),out);
+}
+static int azrp_schema_bound(const ListState *s,AzrpRootEvidence *out){
+    AcquireSRWLockShared(&azt_lock);
+    int ok=azrp_schema_bound_locked(s,out);
+    ReleaseSRWLockShared(&azt_lock);return ok;
+}
+static int azrp_schema_created(ID3D12RootSignature *rs,AzrpRootEvidence *out){
+    AcquireSRWLockShared(&azt_lock);
+    int ok=azrp_schema_copy(azt_root_slot(rs,0),out);
+    ReleaseSRWLockShared(&azt_lock);return ok;
+}
 static void azrp_schema_add(AzrpRootEvidence *e,UINT root,UINT vis,UINT type,UINT reg,UINT space,UINT count,UINT offset,UINT kind){
     if(e->rows>=AZRP_SCHEMA_ROWS){e->overflow=1;return;}
     e->row[e->rows++]=(AzrpSchemaRow){root,vis,type,reg,space,count,offset,kind};
@@ -16,7 +34,6 @@ static int azrp_sr_enabled;
 static ID3D12DescriptorHeap *azrp_shadow;
 static D3D12_CPU_DESCRIPTOR_HANDLE azrp_shadow_base;
 static UINT azrp_shadow_inc,azrp_shadow_used;
-static struct {ID3D12RootSignature *rs;AzrbLayout layout;} azrp_roots[AZRP_ROOTS];
 static unsigned azrp_root_count;
 
 typedef struct {
@@ -32,8 +49,9 @@ static D3D12_CPU_DESCRIPTOR_HANDLE azrp_shadow_handle(unsigned slot) {
     D3D12_CPU_DESCRIPTOR_HANDLE h={azrp_shadow_base.ptr+(SIZE_T)(slot-1)*azrp_shadow_inc};return h;
 }
 static unsigned azrp_shadow_alloc(unsigned slot) {
-    if(slot)return slot;
-    return azrp_shadow_used<AZT_DESCS?++azrp_shadow_used:0;
+    if(!slot||slot>AZT_DESCS)return 0;
+    if(slot>azrp_shadow_used)azrp_shadow_used=slot;
+    return slot; /* node-owned reusable CPU shadow; high-water diagnostic */
 }
 static unsigned azrp_copy_shadow(unsigned dst,unsigned src) {
     if(!azrp_shadow||!src||!real_CopyDescriptorsSimple)return 0;
@@ -156,19 +174,25 @@ static void azrp_note_root(ID3D12RootSignature *rs,const void *blob,SIZE_T bytes
 #undef AZRP_PARSE_ROOT
     obj->lpVtbl->Release(obj);
     evidence.layout=l;
-    HRESULT stored=rs->lpVtbl->SetPrivateData(rs,&azrp_layout_key,(UINT)sizeof(evidence),&evidence);
-    if(FAILED(stored))log_msg("POSTFX SR_LAYOUT_STORE_FAILED root=%p hr=%08lx",(void *)rs,(unsigned long)stored);
+    int stored=0;
+    AcquireSRWLockExclusive(&azt_lock);
+    AztRoot *root=azt_root_slot(rs,0);
+    if(root){
+        if(!root->schema)root->schema=malloc(sizeof(evidence));
+        if(root->schema){
+            memcpy(root->schema,&evidence,sizeof(evidence));root->schema_bytes=(UINT)sizeof(evidence);stored=1;
+        }
+    }
+    ReleaseSRWLockExclusive(&azt_lock);
+    if(!stored)log_msg("POSTFX SR_LAYOUT_STORE_FAILED root=%p reason=missing_live_root_or_allocation",(void *)rs);
     uint32_t base[AZRB_TABLES],total;uint64_t mask;
     unsigned req;
     AzrbFinish status=azrb_finish_detail(&l,base,&total,&mask,&req);
     if(status!=AZRB_FINISH_OK){azrp_log_layout_failure(rs,&l,status,req,0,"registration");return;}
+    if(!stored)return;
     AcquireSRWLockExclusive(&azt_lock);
-    for(unsigned i=0;i<azrp_root_count;++i)if(azrp_roots[i].rs==rs){ReleaseSRWLockExclusive(&azt_lock);return;}
-    if(azrp_root_count<AZRP_ROOTS){
-        ID3D12RootSignature_AddRef(rs);
-        unsigned i=azrp_root_count++;azrp_roots[i].rs=rs;azrp_roots[i].layout=l;
-        log_msg("POSTFX SR_LAYOUT root=%p entries=%u psT0Root=%u psT0Offset=%u vsT0Root=%u vsT0Offset=%u",(void *)rs,total,l.req[0].root,l.req[0].offset,l.req[16].root,l.req[16].offset);
-    }else log_msg("POSTFX SR_LAYOUT_REJECT phase=registration resolve=0 root=%p detail=registry_full registered=%u capacity=%u",(void *)rs,azrp_root_count,(unsigned)AZRP_ROOTS);
+    ++azrp_root_count;
+    if(azrp_root_count<=64)log_msg("POSTFX SR_LAYOUT root=%p entries=%u psT0Root=%u psT0Offset=%u vsT0Root=%u vsT0Offset=%u",(void *)rs,total,l.req[0].root,l.req[0].offset,l.req[16].root,l.req[16].offset);
     ReleaseSRWLockExclusive(&azt_lock);
 }
 /* Validate original table handles against the actual currently-bound
@@ -184,7 +208,7 @@ static uint64_t azrp_valid_tables(const ListState *s,const AztRoot *root,uint64_
         UINT type=(root->sampler_tables&bit)?D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         unsigned matches=0;
         for(UINT j=0;j<s->num_heaps&&j<2;++j){
-            AztHeap *heap=azt_heap_for_ptr(s->heaps[j]);uintptr_t cpu;
+            AztHeap *heap=azt_bound_heap(s,j);uintptr_t cpu;
             if(heap&&heap->type==type&&azroute_descriptor_cpu(handles[i].ptr,heap->gpu,heap->cpu,heap->inc,heap->count,0,&cpu))++matches;
         }
         if(matches==1)valid|=bit;
@@ -204,18 +228,11 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
     memset(out,0,sizeof(*out));
     if(!azrp_sr_enabled||!s)return 0;
     AzrpRootEvidence evidence;memset(&evidence,0,sizeof(evidence));
-    int object_known=0;
-    if(s->trace_graphics_rs){
-        UINT size=(UINT)sizeof(evidence);
-        HRESULT hr=s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&size,&evidence);
-        object_known=SUCCEEDED(hr)&&size==sizeof(evidence)&&evidence.rows<=AZRP_SCHEMA_ROWS;
-    }
     AcquireSRWLockExclusive(&azt_lock);
-    const AzrbLayout *cached=NULL,*l=NULL;
-    for(unsigned i=0;i<azrp_root_count;++i)if(azrp_roots[i].rs==s->trace_graphics_rs){cached=&azrp_roots[i].layout;break;}
-    if(object_known)l=&evidence.layout;else l=cached;
-    AztRoot *gr=azt_root_slot(s->trace_graphics_rs,0);
-    AztRoot *cr=s->compute_rs?azt_root_slot(s->compute_rs,0):NULL;
+    int object_known=azrp_schema_bound_locked(s,&evidence);
+    const AzrbLayout *l=object_known?&evidence.layout:NULL;
+    AztRoot *gr=azt_bound_root(s,0);
+    AztRoot *cr=s->compute_rs?azt_bound_root(s,1):NULL;
     uint64_t gv=azrp_valid_tables(s,gr,s->trace_tables_mask,s->tables);
     uint64_t cv=azrp_valid_tables(s,cr,s->trace_compute_mask,s->trace_compute_tables);
     int graphics_ok=azrp_restore_ok(s,gr,s->trace_tables_mask,gv);
@@ -228,7 +245,7 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
         azrp_shadow&&azrp_shadow_inc&&s->trace_graphics_rs&&s->num_heaps&&s->num_heaps<=2&&!s->trace_bindings_uncertain;
     AztHeap *orig=NULL;int resource_heap_index=-1,duplicate=0;
     for(UINT i=0;i<s->num_heaps&&i<2;++i){
-        AztHeap *heap=azt_heap_for_ptr(s->heaps[i]);
+        AztHeap *heap=azt_bound_heap(s,i);
         if(heap&&heap->type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
             if(orig)duplicate=1;
             orig=heap;resource_heap_index=(int)i;
@@ -236,7 +253,7 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
     }
     int heap_ok=orig&&orig->gpu&&orig->inc==azrp_shadow_inc&&!duplicate;
     if(verbose)log_msg("POSTFX SR_PREFLIGHT resolve=%llu root=%p registered=%d objectLayout=%d registryCount=%u registryCapacity=%u traceIncomplete=%d descriptorUsed=%u graphicsRestore=%d graphicsMask=0x%016llx graphicsRequired=0x%016llx computeRestore=%d computeMask=0x%016llx computeRequired=0x%016llx bindings=%d heap=%d heapCount=%u producerReady=%d snapshot=%d drawReady=%d",
-        resolve,(void *)s->trace_graphics_rs,cached!=NULL,object_known,azrp_root_count,(unsigned)AZRP_ROOTS,azt_incomplete,azt_desc_used,
+        resolve,(void *)s->trace_graphics_rs,0,object_known,azrp_root_count,(unsigned)AZT_ROOTS,azt_incomplete,azt_desc_used,
         graphics_ok,(unsigned long long)s->trace_tables_mask,(unsigned long long)(gr?gr->tables_all:0),compute_ok,(unsigned long long)s->trace_compute_mask,(unsigned long long)(cr?cr->tables_all:0),
         bindings_ok,heap_ok,orig?orig->count:0,producer_ready,snapshot!=NULL,draw_ready);
     if(object_known){
@@ -249,7 +266,7 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
         }
     }
     if(!l){
-        log_msg("POSTFX SR_REPLAY SKIP resolve=%llu reason=root_layout_unregistered root=%p detail=no_cache_or_object_metadata",resolve,(void *)s->trace_graphics_rs);
+        log_msg("POSTFX SR_REPLAY SKIP resolve=%llu reason=root_layout_unregistered root=%p detail=no_object_metadata",resolve,(void *)s->trace_graphics_rs);
         ReleaseSRWLockExclusive(&azt_lock);return 0;
     }
     uint32_t base_a[AZRB_TABLES]={0},base_b[AZRB_TABLES],base_c[AZRB_TABLES]={0},total_a=0,total_c=0;
@@ -410,7 +427,7 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
             out->mask|=azrb_bit(q->root);
         }
         log_msg("POSTFX SR_BINDINGS resolve=%llu path=%u entries=%u root=%p tables=0x%016llx shadowUsed=%u layoutSource=%s",
-            resolve,out->path,total,(void *)s->trace_graphics_rs,(unsigned long long)out->mask,azrp_shadow_used,projected?"schema_projection":object_known?"object":"cache");
+            resolve,out->path,total,(void *)s->trace_graphics_rs,(unsigned long long)out->mask,azrp_shadow_used,projected?"schema_projection":"object");
         ReleaseSRWLockExclusive(&azt_lock);return 1;
     }
     log_msg("POSTFX SR_REPLAY SKIP resolve=%llu reason=%s root=%p",resolve,
