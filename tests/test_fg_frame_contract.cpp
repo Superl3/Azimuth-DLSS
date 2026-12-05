@@ -32,4 +32,14 @@ int main(){
     // Reuse the same object after a coverage failure and after a consumed packet.
     {m.reset();copy_first(m);producer(m);m.gap();CHECK(m.capped());m.reset();CHECK(!m.capped());CHECK(!m.take(1,1,18).candidate);copy_first(m);producer(m);CHECK(m.take(1,1,18).candidate);m.reset();copy_first(m);producer(m);CHECK(m.take(1,1,18).candidate);}
     puts("PASS 18 observed-frame-contract scenarios (no strict eligibility)");
+    {m.reset();copy_first(m);producer(m);CHECK(!m.read_to_render_target(1,2,3));
+     CHECK(m.read_to_render_target(1,1,3));m.finish(3,18,true);
+     auto d=m.take(1,1,19);CHECK(d.candidate&&d.copy.read_end==18&&d.copy.execute==2);}
+    {m.reset();copy_first(m);producer(m);CHECK(m.read_to_render_target(1,1,3));
+     CHECK(!m.take(1,1,18).candidate);m.finish(3,19,true);CHECK(!m.take(1,1,20).candidate);}
+    {m.reset();copy_first(m);producer(m);CHECK(m.read_to_render_target(1,1,3));
+     m.finish(3,18,false);CHECK(!m.take(1,1,19).candidate);}
+    {m.reset();copy_first(m);producer(m);CHECK(m.read_to_render_target(1,1,3));
+     m.finish(3,18,true);m.invalidate_destination(1);CHECK(!m.take(1,1,19).candidate);}
+    puts("PASS 4 post-copy read scenarios (queue, publication, failure, overwrite)");
 }

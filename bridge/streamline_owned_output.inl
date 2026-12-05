@@ -233,19 +233,22 @@ bool copy_owned_output(Packet &p,ID3D12Resource *backbuffer,unsigned index,
         return false;
     }
     auto *list=copy.list.Get();
-    // The exact game list leaves this managed buffer in COPY_DEST. Use the
-    // same queue and leave its final state unchanged for the SDK's Present.
+    // Use the state left by the verified game submission and restore it
+    // before the SDK's Present. The optional 800p read leaves it in RTV.
+    const auto backbuffer_state=game_copy.read_end?D3D12_RESOURCE_STATE_RENDER_TARGET:D3D12_RESOURCE_STATE_COPY_DEST;
     const auto color_state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    if(!fg&&!d13_read(list,backbuffer,copy.game_color.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)){
+    if(!fg&&!d13_read(list,backbuffer,copy.game_color.Get(),d13_planes[0],backbuffer_state)){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=game_readback_recording qpc=%lld",call,qpc());
         return false;
     }
+    transition(list,backbuffer,backbuffer_state,D3D12_RESOURCE_STATE_COPY_DEST);
     transition(list,p.owned_color.Get(),color_state,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyResource(backbuffer,p.owned_color.Get());
     transition(list,p.owned_color.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,color_state);
+    transition(list,backbuffer,D3D12_RESOURCE_STATE_COPY_DEST,backbuffer_state);
     if((!fg&&(!d13_read(list,p.owned_color.Get(),copy.expected.Get(),d13_planes[0],color_state)||
-       !d13_read(list,backbuffer,copy.actual.Get(),d13_planes[0],D3D12_RESOURCE_STATE_COPY_DEST)))||
+       !d13_read(list,backbuffer,copy.actual.Get(),d13_planes[0],backbuffer_state)))||
        FAILED(list->Close())){
         output_failed=true;
         log("FG OWNED_OUTPUT_FAILURE call=%llu reason=recording qpc=%lld",call,qpc());

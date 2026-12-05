@@ -8,6 +8,9 @@ int main(){
     static_assert(!azruntime::blur_history_compatible(500,1000));
     static_assert(!azruntime::blur_history_compatible(1001,1001));
     using namespace azruntime;
+    assert(auto_fg(initial)==initial);
+    assert(auto_fg(0)==0);
+    assert(sr(auto_fg(1))&&fg(auto_fg(1))&&revision(auto_fg(1))==1);
     Word applied=initial,requested=initial;
     assert(capture(requested,applied));
     requested=request(requested,toggle_sr);

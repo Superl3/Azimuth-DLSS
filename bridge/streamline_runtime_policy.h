@@ -15,6 +15,8 @@ constexpr Word request(Word old,unsigned action){
     const Word count=(cycles(old)+(action==cycle_mfg?1u:0u))&cycle_mask;
     return (Word(revision(old)+1u)<<32)|(count<<2)|flags;
 }
+// A one-shot startup request never turns SR on or toggles FG off.
+constexpr Word auto_fg(Word old){return sr(old)&&!fg(old)?request(old,toggle_fg):old;}
 constexpr bool blur_history_compatible(unsigned previous,unsigned current){return previous<=1000&&current<=1000&&previous==current;}
 constexpr bool capture(Word requested,Word applied){
     return requested==applied&&sr(applied)&&fg(applied);

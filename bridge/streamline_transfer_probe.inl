@@ -14,6 +14,7 @@ std::unordered_map<uintptr_t,ProbeRoot> probe_roots;
 std::vector<uint64_t> probe_final_cookies;
 unsigned probe_submit_logs=0,probe_sync_logs=0;
 bool probe_view_overflow=false;
+std::atomic<bool> fg800_read_hooks_failed{false};
 thread_local bool probe_internal_signal=false;
 uint64_t probe_private_id(ID3D12Object *o,const GUID &key,uint64_t &serial){
     if(!o)return 0;uint64_t id=0;UINT size=sizeof(id);
@@ -247,7 +248,12 @@ void probe_work(Record &r,const char *method,uint64_t dst,bool compute,unsigned 
 }
 void STDMETHODCALLTYPE probe_dispatch(ID3D12GraphicsCommandList *cl,UINT a,UINT b,UINT c){
     auto fn=original<decltype(&probe_dispatch)>(cl,14);
-    {std::lock_guard<MetadataMutex> g(lock);if(uav_probe)probe_work(record(cl),"Dispatch",0,true,a,b,c);}fn(cl,a,b,c);
+    {std::lock_guard<MetadataMutex> g(lock);if(transition_trace||fg800_opt_in.load())++record(cl).audit_dispatch;if(uav_probe&&!probe_light_observe)probe_work(record(cl),"Dispatch",0,true,a,b,c);}fn(cl,a,b,c);
+}
+void STDMETHODCALLTYPE probe_indirect(ID3D12GraphicsCommandList *cl,ID3D12CommandSignature *sig,UINT count,ID3D12Resource *args,UINT64 argOffset,ID3D12Resource *counts,UINT64 countOffset){
+    auto fn=original<decltype(&probe_indirect)>(cl,59);
+    {std::lock_guard<MetadataMutex> g(lock);if(transition_trace||fg800_opt_in.load())++record(cl).audit_indirect;}
+    fn(cl,sig,count,args,argOffset,counts,countOffset);
 }
 uint64_t probe_log_record(ID3D12CommandQueue *q,ID3D12CommandList *cl,const Record &r,UINT list_index,uint64_t planned_submit,bool repeat,bool strict_record,uint64_t exec){
     const bool detail=azplay::detail(owned_play_compact,probe_submit_logs,probe_record_limit);
@@ -302,6 +308,8 @@ struct D9CopyFence {uint64_t execute=0,submit=0,gen=0;Fence fence;};
 std::array<D9CopyFence,8> d9_copy_fences{};
 unsigned d9_copy_cursor=0;
 void d9_begin_epoch(){
+    static unsigned epoch_logs=0;
+    if(transition_trace&&epoch_logs++<32)log("FG LINK_EPOCH generation=%llu oldGeneration=%llu wasRunning=%d qpc=%lld",generation,d9_generation,d9_running,qpc());
     d9_contract.reset();d9_contract.generation(generation);
     d9_copy_fences={};d9_copy_cursor=0;d9_generation=generation;d9_running=true;
     d9_unknown_final_gap=false;
@@ -310,7 +318,7 @@ bool d9_window(bool observe){
     if(!probe_contract_enabled)return false;
     if(!runtime_capture_enabled())observe=false;
     if(!observe){
-        if(d9_running){d9_contract.reset();d9_copy_fences={};d9_running=false;d9_unknown_final_gap=false;}
+        if(d9_running){if(transition_trace)log("FG LINK_RESET generation=%llu runtime=%d qpc=%lld",generation,runtime_capture_enabled(),qpc());d9_contract.reset();d9_copy_fences={};d9_running=false;d9_unknown_final_gap=false;}
         return false;
     }
     if(!d9_running||d9_generation!=generation)d9_begin_epoch();
@@ -322,13 +330,43 @@ void d9_remember_copy(uint64_t exec,uint64_t sub,uint64_t gen,const Fence &f){
 }
 bool d9_record(const Record &r,uint64_t live,ID3D12CommandQueue *q,uint64_t qid,uint64_t sub,uint64_t exec,bool repeat,UINT list_count){
     if(!qid){d9_contract.gap();return false;}
-    // Invalidate before native Execute, including unknown/untagged writes.
-    for(auto &o:r.ops){
-        if(is_bb(o.dst))d9_contract.invalidate_destination(o.dst);
-        if(probe_is_final(o.dst)&&!is_bb(o.dst))d9_contract.write(o.dst,{});
-    }
     const bool lifetime=live&&live==r.probe_lifetime&&r.probe_open_seen&&r.probe_close_seen&&
         r.probe_closed_ops==r.ops.size()&&r.probe_closed_writes==r.final_writes.size()&&!r.probe_final_overflow;
+    // FH2's 800p path reads the managed buffer into a separate texture and
+    // restores RTV state. Preserve only this observed single-list sequence.
+    if(fg800_opt_in.load()&&!fg800_read_hooks_failed.load()&&q==present_queue.Get()&&list_count==1&&
+       lifetime&&!repeat&&r.known&&r.probe_origin==2&&r.ops.size()==2&&r.work.empty()&&r.final_writes.empty()&&
+       !r.audit_draws&&!r.audit_dispatch&&!r.audit_indirect&&!r.audit_bundle&&r.audit_copy==1&&
+       r.audit_copy_kind==2&&r.audit_read_distinct&&r.audit_read_ordinal==1&&!r.audit_copy_dst&&
+       r.audit_copy_src_type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&r.audit_copy_dst_type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX){
+        const auto matches_transition=[&](const Op &op,D3D12_RESOURCE_STATES before){
+            return op.kind==invalid&&op.reason&&!std::strcmp(op.reason,"Transition")&&
+                op.dst==r.audit_copy_src&&op.a==unsigned(before)&&op.b==D3D12_RESOURCE_STATE_RENDER_TARGET&&
+                op.c==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES&&op.flags==D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        };
+        if(is_bb(r.audit_copy_src)&&matches_transition(r.ops[0],D3D12_RESOURCE_STATE_COMMON)&&
+           matches_transition(r.ops[1],D3D12_RESOURCE_STATE_COPY_SOURCE)&&
+           d9_contract.read_to_render_target(r.audit_copy_src,qid,sub)){
+            static unsigned kept_reads=0;
+            if(transition_trace&&kept_reads++<32)
+                log("FG LINK_READ generation=%llu execute=%llu submit=%llu dst=%llu qpc=%lld",generation,exec,sub,r.audit_copy_src,qpc());
+            return false; // No new copy edge or fence lookup entry.
+        }
+    }
+    // Invalidate before native Execute, including unknown/untagged writes.
+    for(auto &o:r.ops){
+        if(is_bb(o.dst)){
+            static unsigned invalidation_logs=0;
+            if(transition_trace&&d9_contract.has_copy(o.dst)&&invalidation_logs++<32){
+                log("FG LINK_INVALIDATE generation=%llu execute=%llu record=%llu dst=%llu method=%s kind=%u before=%u after=%u subresource=%u ops=%zu work=%zu lifetime=%llu origin=%u open=%d close=%d draws=%u dispatches=%u indirect=%u bundles=%u copies=%u copyKind=%u copySrc=%llu copyDst=%llu srcType=%u dstType=%u qpc=%lld",generation,exec,r.id,o.dst,o.reason?o.reason:"unknown",unsigned(o.kind),o.a,o.b,o.c,r.ops.size(),r.work.size(),live,r.probe_origin,r.probe_open_seen,r.probe_close_seen,r.audit_draws,r.audit_dispatch,r.audit_indirect,r.audit_bundle,r.audit_copy,r.audit_copy_kind,r.audit_copy_src,r.audit_copy_dst,r.audit_copy_src_type,r.audit_copy_dst_type,qpc());
+                for(size_t ordinal=0;ordinal<r.ops.size()&&ordinal<64;++ordinal){const auto &v=r.ops[ordinal];
+                    log("FG LINK_WRITE_OP generation=%llu execute=%llu record=%llu ordinal=%zu dst=%llu kind=%u method=%s a=%u b=%u c=%u qpc=%lld",generation,exec,r.id,ordinal,v.dst,unsigned(v.kind),v.reason?v.reason:"unknown",v.a,v.b,v.c,qpc());
+                }
+            }
+            d9_contract.invalidate_destination(o.dst);
+        }
+        if(probe_is_final(o.dst)&&!is_bb(o.dst))d9_contract.write(o.dst,{});
+    }
     for(auto &m:r.final_writes){
         if(!m.cookie){
             if(!d9_contract.capped())d9_unknown_final_gap=true;
@@ -360,7 +398,17 @@ bool d9_record(const Record &r,uint64_t live,ID3D12CommandQueue *q,uint64_t qid,
     for(auto &o:r.ops)if(is_bb(o.dst)&&(o.kind==probe_full_copy||o.kind==probe_other_copy||o.kind==copy)){
         azfg::Transfer c{};c.src=o.src;c.dst=o.dst;c.queue=qid;
         if(exact){c.record=r.id;c.lifetime=live;c.submit=sub;c.execute=exec;}
+        // Explain why a destination copy was accepted or rejected without
+        // changing the ownership contract or its fence requirements.
+        static unsigned copy_diagnostics=0;
+        const bool diagnostic=transition_trace&&copy_diagnostics<128;
+        if(diagnostic){
+            ++copy_diagnostics;
+            log("FG COPY_DIAGNOSTIC generation=%llu execute=%llu submit=%llu listCount=%u record=%llu origin=%u live=%llu recorded=%llu open=%d close=%d ops=%zu closedOps=%zu work=%zu writes=%zu closedWrites=%zu overflow=%d repeated=%d method=%s kind=%u src=%llu dst=%llu sourceKnown=%d lifetime=%d exact=%d qpc=%lld",
+                generation,exec,sub,list_count,r.id,r.probe_origin,live,r.probe_lifetime,r.probe_open_seen,r.probe_close_seen,r.ops.size(),r.probe_closed_ops,r.work.size(),r.final_writes.size(),r.probe_closed_writes,r.probe_final_overflow,repeat,o.reason?o.reason:"unknown",unsigned(o.kind),o.src,o.dst,probe_is_final(o.src),lifetime,exact,qpc());
+        }
         d9_contract.copy(c,qpc());
+        if(diagnostic)log("FG COPY_TRACKED dst=%llu submit=%llu tracked=%d capped=%d qpc=%lld",c.dst,c.submit,d9_contract.has_copy(c.dst),d9_contract.capped(),qpc());
     }
     return exact;
 }
@@ -379,6 +427,14 @@ azfg::Transfer d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid
     bool retired=packetOK&&p->camera.retired&&p->core.retired&&p->final.retired;
     bool resources=packetOK&&p->camera_rb&&p->depth&&p->mv&&p->hud;
     bool candidate=d.candidate&&packetOK&&bool(f);
+    // Compact play logs normally suppress D9_PRESENT. Keep a bounded,
+    // observation-only explanation when transition diagnostics are enabled.
+    static unsigned transfer_diagnostics=0;
+    if(transition_trace&&owned_play_compact&&transfer_diagnostics<128){
+        ++transfer_diagnostics;
+        log("FG LINK_DIAGNOSTIC call=%llu generation=%llu dst=%llu copyDst=%llu copyQueue=%llu presentQueue=%llu copyEnd=%llu cut=%llu copyFence=%d contractCapped=%d candidate=%d reason=%s qpc=%lld",
+            call,generation,dst,d.copy.dst,d.copy.queue,qid,d.copy.end,(uint64_t)cut,bool(f),d9_contract.capped(),d.candidate,d.reason,cut);
+    }
     bool policyReady=candidate&&cameraDone&&p->core.submitted&&p->final.submitted&&retired&&resources&&
         submitted_input_ready(present_queue.Get(),p->core.fence,p->core.queue)&&
         submitted_input_ready(present_queue.Get(),p->final.fence,p->final.queue);
@@ -390,7 +446,8 @@ azfg::Transfer d9_present(uint64_t call,unsigned index,uint64_t dst,uint64_t qid
         d.copy.record,d.copy.lifetime,d.copy.submit,d.copy.execute,d.source.queue,qid,d.wait.fence,d.wait.value,d.wait.end,d.signal.end,d.source.end,d.copy.end,
         d.candidate,candidate,reason,cameraDone,coreDone,finalDone,copyDone,retired,resources,policyReady,cut);
     // Destination ordering is independent of readiness of the game's source.
-    return !d9_contract.capped()&&f&&d.copy.dst==dst&&d.copy.queue==qid&&d.copy.end&&d.copy.end<=uint64_t(cut)
+    return !d9_contract.capped()&&f&&d.copy.dst==dst&&d.copy.queue==qid&&d.copy.end&&d.copy.end<=uint64_t(cut)&&
+        (!d.copy.read_submit||(d.copy.read_end&&d.copy.read_end<=uint64_t(cut)))
         ?d.copy:azfg::Transfer{};
 }
 // D6.1 deliberately does not hook ID3D12Fence::Signal. CPU fence
@@ -434,6 +491,10 @@ HRESULT STDMETHODCALLTYPE probe_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64
 void probe_list_hooks(ID3D12GraphicsCommandList *cl){
     // Failures affect diagnostic coverage only. Strict hooks remain intact.
     bool ok=hook(cl,9,probe_close);
+    if(fg800_opt_in.load()||transition_trace){
+        ok=hook(cl,14,probe_dispatch)&&ok;ok=hook(cl,59,probe_indirect)&&ok;
+        if(!ok)fg800_read_hooks_failed.store(true);
+    }
     if(probe_light_observe){
         static unsigned reports=0;if(reports++<8)log("FG TRANSFER_COVERAGE list=%p close=%d light=1 descriptorWork=0",cl,ok);
         return;

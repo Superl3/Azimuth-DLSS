@@ -101,6 +101,7 @@ std::mutex patch_lock;
 FILE *logfile=nullptr;
 FILE *locklog=nullptr;
 bool owned_play_mode=false,owned_play_compact=false,transition_trace=false;
+bool auto_fg_pending=false;
 unsigned owned_multiplier=2,owned_max_generated=0;
 uint64_t owned_caps_generation=0;
 bool owned_caps_known=false;
@@ -420,7 +421,7 @@ struct ProbeState {
     ProbeHeap heap; std::array<uint64_t,64> graphics{},compute{};
 };
 enum Kind { invalid,copy,cam,core,final,probe_full_copy,probe_other_copy };
-struct Op {Kind kind;uint64_t dst=0,src=0,packet=0;const char *reason=nullptr;unsigned a=0,b=0,c=0;};
+struct Op {Kind kind;uint64_t dst=0,src=0,packet=0;const char *reason=nullptr;unsigned a=0,b=0,c=0,flags=0;};
 struct ProbeFinalWrite {
     uint64_t resolve=0,game_record=0,cookie=0,packet=0,gen=0;
     unsigned ordinal=0,missing=0;bool routed=false;
@@ -432,6 +433,10 @@ struct PhysicalOp {
     std::array<char,96> source_name{};
 };
 struct Record {uint64_t id=0;bool known=false,submitted=false,has_private_stage=false;std::vector<Op> ops;std::array<uint64_t,8> rt{};ProbeState probe;std::vector<ProbeWork> work;
+    unsigned audit_draws=0,audit_indirect=0,audit_dispatch=0,audit_bundle=0,audit_copy=0;
+    uint64_t audit_copy_src=0,audit_copy_dst=0;unsigned audit_copy_kind=0,audit_copy_src_type=0,audit_copy_dst_type=0;
+    size_t audit_read_ordinal=0;
+    bool audit_read_distinct=false;
     uint64_t probe_lifetime=0;bool probe_open_seen=false,probe_close_seen=false;size_t probe_closed_ops=0;
     unsigned probe_origin=0;size_t probe_closed_writes=0;
     std::vector<ProbeFinalWrite> final_writes;bool probe_final_overflow=false;
@@ -460,7 +465,7 @@ void add(ID3D12GraphicsCommandList *cl,Op op){
     }
     r.ops.push_back(op);
 }
-void invalidate(ID3D12GraphicsCommandList *cl,uint64_t dst,const char *reason=nullptr,unsigned a=0,unsigned b=0,unsigned c=0){if(dst)add(cl,{invalid,dst,0,0,reason,a,b,c});}
+void invalidate(ID3D12GraphicsCommandList *cl,uint64_t dst,const char *reason=nullptr,unsigned a=0,unsigned b=0,unsigned c=0,unsigned flags=0){if(dst)add(cl,{invalid,dst,0,0,reason,a,b,c,flags});}
 void retire(ID3D12GraphicsCommandList *cl){
     auto &r=record(cl);d13_retire(r.id);
     for(auto &p:ring)for(auto *s:{&p.camera,&p.core,&p.final}){
@@ -504,7 +509,7 @@ template<class T> bool hook(void *o,unsigned n,T fn){return patch(o,n,reinterpre
 #include "streamline_physical_transfer.inl"
 void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resource *d,ID3D12Resource *s){
     auto fn=original<decltype(&copy_resource)>(cl,17);
-    {std::lock_guard<MetadataMutex> g(lock);uint64_t dst=cookie(d),src=cookie(s);
+    {std::lock_guard<MetadataMutex> g(lock);if(transition_trace||fg800_opt_in.load()){auto &audit=record(cl);++audit.audit_copy;audit.audit_copy_src=write_cookie(s);audit.audit_copy_dst=write_cookie(d);audit.audit_copy_kind=1;}uint64_t dst=cookie(d),src=cookie(s);
      record_physical(cl,d,s,"CopyResource");
      if(dst)add(cl,{src&&src!=dst?copy:invalid,dst,src,0,"CopyResource"});
      else if(auto probe=observed_cookie(d)){if(probe_final_write_enabled)probe_track_source(src);add(cl,{src?probe_full_copy:probe_other_copy,probe,src,0,"CopyResource"});}}
@@ -513,6 +518,18 @@ void STDMETHODCALLTYPE copy_resource(ID3D12GraphicsCommandList *cl,ID3D12Resourc
 void STDMETHODCALLTYPE copy_region(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *d,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *s,const D3D12_BOX *b){
     auto fn=original<decltype(&copy_region)>(cl,16);
     {std::lock_guard<MetadataMutex> g(lock);
+     if(transition_trace||fg800_opt_in.load()){
+         auto &audit=record(cl);
+         ++audit.audit_copy;
+         audit.audit_copy_src=s?write_cookie(s->pResource):0;
+         audit.audit_copy_dst=d?write_cookie(d->pResource):0;
+         audit.audit_copy_kind=2;
+         audit.audit_copy_src_type=s?unsigned(s->Type):UINT_MAX;
+         audit.audit_copy_dst_type=d?unsigned(d->Type):UINT_MAX;
+         audit.audit_read_ordinal=audit.ops.size();
+         audit.audit_read_distinct=s&&d&&s->pResource&&d->pResource&&s->pResource!=d->pResource&&
+             is_bb(audit.audit_copy_src)&&!observed_uav_shape(d->pResource);
+     }
      if(d&&s)record_physical(cl,d->pResource,s->pResource,"CopyTextureRegion",d->Type,s->Type,b!=nullptr);
      uint64_t dst=d?cookie(d->pResource):0,src=s?cookie(s->pResource):0;
      uint64_t probe=!dst&&d?observed_cookie(d->pResource):0;
@@ -545,7 +562,7 @@ void STDMETHODCALLTYPE barriers(ID3D12GraphicsCommandList *cl,UINT n,const D3D12
                 b[i].Transition.StateBefore,b[i].Transition.StateAfter,b[i].Transition.Subresource);
         if(b[i].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION&&
            (b[i].Transition.StateAfter&(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_COPY_DEST|D3D12_RESOURCE_STATE_UNORDERED_ACCESS|D3D12_RESOURCE_STATE_RESOLVE_DEST)))
-             invalidate(cl,write_cookie(b[i].Transition.pResource),"Transition",(unsigned)b[i].Transition.StateBefore,(unsigned)b[i].Transition.StateAfter,b[i].Transition.Subresource);
+             invalidate(cl,write_cookie(b[i].Transition.pResource),"Transition",(unsigned)b[i].Transition.StateBefore,(unsigned)b[i].Transition.StateAfter,b[i].Transition.Subresource,(unsigned)b[i].Flags);
         else if(b[i].Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){
              invalidate(cl,write_cookie(b[i].Aliasing.pResourceBefore),"AliasBefore");invalidate(cl,write_cookie(b[i].Aliasing.pResourceAfter),"AliasAfter");}
      }}
@@ -579,7 +596,7 @@ void STDMETHODCALLTYPE set_rt(ID3D12GraphicsCommandList *cl,UINT n,const D3D12_C
         auto it=rtv_map.find(h);if(it!=rtv_map.end())r.rt[i]=it->second;}}
     fn(cl,n,rt,contiguous,ds);
 }
-void draw_writes(ID3D12GraphicsCommandList *cl,const char *method,unsigned a=0,unsigned b=0,unsigned c=0){auto &r=record(cl);for(auto id:r.rt){invalidate(cl,id,method,a,b,c);if(uav_probe&&!probe_light_observe&&is_bb(id))probe_work(r,method,id,false,a,b,c);}}
+void draw_writes(ID3D12GraphicsCommandList *cl,const char *method,unsigned a=0,unsigned b=0,unsigned c=0){auto &r=record(cl);if(transition_trace||fg800_opt_in.load()){if(method&&!std::strcmp(method,"ExecuteBundle"))++r.audit_bundle;else ++r.audit_draws;}for(auto id:r.rt){invalidate(cl,id,method,a,b,c);if(uav_probe&&!probe_light_observe&&is_bb(id))probe_work(r,method,id,false,a,b,c);}}
 void STDMETHODCALLTYPE draw(ID3D12GraphicsCommandList *cl,UINT a,UINT b,UINT c,UINT d){
     auto fn=original<decltype(&draw)>(cl,12);
     {std::lock_guard<MetadataMutex> g(lock);draw_writes(cl,"DrawInstanced",a,b,c);}fn(cl,a,b,c,d);
@@ -854,6 +871,9 @@ void STDMETHODCALLTYPE execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *c
     if(contract&&d9_running&&generation==observed_gen&&runtime_applied==observed_runtime&&runtime_capture_enabled()){
         d9_contract.finish(sub,qpc(),bool(f));
         if(contract_copy&&f)d9_remember_copy(observe_execute,sub,observed_gen,f);
+        static unsigned finish_logs=0;
+        if(transition_trace&&contract_copy&&finish_logs++<128)
+            log("FG LINK_FINISH execute=%llu submit=%llu fence=%d dst0=%d dst1=%d dst2=%d qpc=%lld",observe_execute,sub,bool(f),d9_contract.has_copy(probe_bb[0]),d9_contract.has_copy(probe_bb[1]),d9_contract.has_copy(probe_bb[2]),qpc());
     }
 }
 bool ensure_hooks(){
@@ -1277,6 +1297,15 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!m)return HRESULT_FROM_WIN32(GetLastError());
     owned_play_mode=env(L"FH2_OWNED_PLAY");
+    if(owned_play_mode&&fg800_opt_in.load()){
+        wchar_t ini[MAX_PATH]{};DWORD n=GetModuleFileNameW(nullptr,ini,MAX_PATH);
+        if(n&&n<MAX_PATH){while(n&&ini[n-1]!=L'\\')--n;
+            if(n&&n+sizeof(L"azimuth_owned_play.ini")/sizeof(wchar_t)<=MAX_PATH){
+                wcscpy_s(ini+n,MAX_PATH-n,L"azimuth_owned_play.ini");
+                auto_fg_pending=GetPrivateProfileIntW(L"Play",L"AutoFG",0,ini)==1;
+            }
+        }
+    }
     wchar_t fg_start[2]{};
     if(owned_play_mode&&GetEnvironmentVariableW(L"FH2_OWNED_FG_START",fg_start,2)==1&&fg_start[0]==L'0'){
         runtime_applied=azruntime::initial&~azruntime::Word(2);runtime_requested.store(runtime_applied);
@@ -1675,6 +1704,18 @@ AZEXPORT int __cdecl azslBeforePresent(IDXGISwapChain1 *sc,UINT flags,uint64_t c
     if(!initialized||fatal||!managed_color_ready()||active.gen!=generation||metadata_depth!=1){
         menu_suspend("chain_query_transition",true);off("chain_query_transition");
         d9_window(false);discard_deferred_pending();return 1;
+    }
+    if(auto_fg_pending&&fg800_opt_in.load()&&!fg800_blocked.load()&&
+       sr_resolution_ready.load()&&fg800_current_ready.load()&&gameplay_gate()){
+        auto old=runtime_requested.load();
+        while(true){
+            const auto next=azruntime::auto_fg(old);
+            if(next==old||runtime_requested.compare_exchange_weak(old,next))break;
+        }
+        if(azruntime::fg(runtime_requested.load())){
+            auto_fg_pending=false;
+            log("FG AUTO_REQUEST generation=%llu requested=%d qpc=%lld",generation,1,qpc());
+        }
     }
     // A hotkey can arrive during the unlocked chain query. Apply only
     // at this same managed boundary, before any owned output or SDK tag.

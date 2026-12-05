@@ -15,6 +15,7 @@ struct Signal { Edge edge; std::array<Version,8> sources{}; };
 struct Owner { Id fence=0,queue=0,value=0,end=0; bool ambiguous=false; };
 struct Transfer {
     Id src=0,dst=0,queue=0,record=0,lifetime=0,submit=0,execute=0,end=0;
+    Id read_submit=0,read_end=0;
     std::array<Edge,16> waits{};
 };
 struct Decision {
@@ -48,6 +49,7 @@ public:
     void generation(Id g){if(generation_!=g){reset();generation_=g;}}
     void gap(){capped_=true;copies_={};}
     bool capped()const{return capped_;}
+    bool has_copy(Id dst)const{for(const auto &c:copies_)if(dst&&c.dst==dst)return true;return false;}
     // Called BEFORE native Execute: old contents are invalidated immediately.
     void write(Id cookie,Version v){
         if(!cookie||capped_)return;
@@ -56,6 +58,15 @@ public:
         v.cookie=cookie;v.version=++serial_;v.end=0;*s=v;
     }
     void invalidate_destination(Id dst){for(auto &c:copies_)if(c.dst==dst)c={};}
+    // The caller proved a read-only use returning this destination to RTV
+    // state on the same queue. Do not expose it until Execute has forwarded.
+    bool read_to_render_target(Id dst,Id queue,Id submit){
+        if(capped_||!dst||!queue||!submit)return false;
+        for(auto &c:copies_)if(c.dst==dst&&c.queue==queue&&c.end&&c.submit<submit&&!c.read_submit){
+            c.read_submit=submit;return true;
+        }
+        return false;
+    }
     void wait(Edge e){
         if(capped_||!e.queue||!e.fence||!e.value||!e.begin||e.end<e.begin)return;
         Edge *empty=nullptr;
@@ -100,6 +111,7 @@ public:
     void finish(Id submit,Id end,bool ok){
         for(auto &v:sources_)if(v.submit==submit){if(ok)v.end=end;else v.packet=0;}
         for(auto &c:copies_)if(c.submit==submit){if(ok)c.end=end;else c={};}
+        for(auto &c:copies_)if(c.read_submit==submit){if(ok)c.read_end=end;else c={};}
     }
     // Once per destination Present, even on failure. Never revisit this call.
     Decision take(Id dst,Id queue,Id now){
@@ -108,6 +120,7 @@ public:
         if(capped_){d.reason="coverage_limit";return d;}
         if(!d.copy.dst)return d;
         if(d.copy.queue!=queue||!d.copy.end||d.copy.end>now){d.reason="copy_not_published";return d;}
+        if(d.copy.read_submit&&(!d.copy.read_end||d.copy.read_end>now)){d.reason="read_not_published";return d;}
         auto *current=source(d.copy.src);
         if(!current||!current->packet||!current->end||current->end>now){d.reason="source_not_published";return d;}
         unsigned matches=0;

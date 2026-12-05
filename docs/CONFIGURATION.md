@@ -174,8 +174,13 @@ alone is not evidence of invocation or SR output.
 The default 800p route remains SR-only. With the exact saved FH2 800p
 profile, HDR ManagedFG, SRQuality=performance, AllowUnsupported720=0,
 FrameGeneration=0 and successful executable correction, set
-[Play] Experiment800pFG=1 to permit a runtime F10 FG request. This does
-not generalize FG to 720p, auto or other resolutions. The historical
+[Play] Experiment800pFG=1 to permit a runtime F10 FG request. Set
+[Play] AutoFG=1 to request FG once after gameplay and geometry are ready,
+with FrameGeneration=0 retained for chain initialization. A later manual
+OFF stays off. Multiplier=4 requests three generated frames and requires
+compatible runtime support. If an MFG add-on is installed, let it
+follow the game request. This does not generalize FG to 720p, auto or
+other resolutions. The historical
 FH2_OWNED_SR_ONLY internal environment continues to select strict
 geometry checks; FG permission is separate.
 
