@@ -12,7 +12,7 @@ typedef struct {
 static AztDesc *azhdr_table_desc(ListState *s,const AzvisReg *reg){
     if(reg->mode!=AZRB_TABLE||reg->root>=AZRB_TABLES||!(s->trace_tables_mask&azrb_bit(reg->root)))return NULL;
     for(UINT i=0;i<s->num_heaps&&i<2;++i){
-        AztHeap *h=azt_heap_for_ptr(s->heaps[i]);
+        AztHeap *h=azt_bound_heap(s,i);
         uintptr_t cpu=0;
         if(h&&h->type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV&&azroute_descriptor_cpu(s->tables[reg->root].ptr,h->gpu,h->cpu,h->inc,h->count,reg->offset,&cpu))return azt_slot(h,(SIZE_T)cpu,0);
     }
@@ -54,9 +54,8 @@ static int azhdr_cb0(const AzrpRootEvidence *e,AzvisReg *out){
    unknown. A valid input report is not a routing permit. */
 static AzHdrContract azhdr_inspect(ID3D12GraphicsCommandList *cl,ListState *s,unsigned long long resolve,uintptr_t target){
     AzHdrContract c={0};
-    AzrpRootEvidence e;memset(&e,0,sizeof(e));UINT bytes=(UINT)sizeof(e);
-    if(!s->trace_graphics_rs||FAILED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&bytes,&e))||
-       bytes!=sizeof(e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u)){
+    AzrpRootEvidence e={0};
+    if(!azrp_schema_bound_locked(s,&e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u)){
         log_msg("POSTFX HDR_CONTRACT resolve=%llu root=%p reason=root_schema_missing nativePreserved=1 outputColorSpace=unknown",resolve,(void *)s->trace_graphics_rs);return c;
     }
     AzvisReg t[3]={{0}},sampler={0},cb={0};AztDesc *d[3]={0};int mapped[3]={0},shape[3]={0},read[3]={0};
@@ -68,7 +67,7 @@ static AzHdrContract azhdr_inspect(ID3D12GraphicsCommandList *cl,ListState *s,un
         read[i]=azhdr_read_state(cl,s,d[i],&state[i]);
         log_msg("POSTFX HDR_REQ resolve=%llu reg=t%u mapped=%d root=%u offset=%u resource=%p dimension=%u size=%llux%u format=%u shape=%d shadow=%d readStateKnown=%d state=%u",resolve,i,mapped[i],t[i].root,t[i].offset,d[i]?(void *)d[i]->res:NULL,d[i]?(unsigned)d[i]->desc.Dimension:0,d[i]?(unsigned long long)d[i]->desc.Width:0,d[i]?d[i]->desc.Height:0,d[i]?(unsigned)d[i]->format:0,shape[i],d[i]?d[i]->shadow_valid:0,read[i],(unsigned)state[i]);
     }
-    AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+    AztRoot *root=azt_bound_root(s,0);
     uint64_t valid=azrp_valid_tables(s,root,s->trace_tables_mask,s->tables);
     int sok=azvis_reg(&e,AZRB_SAMPLER,0,&sampler)&&(sampler.mode==AZRB_STATIC||(sampler.mode==AZRB_TABLE&&(valid&azrb_bit(sampler.root))));
     int cbmap=azhdr_cb0(&e,&cb),cbok=0;

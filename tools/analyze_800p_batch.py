@@ -15,7 +15,7 @@ PROXY = (
     "SR RANGE_DECISION", "SR FINAL_COUNTS", "VISIBLE FINAL_SUBMITTED",
     "VISIBLE FINAL_GPU_COMPLETE", "SR LIVE_LOSS", "SR LIVE_RECOVERY",
     "SR RECOVERY_GPU_COMPLETE", "UI NATIVE_CONFIG", "UI NATIVE_PSO",
-    "UI NATIVE_DRAW_GATE", "UI NATIVE_GATE_COUNT", "UI NATIVE_FINAL_GATE",
+    "UI NATIVE_DRAW_GATE", "UI NATIVE_GATE_COUNT", "UI NATIVE_ROOT_COUNT", "UI NATIVE_FINAL_GATE",
     "UI NATIVE_FINAL", "UI NATIVE_GPU_COMPLETE", "UI NATIVE_COUNTS",
     "SR BLUR_REPLAY", "NR CHAIN_BEGIN", "NR CHAIN_COMMAND", "NR CHAIN_END",
     "SR NGX_BOUNDARY", "SR INPUT_LINEAGE", "FG 800_CONFIG",
@@ -54,7 +54,7 @@ def ids_pair(a, b):
 
 
 def analyze(proxy, fg=None, reshade=None):
-    counts, reasons, ui_gates, blur = Counter(), Counter(), {}, Counter()
+    counts, reasons, ui_gates, ui_roots, blur = Counter(), Counter(), {}, {}, Counter()
     submitted, retired, ui_recorded, ui_gpu = (Counter() for _ in range(4))
     last = {}
     nr_commands = Counter()
@@ -74,6 +74,8 @@ def analyze(proxy, fg=None, reshade=None):
             ui_gpu[rid] += 1
         if kind == "UI NATIVE_GATE_COUNT":
             ui_gates[f.get("gate","unknown")] = integer(f.get("count"))
+        if kind == "UI NATIVE_ROOT_COUNT":
+            ui_roots[f.get("condition","unknown")] = integer(f.get("count"))
         if kind in ("SR LIVE_LOSS", "UI NATIVE_DRAW_GATE", "UI NATIVE_FINAL_GATE"):
             reasons[kind+":"+f.get("reason","unknown")] += 1
         if kind == "SR BLUR_REPLAY":
@@ -124,7 +126,7 @@ def analyze(proxy, fg=None, reshade=None):
         "sr_final_pairs":ids_pair(submitted,retired),
         "ui_sampled_pairs":ids_pair(ui_recorded,ui_gpu),
         "ui_qualified_gpu_rows":sum(ui_gpu.values()),
-        "ui_gate_cumulative_last":ui_gates,"sampled_blur_applied":blur,
+        "ui_gate_cumulative_last":ui_gates,"ui_root_cumulative_last_overlapping":ui_roots,"sampled_blur_applied":blur,
         "fg_rows":fg_counts,"fg_last":fg_last,
         "fg_exact_successful_tag_result_pairs":exact,
         "fg_pairs_reporting_multiple_frames_since_query":multi,

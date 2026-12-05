@@ -7,15 +7,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "sr_resource_lifetime.h"
+#include "sr_metadata_lifetime.h"
 #include "fh2_input_lineage_policy.h"
 static AzcLineage azc_scene;
 static int azc_scene_enabled,azc_dsv_enabled;
 
 #define AZT_HEAPS 512
 #define AZT_DESCS 524288
-#define AZT_DESC_PROBE 128
-#define AZT_ROOTS 512
-#define AZT_PSOS 8192
+#define AZT_ROOTS 4096 /* simultaneous metadata, not historical creations */
 #define AZT_RANGES 64
 #define AZT_SCAN_LIMIT 128
 #define AZT_STATES 8192
@@ -44,7 +43,22 @@ typedef struct {
     SIZE_T cpu;
     UINT64 gpu;
     unsigned long long generation;
+    AzmetaLife *life;
+    unsigned desc_head,ambiguous;
 } AztHeap;
+/* Optional, diagnostic-only UAV metadata. Keep it separate from res/life:
+   legacy SRV admission must never mistake a UAV for a readable SRV. */
+typedef struct {
+    unsigned refs,mip,plane,dimension;
+    AztLifetime *life;
+    uintptr_t resource;
+    uint64_t width;
+    unsigned height,format;
+} AztMotionUav;
+static void azt_motion_uav_hold(AztMotionUav *u){if(u)++u->refs;}
+static void azt_motion_uav_drop(AztMotionUav *u){
+    if(u&&!--u->refs){azt_life_drop(u->life);free(u);}
+}
 typedef struct {
     SIZE_T handle;
     unsigned long long generation;
@@ -56,11 +70,16 @@ typedef struct {
     unsigned shadow,shadow_valid,shadow_type;
     uint64_t cbv_address;
     UINT cbv_bytes;
+    unsigned next_bucket,next_heap;
+    AztMotionUav *motion_uav;
 } AztDesc;
 typedef struct { UINT root, offset, count, reg, space; } AztRange;
-typedef struct {
+typedef struct AztRoot {
     ID3D12RootSignature *rs;
-    UINT count;
+    AzmetaLife *life;
+    struct AztRoot *next;
+    void *schema;
+    UINT schema_bytes,count;
     int complete,table_layout_known;
     uint64_t tables_all,sampler_tables;
     AztRange ranges[AZT_RANGES];
@@ -70,7 +89,7 @@ typedef struct {
     ID3D12RootSignature *rs;
     DWORD hash[4], vs_hash[4];
     unsigned origin; /* 1 CreateGraphicsPipelineState, 2 LoadGraphicsPipeline */
-    uint64_t object_stamp;
+    uint64_t object_stamp,root_id;
     int pure_candidate;
     /* Observational FG metadata, not an indication that a draw renders HUD. */
     int blend_enabled, depth_enabled, compute;
@@ -87,12 +106,16 @@ typedef struct AztState {
 } AztState;
 static AztHeap azt_heaps[AZT_HEAPS];
 static AztDesc azt_descs[AZT_DESCS];
+static unsigned azt_desc_buckets[AZT_DESCS],azt_desc_allocated,azt_desc_free,azt_desc_reclaimed;
+static LONG64 azt_heap_sweep_serial=-1;
+static unsigned azt_heap_reclaimed;
 /* Optional CPU descriptor mirror; no effect on the existing route policy. */
 static unsigned (*azt_shadow_copy)(unsigned dst,unsigned src);
 static unsigned azt_desc_used;
 static int azt_desc_warned;
-static AztRoot azt_roots[AZT_ROOTS];
-static AztPso azt_psos[AZT_PSOS];
+static AztRoot *azt_roots[AZT_ROOTS];
+static unsigned azt_root_used,azt_root_reclaimed;
+static LONG64 azt_root_sweep_serial=-1;
 static AztState azt_states[AZT_STATES];
 static AztState *azt_state_buckets[AZT_STATES], *azt_state_free;
 static unsigned azt_state_allocated;
@@ -197,49 +220,93 @@ static int sr_trace_route_ready(void) {
 static void azt_note_miss(void) {
     if(++azt_misses>=16 && !azt_disabled){azt_disabled=1;log_msg("SR ROUTE disabled after 16 unresolved outputs; restart after inspecting trace");}
 }
-static AztHeap *azt_heap_for_ptr(ID3D12DescriptorHeap *p) {
-    for (unsigned i=0;i<AZT_HEAPS;++i) if (azt_heaps[i].heap==p) return &azt_heaps[i];
+/* Descriptor keys are exact (heap generation, CPU handle). Intrusive
+   bucket and per-heap lists avoid the old probe-limit failure and permit
+   retirement without breaking another generation's lookup chain. All
+   pointers returned by these helpers are valid only under azt_lock. */
+static unsigned azt_desc_bucket(unsigned long long generation,SIZE_T cpu){
+    UINT64 key=(UINT64)cpu ^ (generation*0x9e3779b97f4a7c15ull);
+    key^=key>>33;key*=0xff51afd7ed558ccdull;
+    key^=key>>33;key*=0xc4ceb9fe1a85ec53ull;key^=key>>33;
+    return (unsigned)key&(AZT_DESCS-1);
+}
+static void azt_desc_release_heap(AztHeap *h){
+    while(h->desc_head){
+        unsigned i=h->desc_head;AztDesc *d=&azt_descs[i-1];
+        h->desc_head=d->next_heap;
+        unsigned *link=&azt_desc_buckets[azt_desc_bucket(d->generation,d->handle)];
+        while(*link&&*link!=i)link=&azt_descs[*link-1].next_bucket;
+        if(*link!=i){azt_overflow_at("descriptor_unlink");return;}
+        *link=d->next_bucket;
+        azt_life_drop(d->life);azt_motion_uav_drop(d->motion_uav);
+        memset(d,0,sizeof(*d));d->next_bucket=azt_desc_free;azt_desc_free=i;
+        --azt_desc_used;++azt_desc_reclaimed;
+    }
+}
+static void azt_reap_heaps(void){
+    LONG64 serial=InterlockedCompareExchange64(&azmeta_retired,0,0);
+    if(serial==azt_heap_sweep_serial)return;
+    azt_heap_sweep_serial=serial;
+    for(unsigned i=0;i<AZT_HEAPS;++i){
+        AztHeap *h=&azt_heaps[i];
+        if(h->heap&&!azmeta_live(h->life)){
+            azt_desc_release_heap(h);azmeta_drop(h->life);memset(h,0,sizeof(*h));++azt_heap_reclaimed;
+        }
+    }
+}
+static AztHeap *azt_heap_live_row(ID3D12DescriptorHeap *p) {
+    if(!p)return NULL;
+    for(unsigned i=0;i<AZT_HEAPS;++i)if(azt_heaps[i].heap==p&&azmeta_live(azt_heaps[i].life))return &azt_heaps[i];
     return NULL;
+}
+static AztHeap *azt_heap_for_ptr(ID3D12DescriptorHeap *p){
+    AztHeap *h=azt_heap_live_row(p);return h&&!h->ambiguous?h:NULL;
+}
+static AztHeap *azt_bound_heap(const ListState *s,unsigned i){
+    if(!s||i>=s->num_heaps||i>=2||!s->trace_heap_generation[i])return NULL;
+    AztHeap *h=azt_heap_for_ptr(s->heaps[i]);
+    return h&&h->generation==s->trace_heap_generation[i]?h:NULL;
 }
 static AztHeap *azt_heap_for_cpu(SIZE_T h, UINT type) {
     AztHeap *best=NULL;
-    for (unsigned i=0;i<AZT_HEAPS;++i) {
+    for(unsigned i=0;i<AZT_HEAPS;++i){
         AztHeap *x=&azt_heaps[i];
-        if (!x->heap || x->type!=type || !x->inc || h<x->cpu) continue;
+        if(!x->heap||x->type!=type||!x->inc||h<x->cpu)continue;
         SIZE_T delta=h-x->cpu;
-        if (delta%x->inc || delta/x->inc>=x->count) continue;
-        if (!best || x->generation>best->generation) best=x;
+        if(delta%x->inc||delta/x->inc>=x->count||!azmeta_live(x->life))continue;
+        if(x->ambiguous)return NULL;
+        /* Ambiguous live coverage is not resolved by creation order. */
+        if(best)return NULL;
+        best=x;
     }
     return best;
 }
-static AztDesc *azt_slot(AztHeap *h, SIZE_T cpu, int insert) {
-    if (!h) return NULL;
-    /* Aligned contiguous descriptor handles need a stronger mix than
-       the pointer hash. Retain generation identity; do not evict live
-       entries or pretend a missing descriptor is valid. */
-    UINT64 key=(UINT64)cpu ^ (h->generation*0x9e3779b97f4a7c15ull);
-    key^=key>>33; key*=0xff51afd7ed558ccdull;
-    key^=key>>33; key*=0xc4ceb9fe1a85ec53ull; key^=key>>33;
-    unsigned i=(unsigned)key&(AZT_DESCS-1);
-    for (unsigned k=0;k<AZT_DESC_PROBE;++k) {
-        AztDesc *d=&azt_descs[(i+k)&(AZT_DESCS-1)];
-        if (d->handle==cpu && d->generation==h->generation) {
-            /* A dead/unknown descriptor identity must not become live again
-               when the allocator reuses the same COM address. No mutations
-               on read: callers may hold the shared tracker lock. */
-            if(!insert&&d->res&&!azt_life_live(d->life))return NULL;
-            return d;
-        }
-        if (!d->generation) {
-            if (!insert) return NULL;
-            d->handle=cpu; d->generation=h->generation; ++azt_desc_used; return d;
-        }
+static AztDesc *azt_slot(AztHeap *h,SIZE_T cpu,int insert){
+    if(!h||h->ambiguous||!azmeta_live(h->life)||!h->inc||cpu<h->cpu||
+       (cpu-h->cpu)%h->inc||(cpu-h->cpu)/h->inc>=h->count)return NULL;
+    unsigned bucket=azt_desc_bucket(h->generation,cpu);
+    for(unsigned i=azt_desc_buckets[bucket];i;i=azt_descs[i-1].next_bucket){
+        AztDesc *d=&azt_descs[i-1];
+        if(d->handle!=cpu||d->generation!=h->generation)continue;
+        if(!insert&&d->res&&!azt_life_live(d->life))return NULL;
+        return d;
     }
-    if (insert) {
-        if(!azt_desc_warned++)log_msg("SR TRACE descriptor capacity used=%u/%u probe=%u",azt_desc_used,(unsigned)AZT_DESCS,(unsigned)AZT_DESC_PROBE);
-        azt_overflow();
+    if(!insert)return NULL;
+    unsigned i;
+    if(azt_desc_free){i=azt_desc_free;azt_desc_free=azt_descs[i-1].next_bucket;}
+    else if(azt_desc_allocated<AZT_DESCS)i=++azt_desc_allocated;
+    else{
+        if(!azt_desc_warned++)log_msg("SR TRACE descriptor live capacity used=%u/%u reclaimed=%u",azt_desc_used,(unsigned)AZT_DESCS,azt_desc_reclaimed);
+        azt_overflow();return NULL;
     }
-    return NULL;
+    AztDesc *d=&azt_descs[i-1];memset(d,0,sizeof(*d));
+    d->handle=cpu;d->generation=h->generation;
+    /* CPU-only mirror slot is tied to the metadata node. It is never used
+       directly by GPU work; all replay tables are copied under azt_lock. */
+    d->shadow=i;
+    d->next_bucket=azt_desc_buckets[bucket];azt_desc_buckets[bucket]=i;
+    d->next_heap=h->desc_head;h->desc_head=i;++azt_desc_used;
+    return d;
 }
 static void sr_trace_heap(ID3D12Device *dev, ID3D12DescriptorHeap *heap, const D3D12_DESCRIPTOR_HEAP_DESC *desc) {
     if (!sr_trace_enabled() || !heap || !desc || (desc->Type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc->Type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV &&
@@ -248,13 +315,41 @@ static void sr_trace_heap(ID3D12Device *dev, ID3D12DescriptorHeap *heap, const D
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
     D3D12_GPU_DESCRIPTOR_HANDLE gpu={0};
     heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&cpu);
-    if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap,&gpu);
+    if(desc->Flags&D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap,&gpu);
     UINT inc=ID3D12Device_GetDescriptorHandleIncrementSize(dev,desc->Type);
     AcquireSRWLockExclusive(&azt_lock);
-    AztHeap *h=azt_heap_for_ptr(heap);
-    if (!h) for (unsigned i=0;i<AZT_HEAPS;++i) if (!azt_heaps[i].heap) {h=&azt_heaps[i];break;}
-    if (h) *h=(AztHeap){heap,(UINT)desc->Type,desc->NumDescriptors,inc,cpu.ptr,gpu.ptr,++azt_generation};
-    else azt_overflow();
+    azt_reap_heaps();
+    AztHeap *h=azt_heap_live_row(heap);
+    if(h){
+        if(h->type!=(UINT)desc->Type||h->count!=desc->NumDescriptors||h->inc!=inc||h->cpu!=cpu.ptr||h->gpu!=gpu.ptr)
+            azt_overflow_at("heap_identity_changed");
+        goto done;
+    }
+    if(!inc||!desc->NumDescriptors||!cpu.ptr||
+       (UINT64)(desc->NumDescriptors-1)>(SIZE_MAX-cpu.ptr)/inc||
+       (gpu.ptr&&(UINT64)(desc->NumDescriptors-1)>(UINT64_MAX-gpu.ptr)/inc)){
+        azt_overflow_at("heap_extent");goto done;
+    }
+    AzmetaLife *life=azmeta_heap_attach(heap);
+    if(!life){azt_overflow_at("heap_identity");goto done;}
+    for(unsigned i=0;i<AZT_HEAPS;++i)if(!azt_heaps[i].heap){h=&azt_heaps[i];break;}
+    if(h){
+        *h=(AztHeap){.heap=heap,.type=(UINT)desc->Type,.count=desc->NumDescriptors,.inc=inc,.cpu=cpu.ptr,.gpu=gpu.ptr,.generation=++azt_generation,.life=life};
+        UINT64 last=(UINT64)(h->count-1)*h->inc;
+        for(unsigned i=0;i<AZT_HEAPS;++i){
+            AztHeap *x=&azt_heaps[i];
+            if(x==h||!x->heap||x->type!=h->type||!azmeta_live(x->life))continue;
+            UINT64 xl=(UINT64)(x->count-1)*x->inc;
+            int cpu_overlap=h->cpu<=x->cpu+xl&&x->cpu<=h->cpu+last;
+            int gpu_overlap=h->gpu&&x->gpu&&h->gpu<=x->gpu+xl&&x->gpu<=h->gpu+last;
+            if(cpu_overlap||gpu_overlap){
+                h->ambiguous=x->ambiguous=1;
+                static unsigned reports;
+                if(reports++<8)log_msg("SR TRACE HEAP_AMBIGUOUS generation=%llu other=%llu cpu=%d gpu=%d nativeOnly=1",h->generation,x->generation,cpu_overlap,gpu_overlap);
+            }
+        }
+    }else{azmeta_drop(life);azt_overflow();}
+done:
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static void azt_write_desc(SIZE_T handle,UINT type,ID3D12Resource *res,DXGI_FORMAT format,int simple) {
@@ -264,11 +359,13 @@ static void azt_write_desc(SIZE_T handle,UINT type,ID3D12Resource *res,DXGI_FORM
     if (format==DXGI_FORMAT_UNKNOWN) format=rd.Format;
     if (rd.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.DepthOrArraySize!=1 || rd.SampleDesc.Count!=1) simple=0;
     AcquireSRWLockExclusive(&azt_lock);
+    azt_reap_heaps();
     AztDesc *d=azt_slot(azt_heap_for_cpu(handle,type),handle,1);
     if (d) {
         AztLifetime *life=res?azt_life_get(res):NULL;
         if(res&&!life&&azt_state_identity_errors++<8u)log_msg("SR STATE IDENTITY_UNKNOWN operation=descriptor resource=%p handle=%p resolve=%llu qpc=%lld",(void *)res,(void *)handle,azt_frame,azt_life_qpc());
         azt_life_drop(d->life);d->life=life;
+        azt_motion_uav_drop(d->motion_uav);d->motion_uav=NULL;
         d->res=res;d->desc=rd;d->format=format;d->simple=(unsigned)(simple!=0);d->shadow_valid=0;
         d->cbv_address=0;d->cbv_bytes=0;
     }
@@ -296,6 +393,7 @@ static void azt_copy_one(SIZE_T dst,SIZE_T src,UINT type) {
     if (!d) return;
     /* Retain before dropping, including a legal metadata self-copy. */
     AztLifetime *life=s?s->life:NULL;azt_life_hold(life);azt_life_drop(d->life);d->life=life;
+    AztMotionUav *u=s?s->motion_uav:NULL;azt_motion_uav_hold(u);azt_motion_uav_drop(d->motion_uav);d->motion_uav=u;
     if (s) {d->res=s->res;d->desc=s->desc;d->format=s->format;d->simple=s->simple;d->cbv_address=s->cbv_address;d->cbv_bytes=s->cbv_bytes;}
     else {d->res=NULL;d->simple=0;d->format=DXGI_FORMAT_UNKNOWN;d->cbv_address=0;d->cbv_bytes=0;memset(&d->desc,0,sizeof(d->desc));}
     if(azt_shadow_copy&&type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
@@ -309,6 +407,7 @@ static void sr_trace_copy_descriptors(ID3D12Device *dev,UINT nd,const D3D12_CPU_
     UINT inc=ID3D12Device_GetDescriptorHandleIncrementSize(dev,type);
     if (!inc || !dst || !src) return;
     AcquireSRWLockExclusive(&azt_lock);
+    azt_reap_heaps();
     UINT di=0,si=0,dj=0,sj=0,total=0;
     while (di<nd && si<ns) {
         UINT dc=ds?ds[di]:1,sc=ss?ss[si]:1;
@@ -321,16 +420,38 @@ static void sr_trace_copy_descriptors(ID3D12Device *dev,UINT nd,const D3D12_CPU_
     ReleaseSRWLockExclusive(&azt_lock);
 }
 
-static AztRoot *azt_root_slot(ID3D12RootSignature *rs,int insert) {
-    if(!rs)return NULL;
-    unsigned i=azt_hashptr((UINT64)(uintptr_t)rs,AZT_ROOTS-1);
-    for (unsigned k=0;k<AZT_PROBE;++k) {
-        AztRoot *r=&azt_roots[(i+k)&(AZT_ROOTS-1)];
-        if (r->rs==rs) return r;
-        if (!r->rs) {if(insert){r->rs=rs;return r;}return NULL;}
+static void azt_reap_roots(void){
+    LONG64 serial=InterlockedCompareExchange64(&azmeta_retired,0,0);
+    if(serial==azt_root_sweep_serial)return;
+    azt_root_sweep_serial=serial;
+    for(unsigned i=0;i<AZT_ROOTS;++i){
+        AztRoot **link=&azt_roots[i];
+        while(*link){
+            AztRoot *p=*link;
+            if(azmeta_live(p->life))link=&p->next;
+            else{*link=p->next;azmeta_drop(p->life);free(p->schema);free(p);--azt_root_used;++azt_root_reclaimed;}
+        }
     }
-    if(insert)azt_overflow();
-    return NULL;
+}
+static AztRoot *azt_root_slot(ID3D12RootSignature *rs,int insert){
+    if(!rs)return NULL;
+    if(insert)azt_reap_roots();
+    unsigned i=azt_hashptr((UINT64)(uintptr_t)rs,AZT_ROOTS-1);
+    for(AztRoot *p=azt_roots[i];p;p=p->next)if(p->rs==rs&&azmeta_live(p->life))return p;
+    if(!insert)return NULL;
+    if(azt_root_used>=AZT_ROOTS){azt_overflow();return NULL;}
+    AzmetaLife *life=azmeta_root_attach(rs);
+    AztRoot *p=life?(AztRoot *)calloc(1,sizeof(*p)):NULL;
+    if(!p){azmeta_drop(life);azt_overflow_at("root_identity_or_allocation");return NULL;}
+    p->rs=rs;p->life=life;p->next=azt_roots[i];azt_roots[i]=p;++azt_root_used;
+    return p;
+}
+static AztRoot *azt_bound_root(const ListState *s,int compute){
+    if(!s)return NULL;
+    uint64_t id=compute?s->trace_compute_root_id:s->trace_graphics_root_id;
+    if(!id)return NULL;
+    AztRoot *r=azt_root_slot(compute?s->compute_rs:s->trace_graphics_rs,0);
+    return r&&r->life->id==id?r:NULL;
 }
 static void azt_add_range(AztRoot *r,UINT root,UINT type,UINT n,UINT reg,UINT space,UINT start,UINT *next) {
     UINT offset=start==D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND?*next:start;
@@ -400,24 +521,43 @@ static void sr_trace_root(ID3D12RootSignature *rs,const void *blob,SIZE_T bytes)
     } else v.complete=0;
     obj->lpVtbl->Release(obj);
     AcquireSRWLockExclusive(&azt_lock);
-    AztRoot *r=azt_root_slot(rs,1);if(r)*r=v;
+    AztRoot *r=azt_root_slot(rs,1);if(r){v.life=r->life;v.next=r->next;v.schema=r->schema;v.schema_bytes=r->schema_bytes;*r=v;}
     ReleaseSRWLockExclusive(&azt_lock);
 }
-static AztPso *azt_pso_slot(ID3D12PipelineState *pso,int insert) {
-    if(!pso)return NULL;
-    unsigned i=azt_hashptr((UINT64)(uintptr_t)pso,AZT_PSOS-1);
-    for(unsigned k=0;k<AZT_PROBE;++k){AztPso *p=&azt_psos[(i+k)&(AZT_PSOS-1)];if(p->pso==pso)return p;if(!p->pso){if(insert){p->pso=pso;return p;}return NULL;}}
-    if(insert)azt_overflow();
-    return NULL;
-}
+/* Object-owned PSO metadata, like the root evidence stored as private data.
+   The old address table retained every dead PSO and could poison all SR on
+   a 32-probe collision, even below its nominal 8192 entries. The current
+   bound object's immutable record is the authority, not a cached address.
+   No extra reference to a game PSO or root is retained by this metadata.
+   Callers read only their current observed PSO while recording commands. */
 static const GUID azc_pso_key={0x4247071d,0x5e8f,0x4cd6,{0x93,0x12,0x31,0x5a,0x26,0xb2,0x43,0xe1}};
 static uint64_t azc_pso_serial;
-/* Query only on a current bound candidate; the private stamp is owned by
-   the actual PSO, not by an address-indexed metadata row. */
-static int azc_pso_live(const AztPso *p,ID3D12PipelineState *actual){
-    if(!p||!actual||p->pso!=actual||!p->object_stamp)return 0;
-    uint64_t stamp=0;UINT bytes=(UINT)sizeof(stamp);
-    return SUCCEEDED(actual->lpVtbl->GetPrivateData(actual,&azc_pso_key,&bytes,&stamp))&&bytes==sizeof(stamp)&&stamp==p->object_stamp;
+enum { AZT_PSO_ABSENT, AZT_PSO_INVALID, AZT_PSO_LIVE };
+static int azt_pso_read(ID3D12PipelineState *actual,AztPso *out){
+    if(!actual)return AZT_PSO_ABSENT;
+    AztPso v={0};UINT bytes=(UINT)sizeof(v);
+    HRESULT hr=actual->lpVtbl->GetPrivateData(actual,&azc_pso_key,&bytes,&v);
+    if(hr==DXGI_ERROR_NOT_FOUND)return AZT_PSO_ABSENT;
+    if(FAILED(hr))return AZT_PSO_INVALID;
+    if(bytes!=sizeof(v)||v.pso!=actual||!v.object_stamp)return AZT_PSO_INVALID;
+    *out=v;return AZT_PSO_LIVE;
+}
+static AztPso *azt_pso_get(ID3D12PipelineState *actual,AztPso *out){
+    return azt_pso_read(actual,out)==AZT_PSO_LIVE?out:NULL;
+}
+/* Require the same observed root lifetime, not merely the same address. */
+static int azt_pso_root_matches(const AztPso *p,const ListState *s){
+    return p&&s&&p->rs==s->trace_graphics_rs&&p->root_id&&p->root_id==s->trace_graphics_root_id&&azt_bound_root(s,0)!=NULL;
+}
+/* Called under exclusive tracker lock. A real failure to publish metadata
+   remains a coverage failure; no global capacity/eviction failure exists. */
+static void azt_pso_store(AztPso *v){
+    AztRoot *r=azt_root_slot(v->rs,0);
+    v->root_id=r?r->life->id:0;
+    v->object_stamp=++azc_pso_serial;
+    if(!v->object_stamp||FAILED(v->pso->lpVtbl->SetPrivateData(v->pso,&azc_pso_key,(UINT)sizeof(*v),v))){
+        azt_overflow_at("pso_private_data");
+    }
 }
 static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12PipelineState *pso,unsigned origin) {
     if(!sr_trace_enabled() || !d || !pso)return;
@@ -435,11 +575,7 @@ static void sr_trace_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12Pipel
         d->RasterizerState.FillMode==D3D12_FILL_MODE_SOLID && !d->StreamOutput.NumEntries &&
         !d->GS.BytecodeLength && !d->HS.BytecodeLength && !d->DS.BytecodeLength;
     AcquireSRWLockExclusive(&azt_lock);
-    /* Only candidates with a recognized full shader pair require a live
-       proof; tag graphics objects when metadata is observed, never guesses. */
-    v.object_stamp=++azc_pso_serial;
-    if(FAILED(pso->lpVtbl->SetPrivateData(pso,&azc_pso_key,(UINT)sizeof(v.object_stamp),&v.object_stamp)))v.object_stamp=0;
-    AztPso *p=azt_pso_slot(pso,1);if(p)*p=v;ReleaseSRWLockExclusive(&azt_lock);
+    azt_pso_store(&v);ReleaseSRWLockExclusive(&azt_lock);
 }
 /* All unlinking and reuse is under the exclusive tracker lock. The pool
    stays bounded, but a busy bucket can use any free slot. */
@@ -671,7 +807,7 @@ static int azt_full_texture(const D3D12_RESOURCE_DESC *d) {
 static AztDesc *azt_bound_srv(ListState *s,const AztRange *r,UINT k) {
     if(r->root>=AZRB_TABLES||!(s->trace_tables_mask&azrb_bit(r->root)))return NULL;
     for(UINT i=0;i<s->num_heaps;++i){
-        AztHeap *h=azt_heap_for_ptr(s->heaps[i]);uintptr_t cpu;
+        AztHeap *h=azt_bound_heap(s,i);uintptr_t cpu;
         if(!h || h->type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !azroute_descriptor_cpu(s->tables[r->root].ptr,h->gpu,h->cpu,h->inc,h->count,r->offset+k,&cpu))continue;
         return azt_slot(h,(SIZE_T)cpu,0);
     }
@@ -712,7 +848,7 @@ static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,U
     if((dlss_sr_debug_mode() && !azdbg.active) ||
        (mode!=AZSR_ROUTE && (compact_owned || !azt_budget))){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     if(role!=ROLE_NONE || !s->trace_graphics_rs || !s->pso){ReleaseSRWLockExclusive(&azt_lock);return 0;}
-    AztPso *p=azt_pso_slot(s->pso,0);AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);AztRoot *r=azt_bound_root(s,0);
     if(!p || !r){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     int matched=0;UINT reg=0,space=0,root=0;AztDesc *source=NULL;
     for(UINT i=0;i<r->count;++i){const AztRange *x=&r->ranges[i];for(UINT k=0;k<x->count;++k){AztDesc *d=azt_bound_srv(s,x,k);if(!d || d->res!=azt_pending.scene)continue;
@@ -731,12 +867,12 @@ static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,U
     int known_rt=ts&&ts->known&&ts->state==D3D12_RESOURCE_STATE_RENDER_TARGET&&ts->list==cl&&s->trace_recording_id&&ts->recording==s->trace_recording_id;
     if(azt_budget){--azt_budget;log_msg("SR CONSUMER frame=%llu list=%p same=%d hash=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx t%u space%u root=%u matches=%d target=%ux%u fmt=%d vp=%ux%u pureCandidate=%d stateRT=%d unchanged=%d layout=%d draw=%u/%u",
         azt_pending.frame,(void *)cl,cl==azt_pending.list,(unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],(unsigned long)p->vs_hash[0],(unsigned long)p->vs_hash[1],(unsigned long)p->vs_hash[2],(unsigned long)p->vs_hash[3],reg,space,root,matched,size.w,size.h,target?(int)target->format:0,vp.w,vp.h,p->pure_candidate,known_rt,azt_pending.unmodified,r->complete&&!azt_incomplete,count,instances);}
-    if(dlss_sr_mode()!=AZSR_ROUTE || !azt_pending.output || azt_pending.copied || azt_disabled || azt_direct_count!=1 || !real_CopyResource||!azc_pso_live(p,s->pso)){ReleaseSRWLockExclusive(&azt_lock);return 0;}
+    if(dlss_sr_mode()!=AZSR_ROUTE || !azt_pending.output || azt_pending.copied || azt_disabled || azt_direct_count!=1 || !real_CopyResource){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     D3D12_RESOURCE_DESC out;azt_pending.output->lpVtbl->GetDesc(azt_pending.output,&out);
     AzSRSize os={(UINT)out.Width,out.Height};
     AzRouteGate gate={os,size,vp,azt_confirmed,1,cl==azt_pending.list,
         matched==1 && reg==azt_reg && space==azt_space && source && source->simple && source->format==DXGI_FORMAT_R11G11B10_FLOAT && azt_full_texture(&source->desc),
-        !memcmp(p->hash,azt_hash,16)&&!memcmp(p->vs_hash,azt_vs_hash,16),r->complete && !azt_incomplete && p->rs==s->trace_graphics_rs,
+        !memcmp(p->hash,azt_hash,16)&&!memcmp(p->vs_hash,azt_vs_hash,16),r->complete && !azt_incomplete && azt_pso_root_matches(p,s),
         s->num_rtv==1&&!s->has_dsv,full,p->pure_candidate,target&&target->res&&target->simple&&target->res!=azt_pending.scene&&target->res!=azt_pending.output&&target->format==DXGI_FORMAT_R11G11B10_FLOAT&&azt_full_texture(&target->desc)&&azt_full_texture(&out)&&target->desc.Layout==out.Layout,
         known_rt,instances==1&&start_zero&&(count==3||count==6)&&s->trace_topology==D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST&&!s->trace_predicated&&!s->trace_queries&&!s->trace_query_unknown,azt_pending.unmodified,dlss_enabled()};
     if(!azroute_allow(gate)){ReleaseSRWLockExclusive(&azt_lock);return 0;}

@@ -21,22 +21,46 @@ static HRESULT res_set_private(ID3D12Resource *r,const GUID *key,const IUnknown 
     if(u)r->private_interface->lpVtbl->AddRef(r->private_interface);
     return S_OK;
 }
-static StubHeapVtbl hv={cpu_handle,gpu_handle};static StubResVtbl rv={res_desc,res_get_private,res_set_private};
+#define META_STUB(prefix,Type) \
+static HRESULT prefix##_get(Type *p,const GUID *key,UINT *size,void *out){ \
+    assert(!memcmp(key,&azmeta_key,sizeof(*key))); \
+    if(!p->private_interface)return DXGI_ERROR_NOT_FOUND; \
+    if(!out){*size=(UINT)sizeof(p->private_interface);return S_OK;} \
+    assert(*size==sizeof(p->private_interface)); \
+    p->private_interface->lpVtbl->AddRef(p->private_interface); \
+    memcpy(out,&p->private_interface,*size);return S_OK; \
+} \
+static void prefix##_destroy(Type *p){ \
+    IUnknown *u=p->private_interface;p->private_interface=NULL; \
+    if(u)u->lpVtbl->Release(u); \
+} \
+static HRESULT prefix##_set(Type *p,const GUID *key,const IUnknown *u){ \
+    assert(!memcmp(key,&azmeta_key,sizeof(*key)));prefix##_destroy(p); \
+    p->private_interface=(IUnknown *)u; \
+    if(u)p->private_interface->lpVtbl->AddRef(p->private_interface);return S_OK; \
+}
+META_STUB(heap,ID3D12DescriptorHeap)
+META_STUB(root,ID3D12RootSignature)
+#undef META_STUB
+static StubHeapVtbl hv={cpu_handle,gpu_handle,heap_get,heap_set};
+static StubRootVtbl rsv={root_get,root_set};
+static StubResVtbl rv={res_desc,res_get_private,res_set_private};
 static HRESULT pso_get_private(ID3D12PipelineState *p,const GUID *key,UINT *size,void *out){
     assert(!memcmp(key,&azc_pso_key,sizeof(*key)));
-    if(!p->stamp)return DXGI_ERROR_NOT_FOUND;
-    assert(*size==sizeof(p->stamp));memcpy(out,&p->stamp,*size);return S_OK;
+    if(!p->bytes||*size<p->bytes)return DXGI_ERROR_NOT_FOUND;
+    *size=p->bytes;memcpy(out,p->data,*size);return S_OK;
 }
 static HRESULT pso_set_private(ID3D12PipelineState *p,const GUID *key,UINT size,const void *in){
-    assert(!memcmp(key,&azc_pso_key,sizeof(*key))&&size==sizeof(p->stamp));
-    memcpy(&p->stamp,in,size);return S_OK;
+    assert(!memcmp(key,&azc_pso_key,sizeof(*key))&&size<=sizeof(p->data));
+    if(p->fail_store)return DXGI_ERROR_NOT_FOUND;
+    p->bytes=size;memcpy(p->data,in,size);return S_OK;
 }
 static StubPsoVtbl psv={pso_get_private,pso_set_private};
 static ID3D12Resource tex(unsigned w,unsigned h){ID3D12Resource r;memset(&r,0,sizeof(r));r.lpVtbl=&rv;r.desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;r.desc.Width=w;r.desc.Height=h;r.desc.MipLevels=r.desc.DepthOrArraySize=r.desc.SampleDesc.Count=1;r.desc.Format=DXGI_FORMAT_R11G11B10_FLOAT;return r;}
 int main(void){
     ID3D12Device dev={0};ID3D12GraphicsCommandList cl={0},other={0};ID3D12CommandQueue q={0},q2={0};
-    ID3D12RootSignature rs={0};ID3D12PipelineState pso={&psv,0};
-    ID3D12DescriptorHeap host={&hv,0x1000,0},vis={&hv,0x2000,0x8000},rt={&hv,0x3000,0};
+    ID3D12RootSignature rs={.lpVtbl=&rsv};ID3D12PipelineState pso={.lpVtbl=&psv};
+    ID3D12DescriptorHeap host={&hv,0x1000,0,NULL},vis={&hv,0x2000,0x8000,NULL},rt={&hv,0x3000,0,NULL};
     D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,32,0};
     sr_trace_heap(&dev,&host,&hd);hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;sr_trace_heap(&dev,&vis,&hd);
     hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.Flags=0;sr_trace_heap(&dev,&rt,&hd);
@@ -44,6 +68,24 @@ int main(void){
     D3D12_CPU_DESCRIPTOR_HANDLE source_cpu={0x1000},dest_cpu={0x2040},target_cpu={0x3000};
     sr_trace_srv(&scene,NULL,source_cpu);sr_trace_copy_descriptors(&dev,1,&dest_cpu,NULL,1,&source_cpu,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     AztDesc *d=azt_slot(azt_heap_for_ptr(&vis),dest_cpu.ptr,0);assert(d&&d->res==&scene&&d->simple);
+    /* Optional UAV metadata follows descriptor ownership, but does not
+       enter normal SRV lookup as a resource. */
+    D3D12_CPU_DESCRIPTOR_HANDLE uav_src={0x1080},uav_dst={0x20a0};
+    azt_write_desc(uav_src.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);
+    AztDesc *ud=azt_slot(azt_heap_for_ptr(&host),uav_src.ptr,0);assert(ud&&!ud->res);
+    AztMotionUav *uv=calloc(1,sizeof(*uv));assert(uv);
+    uv->refs=1;uv->life=azt_life_get(&scene);assert(uv->life);
+    uv->resource=(uintptr_t)&scene;uv->width=960;uv->height=400;
+    ud->motion_uav=uv;
+    azt_copy_one(uav_dst.ptr,uav_src.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    AztDesc *du=azt_slot(azt_heap_for_ptr(&vis),uav_dst.ptr,0);
+    assert(du&&du->motion_uav==uv&&uv->refs==2&&!du->res);
+    azt_copy_one(uav_dst.ptr,uav_dst.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    assert(du->motion_uav==uv&&uv->refs==2);
+    sr_trace_srv(&scene,NULL,uav_src);
+    assert(!ud->motion_uav&&du->motion_uav==uv&&uv->refs==1);
+    azt_write_desc(uav_dst.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);
+    assert(!du->motion_uav&&!du->res);
     sr_trace_rtv(&target,NULL,target_cpu);
     AztRoot *r=azt_root_slot(&rs,1);r->complete=1;UINT next=0;
     azt_add_range(r,0,1,2,0,0,0,&next); /* Two non-SRV descriptors preceding t7. */
@@ -59,13 +101,30 @@ int main(void){
     pd.SampleMask=UINT_MAX;pd.SampleDesc.Count=1;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
     sr_trace_pso(&pd,&pso,1);
-    AztPso *p=azt_pso_slot(&pso,0);assert(p&&p->pure_candidate&&azc_pso_live(p,&pso));
-    uint64_t original_stamp=pso.stamp;pso.stamp=0;assert(!azc_pso_live(p,&pso));
-    pso.stamp=original_stamp+1;assert(!azc_pso_live(p,&pso));pso.stamp=original_stamp;
-    assert(azc_pso_live(p,&pso));
+    AztPso meta;AztPso *p=azt_pso_get(&pso,&meta);assert(p&&p->pure_candidate&&p->object_stamp);
+    unsigned original_bytes=pso.bytes;
+    uint64_t original_stamp=p->object_stamp;
+    /* 20k distinct live PSOs, plus address recycling: neither collision
+       nor lifetime churn may globally disable unrelated valid routes. */
+    ID3D12PipelineState *many_psos=calloc(20000,sizeof(*many_psos));assert(many_psos);
+    for(unsigned i=0;i<20000;++i){many_psos[i].lpVtbl=&psv;sr_trace_pso(&pd,&many_psos[i],1);}
+    for(unsigned i=0;i<20000;++i){AztPso x;assert(azt_pso_get(&many_psos[i],&x)&&x.pso==&many_psos[i]&&x.pure_candidate);}
+    assert(!azt_incomplete&&azt_pso_get(&pso,&meta)&&meta.object_stamp==original_stamp);
+    free(many_psos);
+    /* New object at the same address must not inherit metadata. */
+    ID3D12PipelineState recycled={.lpVtbl=&psv};
+    sr_trace_pso(&pd,&recycled,1);AztPso old;
+    assert(azt_pso_get(&recycled,&old));recycled.bytes=0;
+    assert(!azt_pso_get(&recycled,&meta));
+    sr_trace_pso(&pd,&recycled,2);assert(azt_pso_get(&recycled,&meta)&&meta.object_stamp!=old.object_stamp&&meta.origin==2);
+    /* Wrong object identity / malformed bytes cannot route. */
+    ID3D12PipelineState wrong=recycled;
+    assert(azt_pso_read(&wrong,&meta)==AZT_PSO_INVALID);
+    recycled.bytes=1;assert(azt_pso_read(&recycled,&meta)==AZT_PSO_INVALID);
+    assert(azt_pso_get(&pso,&meta)&&meta.object_stamp==original_stamp);
     memcpy(azt_hash,p->hash,16);memcpy(azt_vs_hash,p->vs_hash,16);azt_confirmed=1;azt_reg=7;azt_space=2;
     D3D12_COMMAND_QUEUE_DESC qd={D3D12_COMMAND_LIST_TYPE_DIRECT};sr_trace_queue(&q,&qd);assert(sr_trace_route_ready());
-    ListState s;memset(&s,0,sizeof(s));s.pso=&pso;s.trace_graphics_rs=&rs;s.trace_tables_mask=1;s.num_heaps=1;s.heaps[0]=&vis;s.tables[0].ptr=0x8000;
+    ListState s;memset(&s,0,sizeof(s));s.pso=&pso;s.trace_graphics_rs=&rs;s.trace_graphics_root_id=r->life->id;s.trace_tables_mask=1;s.num_heaps=1;s.heaps[0]=&vis;s.trace_heap_generation[0]=azt_heap_for_ptr(&vis)->generation;s.tables[0].ptr=0x8000;
     s.num_rtv=1;s.rtv[0]=target_cpu;s.num_vp=s.num_sc=1;s.vp[0].Width=3840;s.vp[0].Height=1600;s.sc[0].right=3840;s.sc[0].bottom=1600;s.trace_topology=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     D3D12_RESOURCE_BARRIER b;memset(&b,0,sizeof(b));b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=&target;b.Transition.Subresource=0;b.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
     sr_trace_barriers(&cl,&s,1,&b);assert(s.trace_recording_id);
@@ -77,9 +136,9 @@ int main(void){
     azt_vs_hash[0]^=1;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));azt_vs_hash[0]^=1;
     s.trace_tables_mask=0;assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));s.trace_tables_mask=1;
     assert(!sr_trace_draw(&cl,&s,3,2,ROLE_NONE,1,0));assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,0,0));
-    pso.stamp=original_stamp+1;
+    pso.bytes=0;
     assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0)&&stub_copies==0);
-    pso.stamp=original_stamp;
+    pso.bytes=original_bytes;
     assert(sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1&&stub_transitions==4&&stub_src==&output&&stub_dst==&target&&stub_visible);
     assert(!sr_trace_draw(&cl,&s,3,1,ROLE_NONE,1,0));assert(stub_copies==1);
     /* Regression: compact owned preview and exhausted telemetry never skip
@@ -203,7 +262,7 @@ int main(void){
     assert(azt_direct_count==5&&!azt_incomplete&&!sr_trace_route_ready());
     sr_trace_queue(&more[0],&qd);assert(azt_direct_count==5);
     /* DSV identity and descriptor copies are observed only when enabled. */
-    ID3D12DescriptorHeap dsheap={&hv,0x4000,0};D3D12_DESCRIPTOR_HEAP_DESC dsh={D3D12_DESCRIPTOR_HEAP_TYPE_DSV,32,0};
+    ID3D12DescriptorHeap dsheap={&hv,0x4000,0,NULL};D3D12_DESCRIPTOR_HEAP_DESC dsh={D3D12_DESCRIPTOR_HEAP_TYPE_DSV,32,0};
     ID3D12Resource depth=tex(2560,1067);D3D12_CPU_DESCRIPTOR_HANDLE d1={0x4000},d2={0x4020};
     sr_trace_heap(&dev,&dsheap,&dsh);assert(!azt_heap_for_ptr(&dsheap));
     azc_dsv_enabled=1;sr_trace_heap(&dev,&dsheap,&dsh);sr_trace_dsv(&depth,NULL,d1);
@@ -211,20 +270,74 @@ int main(void){
     AztDesc *da=azt_slot(azt_heap_for_ptr(&dsheap),d1.ptr,0),*db=azt_slot(azt_heap_for_ptr(&dsheap),d2.ptr,0);
     assert(da&&db&&da->life==db->life&&azt_life_live(db->life));
     res_destroy(&depth);assert(!azt_slot(azt_heap_for_ptr(&dsheap),d2.ptr,0));azc_dsv_enabled=0;
-    /* Heap pointer reused: previous generation cannot resolve an old descriptor. */
-    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;sr_trace_heap(&dev,&vis,&hd);assert(!azt_slot(azt_heap_for_ptr(&vis),dest_cpu.ptr,0));
-    /* Sequential aligned descriptor churn exceeded the old global capacity.
-       Use metadata only, no real resources or GPU; never remove live entries. */
-    AztHeap churn={0};churn.generation=++azt_generation;
-    unsigned before=azt_desc_used;
-    for(unsigned i=0;i<160000;++i) {
-        SIZE_T handle=(SIZE_T)0x10000000u+(SIZE_T)i*32u;
-        AztDesc *slot=azt_slot(&churn,handle,1);assert(slot&&slot->generation==churn.generation);
+    /* A duplicate observation of the same live heap retains its exact
+       generation. A new object at the same address must not inherit it. */
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    uint64_t heap_id=azt_heap_for_ptr(&vis)->generation;
+    sr_trace_heap(&dev,&vis,&hd);assert(azt_heap_for_ptr(&vis)->generation==heap_id);
+    assert(azt_bound_heap(&s,0));
+    heap_destroy(&vis);
+    assert(!azt_bound_heap(&s,0)&&!azt_heap_for_cpu(dest_cpu.ptr,hd.Type));
+    sr_trace_heap(&dev,&vis,&hd);
+    assert(azt_heap_for_ptr(&vis)->generation!=heap_id&&!azt_bound_heap(&s,0));
+    assert(!azt_slot(azt_heap_for_ptr(&vis),dest_cpu.ptr,0));
+    s.trace_heap_generation[0]=azt_heap_for_ptr(&vis)->generation;
+    assert(azt_bound_heap(&s,0));
+    /* Live overlapping handle ranges are ambiguous, not last-writer wins. */
+    ID3D12DescriptorHeap overlap={&hv,vis.cpu,vis.gpu,NULL};
+    sr_trace_heap(&dev,&overlap,&hd);
+    assert(!azt_heap_for_cpu(dest_cpu.ptr,hd.Type)&&!azt_bound_heap(&s,0));
+    heap_destroy(&overlap);azt_reap_heaps();
+    /* Possible writes during ambiguity cannot resurrect stale records. */
+    assert(!azt_heap_for_cpu(dest_cpu.ptr,hd.Type)&&!azt_bound_heap(&s,0));
+    heap_destroy(&vis);sr_trace_heap(&dev,&vis,&hd);
+    s.trace_heap_generation[0]=azt_heap_for_ptr(&vis)->generation;
+    assert(azt_bound_heap(&s,0));
+    /* 4 x 160k descriptors: historical count exceeds old physical capacity,
+       with no live eviction. Shadow slots are recycled with their rows. */
+    ID3D12DescriptorHeap ch={&hv,0x10000000u,0,NULL};
+    D3D12_DESCRIPTOR_HEAP_DESC big={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,160000,0};
+    unsigned before=azt_desc_used,high=0;
+    for(unsigned pass=0;pass<4;++pass){
+        sr_trace_heap(&dev,&ch,&big);AztHeap *churn=azt_heap_for_ptr(&ch);assert(churn);
+        for(unsigned i=0;i<160000;++i){
+            SIZE_T handle=ch.cpu+(SIZE_T)i*32u;
+            AztDesc *slot=azt_slot(churn,handle,1);
+            assert(slot&&slot->generation==churn->generation&&slot->shadow&&!slot->shadow_valid);
+            slot->shadow_valid=1;
+        }
+        assert(!azt_incomplete&&azt_desc_used==before+160000u);
+        for(unsigned i=0;i<160000;i+=97)assert(azt_slot(churn,ch.cpu+(SIZE_T)i*32u,0));
+        assert(azt_slot(azt_heap_for_ptr(&host),source_cpu.ptr,0));
+        if(!pass)high=azt_desc_allocated;else assert(azt_desc_allocated==high);
+        heap_destroy(&ch);
+        assert(!azt_slot(churn,ch.cpu,0));
+        azt_reap_heaps();assert(azt_desc_used==before);
     }
-    assert(!azt_incomplete&&azt_desc_used==before+160000u);
-    for(unsigned i=0;i<160000;i+=97)assert(azt_slot(&churn,(SIZE_T)0x10000000u+(SIZE_T)i*32u,0));
-    ++churn.generation;
-    assert(!azt_slot(&churn,(SIZE_T)0x10000000u,0));
+    /* Thousands of sequential heap/root creations at exactly reused addresses
+       must not poison live records or reuse a previous recording's binding. */
+    ID3D12DescriptorHeap transient={&hv,0x20000000u,0,NULL};
+    D3D12_DESCRIPTOR_HEAP_DESC one={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,0};
+    ID3D12RootSignature temp={.lpVtbl=&rsv};
+    for(unsigned i=0;i<6000;++i){
+        sr_trace_heap(&dev,&transient,&one);assert(azt_heap_for_ptr(&transient));
+        assert(azt_slot(azt_heap_for_ptr(&transient),transient.cpu,1));
+        heap_destroy(&transient);
+        AztRoot *row=azt_root_slot(&temp,1);assert(row);uint64_t id=row->life->id;
+        root_destroy(&temp);assert(!azt_root_slot(&temp,0));
+        row=azt_root_slot(&temp,1);assert(row&&row->life->id!=id&&!row->complete);
+        root_destroy(&temp);
+    }
+    azt_reap_heaps();azt_reap_roots();
+    assert(!azt_incomplete&&azt_desc_used==before&&azt_root_used==1&&azt_root_reclaimed>=12000);
+    assert(azt_bound_root(&s,0)==r);
+    assert(azt_pso_get(&pso,&meta)&&azt_pso_root_matches(&meta,&s));
+    uint64_t root_id=r->life->id;
+    root_destroy(&rs);assert(!azt_bound_root(&s,0));
+    r=azt_root_slot(&rs,1);assert(r&&r->life->id!=root_id&&!azt_bound_root(&s,0));
+    s.trace_graphics_root_id=r->life->id;
+    assert(azt_bound_root(&s,0)==r&&!azt_pso_root_matches(&meta,&s));
+    puts("PASS: 640000 descriptor lifetimes, recycled shadow slots, 6000 heaps, 12000 roots, ambiguous ranges and stale recording rejection");
     /* Destroy a resource with live descriptor and state metadata; reusing
        its exact address must not revive old state or descriptors. */
     AztHeap *rh=azt_heap_for_ptr(&rt);
@@ -292,6 +405,12 @@ int main(void){
     }
     pool[extra]=tex(1,1);assert(azt_state(&pool[extra],1));
     assert(azt_state_reclaimed==reclaimed+2u&&!azt_incomplete);
+    /* Publication failure remains fail closed, not an untracked live PSO. */
+    ID3D12PipelineState rejected={.lpVtbl=&psv,.fail_store=1};
+    sr_trace_pso(&pd,&rejected,1);
+    assert(azt_incomplete&&!azt_pso_get(&rejected,&meta));
+    /* Restore the pre-failure test fixture to independently test resource cap. */
+    azt_incomplete=0;
     ID3D12Resource full=tex(1,1);
     assert(!azt_state(&full,1)&&azt_incomplete);
     assert(azt_state(same[n-1],0)->known);
@@ -300,5 +419,5 @@ int main(void){
     free(pool);
     for(unsigned i=0;i<n;++i)res_destroy(same[i]);
     free(many);res_destroy(&scene);res_destroy(&output);
-    puts("PASS: metadata propagation, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision chains, cross-bucket reclaim and live capacity (host doubles)");return 0;
+    puts("PASS: metadata propagation, 20000 PSOs, publication failure, route gates, stale handles, 160000 descriptors, resource lifetime, exact address reuse, 20000 lifetimes, collision chains, cross-bucket reclaim and live capacity (host doubles)");return 0;
 }

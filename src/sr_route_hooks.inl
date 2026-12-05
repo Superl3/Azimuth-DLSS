@@ -57,7 +57,33 @@ static HRESULT STDMETHODCALLTYPE trace_CreateRootSignature(ID3D12Device *dev,UIN
     return hr;
 }
 static void STDMETHODCALLTYPE trace_CreateShaderResourceView(ID3D12Device *dev,ID3D12Resource *res,const D3D12_SHADER_RESOURCE_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateShaderResourceView(dev,res,d,h);sr_trace_srv(res,d,h);azrp_shadow_srv(dev,res,d,h);}
-static void STDMETHODCALLTYPE trace_CreateUnorderedAccessView(ID3D12Device *dev,ID3D12Resource *res,ID3D12Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateUnorderedAccessView(dev,res,counter,d,h);azt_write_desc(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);azrp_shadow_uav(dev,res,counter,d,h);}
+static void sr_trace_motion_uav(ID3D12Resource *res,const D3D12_UNORDERED_ACCESS_VIEW_DESC *view,SIZE_T handle){
+    if(!res)return;
+    D3D12_RESOURCE_DESC rd;res->lpVtbl->GetDesc(res,&rd);
+    /* Only texture UAVs are inspected. Root buffer UAVs and buffer descriptors
+       remain explicit coverage limits, not evidence of no motion. */
+    if(rd.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||rd.SampleDesc.Count!=1)return;
+    if(view&&view->ViewDimension!=D3D12_UAV_DIMENSION_TEXTURE2D&&view->ViewDimension!=D3D12_UAV_DIMENSION_TEXTURE2DARRAY)return;
+    unsigned mip=view?(view->ViewDimension==D3D12_UAV_DIMENSION_TEXTURE2D?view->Texture2D.MipSlice:view->Texture2DArray.MipSlice):0;
+    unsigned plane=view?(view->ViewDimension==D3D12_UAV_DIMENSION_TEXTURE2D?view->Texture2D.PlaneSlice:view->Texture2DArray.PlaneSlice):0;
+    if(mip>=rd.MipLevels||mip>=32)return;
+    AcquireSRWLockExclusive(&azt_lock);
+    AztDesc *d=azt_slot(azt_heap_for_cpu(handle,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),handle,0);
+    if(d&&!d->res){
+        AztLifetime *life=azt_life_get(res);
+        AztMotionUav *u=life?(AztMotionUav *)calloc(1,sizeof(*u)):NULL;
+        if(u){
+            u->refs=1;u->life=life;u->resource=(uintptr_t)res;
+            u->width=rd.Width>>mip;if(!u->width)u->width=1;
+            u->height=rd.Height>>mip;if(!u->height)u->height=1;
+            u->format=(unsigned)(view&&view->Format!=DXGI_FORMAT_UNKNOWN?view->Format:rd.Format);
+            u->mip=mip;u->plane=plane;u->dimension=view?(unsigned)view->ViewDimension:0;
+            azt_motion_uav_drop(d->motion_uav);d->motion_uav=u;
+        }else azt_life_drop(life);
+    }
+    ReleaseSRWLockExclusive(&azt_lock);
+}
+static void STDMETHODCALLTYPE trace_CreateUnorderedAccessView(ID3D12Device *dev,ID3D12Resource *res,ID3D12Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateUnorderedAccessView(dev,res,counter,d,h);azt_write_desc(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);azrp_shadow_uav(dev,res,counter,d,h);if(mt_enabled())sr_trace_motion_uav(res,d,h.ptr);}
 static void STDMETHODCALLTYPE trace_CreateConstantBufferView(ID3D12Device *dev,const D3D12_CONSTANT_BUFFER_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateConstantBufferView(dev,d,h);azt_write_desc(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);azrp_shadow_cbv(dev,d,h);}
 static void STDMETHODCALLTYPE trace_CopyDescriptors(ID3D12Device *dev,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *dst,const UINT *ds,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *src,const UINT *ss,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptors(dev,nd,dst,ds,ns,src,ss,type);sr_trace_copy_descriptors(dev,nd,dst,ds,ns,src,ss,type);}
 static void STDMETHODCALLTYPE trace_CopyDescriptorsSimple(ID3D12Device *dev,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptorsSimple(dev,n,dst,src,type);sr_trace_copy_descriptors(dev,1,&dst,&n,1,&src,&n,type);}
@@ -78,13 +104,23 @@ static void STDMETHODCALLTYPE trace_ClearRenderTargetView(ID3D12GraphicsCommandL
     AztDesc *d=azt_slot(azt_heap_for_cpu(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),h.ptr,0);
     ID3D12Resource *res=d?d->res:NULL;const ViewEntry *live=view_find(h.ptr);
     AztState *st=azt_state_for_desc(d);
+    int ui_verified=azvis_observing()&&s&&s->trace_ui_hdr_tail.active&&s->direct_recording&&
+        s->ui_pass_known&&!s->ui_pass_active&&!s->trace_predicated&&!s->trace_queries&&!s->trace_query_unknown&&
+        !n&&rgba&&d&&d->simple&&azt_life_live(d->life)&&
+        d->format==DXGI_FORMAT_R10G10B10A2_UNORM&&azrp_match_output(azrp_profile,d->desc.Width,d->desc.Height)&&
+        d->desc.DepthOrArraySize==1&&d->desc.MipLevels==1&&d->desc.SampleDesc.Count==1&&
+        live&&live->resource==res&&st&&st->known&&st->list==cl&&st->recording==s->trace_recording_id&&
+        st->state==D3D12_RESOURCE_STATE_RENDER_TARGET;
+    uint64_t clear_id=ui_verified?d->life->identity:0;
     int verified=azvis_observing()&&s&&s->trace_watch_active&&!n&&rgba&&d&&d->simple&&
         d->format==DXGI_FORMAT_R10G10B10A2_UNORM&&azrp_match_output(azrp_profile,d->desc.Width,d->desc.Height)&&
         d->desc.DepthOrArraySize==1&&d->desc.MipLevels==1&&d->desc.SampleDesc.Count==1&&
         live&&live->resource==res&&st&&st->known&&st->list==cl&&st->recording==s->trace_recording_id&&
         st->state==D3D12_RESOURCE_STATE_RENDER_TARGET&&s->num_rtv==1&&s->rtv[0].ptr==h.ptr&&!s->has_dsv;
     ReleaseSRWLockExclusive(&azt_lock);
-    visible_count_work(cl,s,"ClearRenderTargetView",res,NULL,n,0,0,(UINT)verified);sr_trace_write(cl,res);real_ClearRenderTargetView(cl,h,rgba,n,rect);
+    visible_count_work(cl,s,"ClearRenderTargetView",res,NULL,n,0,0,(UINT)verified);
+    if(s)aznht_clear(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,(uintptr_t)res,clear_id,ui_verified);
+    sr_trace_write(cl,res);real_ClearRenderTargetView(cl,h,rgba,n,rect);
 }
 static void STDMETHODCALLTYPE trace_CopyBufferRegion(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,UINT64 doff,ID3D12Resource *src,UINT64 soff,UINT64 bytes){
     visible_count_work(cl,state_for(cl),"CopyBufferRegion",dst,src,(UINT)doff,(UINT)soff,(UINT)bytes,0);real_CopyBufferRegion(cl,dst,doff,src,soff,bytes);
@@ -109,8 +145,8 @@ static void STDMETHODCALLTYPE trace_CopyTiles(ID3D12GraphicsCommandList *cl,ID3D
 }
 static void STDMETHODCALLTYPE trace_ClearUnorderedAccessViewUint(ID3D12GraphicsCommandList *cl,D3D12_GPU_DESCRIPTOR_HANDLE gh,D3D12_CPU_DESCRIPTOR_HANDLE ch,ID3D12Resource *res,const UINT *values,UINT n,const D3D12_RECT *rect){visible_count_work(cl,state_for(cl),"ClearUnorderedAccessViewUint",res,NULL,n,0,0,0);sr_trace_write(cl,res);real_ClearUnorderedAccessViewUint(cl,gh,ch,res,values,n,rect);}
 static void STDMETHODCALLTYPE trace_ClearUnorderedAccessViewFloat(ID3D12GraphicsCommandList *cl,D3D12_GPU_DESCRIPTOR_HANDLE gh,D3D12_CPU_DESCRIPTOR_HANDLE ch,ID3D12Resource *res,const FLOAT *values,UINT n,const D3D12_RECT *rect){visible_count_work(cl,state_for(cl),"ClearUnorderedAccessViewFloat",res,NULL,n,0,0,0);sr_trace_write(cl,res);real_ClearUnorderedAccessViewFloat(cl,gh,ch,res,values,n,rect);}
-static void STDMETHODCALLTYPE trace_Dispatch(ID3D12GraphicsCommandList *cl,UINT x,UINT y,UINT z){ListState *mt=state_for(cl);mt_draw(10,cl,mt,0,0,x,y,NULL);visible_count_work(cl,mt,"Dispatch",NULL,NULL,x,y,z,0);debug_trace_dispatch(cl,x,y,z);sr_trace_write(cl,NULL);real_Dispatch(cl,x,y,z);aznr_trace_command(cl,"Dispatch",NULL,NULL,x,y,z,NULL,NULL,NULL);}
-static void STDMETHODCALLTYPE trace_ExecuteIndirect(ID3D12GraphicsCommandList *cl,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 co){ListState *mt=state_for(cl);mt_indirect(cl,mt,sig,max,count,co);visible_count_work(cl,mt,"ExecuteIndirect",count,arg,max,(UINT)ao,(UINT)co,0);sr_trace_write(cl,NULL);if(azrp_sr_enabled){ListState *s=state_for(cl);if(s){s->trace_graphics_cbv_mask=0;memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));memset(&s->trace_root_values,0,sizeof(s->trace_root_values));}}real_ExecuteIndirect(cl,sig,max,arg,ao,count,co);}
+static void STDMETHODCALLTYPE trace_Dispatch(ID3D12GraphicsCommandList *cl,UINT x,UINT y,UINT z){ListState *mt=state_for(cl);mt_dispatch(cl,mt,x,y,z);visible_count_work(cl,mt,"Dispatch",NULL,NULL,x,y,z,0);debug_trace_dispatch(cl,x,y,z);sr_trace_write(cl,NULL);real_Dispatch(cl,x,y,z);aznr_trace_command(cl,"Dispatch",NULL,NULL,x,y,z,NULL,NULL,NULL);}
+static void STDMETHODCALLTYPE trace_ExecuteIndirect(ID3D12GraphicsCommandList *cl,ID3D12CommandSignature *sig,UINT max,ID3D12Resource *arg,UINT64 ao,ID3D12Resource *count,UINT64 co){ListState *mt=state_for(cl);mt_indirect(cl,mt,sig,max,arg,ao,count,co);visible_count_work(cl,mt,"ExecuteIndirect",count,arg,max,(UINT)ao,(UINT)co,0);sr_trace_write(cl,NULL);if(azrp_sr_enabled){ListState *s=state_for(cl);if(s){s->trace_graphics_cbv_mask=0;memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));memset(&s->trace_root_values,0,sizeof(s->trace_root_values));}}real_ExecuteIndirect(cl,sig,max,arg,ao,count,co);}
 static void STDMETHODCALLTYPE trace_ExecuteBundle(ID3D12GraphicsCommandList *cl,ID3D12GraphicsCommandList *bundle){ListState *mt=state_for(cl);mt_draw(4,cl,mt,0,0,0,0,bundle);visible_count_work(cl,mt,"ExecuteBundle",NULL,NULL,0,0,0,0);sr_trace_write(cl,NULL);ListState *s=state_for(cl);if(s){s->trace_tables_mask=0;s->trace_compute_mask=0;s->trace_graphics_cbv_mask=0;memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));memset(&s->trace_root_values,0,sizeof(s->trace_root_values));s->trace_bindings_uncertain=1;s->pso=NULL;s->trace_graphics_rs=NULL;s->trace_topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;s->trace_query_unknown=1;}real_ExecuteBundle(cl,bundle);}
 static void STDMETHODCALLTYPE trace_DiscardResource(ID3D12GraphicsCommandList *cl,ID3D12Resource *res,const D3D12_DISCARD_REGION *region){visible_count_work(cl,state_for(cl),"DiscardResource",res,NULL,0,0,0,0);sr_trace_write(cl,res);real_DiscardResource(cl,res,region);}
 static void STDMETHODCALLTYPE trace_IASetPrimitiveTopology(ID3D12GraphicsCommandList *cl,D3D_PRIMITIVE_TOPOLOGY topology){ListState *s=state_for(cl);if(s)s->trace_topology=topology;real_IASetPrimitiveTopology(cl,topology);}

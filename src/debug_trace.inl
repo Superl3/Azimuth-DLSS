@@ -171,8 +171,8 @@ static void debug_trace_init(void) {
         azdbg_limit,azdbg_ms,azdbg_renderdoc,azdbg_rdc_frames,azdbg_auto_resolve);
 }
 
-static void debug_rdc_trigger(uint64_t now) {
-    if(!azdbg_renderdoc)return;
+static void debug_rdc_request(uint64_t now,int enabled,const char *reason,uint64_t resolve) {
+    if(!enabled)return;
     /* Only attach to an already-instrumented process. Never load or inject
        a GPU capture runtime ourselves, and never override the active window. */
     HMODULE m=GetModuleHandleW(L"renderdoc.dll");
@@ -189,7 +189,39 @@ static void debug_rdc_trigger(uint64_t now) {
     azdbg_rdc_seen=azdbg_rdc_api->GetNumCaptures();
     azdbg_rdc_started=now;azdbg_rdc_pending=1;
     azdbg_rdc_api->TriggerMultiFrameCapture(azdbg_rdc_frames);
-    log_msg("DEBUG RENDERDOC requested=%u actualPresentFrames unverified",azdbg_rdc_frames);
+    log_msg("DEBUG RENDERDOC requested=%u source=%s resolve=%llu qpc=%lld actualPresentFrames unverified",
+        azdbg_rdc_frames,reason,(unsigned long long)resolve,azvis_qpc());
+}
+static void debug_rdc_trigger(uint64_t now){debug_rdc_request(now,azdbg_renderdoc,"manual_or_auto",0);}
+/* PIX's documented PIXGpuCaptureNextFrames wrapper resolves CaptureNextFrame
+   in the already-loaded capturer. Never load/inject it here. An explicit
+   existing output directory is required and only one frame is requested. */
+static void debug_motion_gap_capture(uint64_t now,uint64_t resolve){
+    if(GetModuleHandleW(L"renderdoc.dll")){
+        debug_rdc_request(now,1,"motion_gap",resolve);return;
+    }
+    HMODULE pix=GetModuleHandleW(L"WinPixGpuCapturer.dll");
+    if(!pix){log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=no_loaded_capture_api",(unsigned long long)resolve);return;}
+    typedef HRESULT (WINAPI *PixNext)(PCWSTR,UINT32);
+    PixNext next=(PixNext)(void *)GetProcAddress(pix,"CaptureNextFrame");
+    wchar_t dir[MAX_PATH],absolute[MAX_PATH],path[MAX_PATH];
+    DWORD n=GetEnvironmentVariableW(L"FH2_MOTION_PIX_CAPTURE_DIR",dir,MAX_PATH);
+    if(!next||!n||n>=MAX_PATH){
+        log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=pix_api_or_directory",(unsigned long long)resolve);return;
+    }
+    n=GetFullPathNameW(dir,MAX_PATH,absolute,NULL);
+    DWORD attrs=n&&n<MAX_PATH?GetFileAttributesW(absolute):INVALID_FILE_ATTRIBUTES;
+    if(!n||n>=MAX_PATH||attrs==INVALID_FILE_ATTRIBUTES||!(attrs&FILE_ATTRIBUTE_DIRECTORY)||n>MAX_PATH-80){
+        log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=pix_directory_invalid",(unsigned long long)resolve);return;
+    }
+    int written=swprintf(path,MAX_PATH,L"%ls\\fh2-mv-%lu-%llu-%llu.wpix",absolute,GetCurrentProcessId(),
+        (unsigned long long)resolve,(unsigned long long)now);
+    if(written<0||written>=MAX_PATH||GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES){
+        log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=pix_path_conflict",(unsigned long long)resolve);return;
+    }
+    HRESULT hr=next(path,1);
+    log_msg("SR MV_PIX_REQUEST resolve=%llu hr=%08lx qpc=%lld frames=1 fileVerified=0 displayVerified=0",
+        (unsigned long long)resolve,(unsigned long)hr,azvis_qpc());
 }
 static int debug_trace_begin_locked(uint64_t now) {
     if(!azdebug_begin(&azdbg,azdbg_limit,now,azdbg_ms))return 0;
@@ -260,6 +292,12 @@ static void debug_trace_poll(void) {
     if(notify_gameplay)azsl_note_gameplay_ready();
     /* RenderDoc API is only called on the existing hotkey thread. */
     if(started)debug_rdc_trigger(now);
+    uint64_t gap=mt_take_gap_capture();
+    if(gap){
+        if(!azvis_owned_session||azsl_fg_requested_for_blur()!=0)
+            log_msg("SR MV_CAPTURE_SKIPPED resolve=%llu reason=fg_or_mode",(unsigned long long)gap);
+        else debug_motion_gap_capture(now,gap);
+    }
     preview_poll();
     if(azdbg_rdc_pending && azdbg_rdc_api){
         uint32_t count=azdbg_rdc_api->GetNumCaptures();
@@ -295,7 +333,7 @@ static void debug_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT cou
     const ViewEntry *c=s->num_rtv?view_find(s->rtv[0].ptr):NULL;
     const ViewEntry *d=s->has_dsv?view_find(s->dsv.ptr):NULL;
     if(role!=ROLE_NONE){
-        AztPso *p=azt_pso_slot(s->pso,0);
+        AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
         if(azdbg_aux_locked()){
             log_msg("DEBUG ROLE id=%u resolve=%llu role=%d list=%p pso=%p root=%p color=%p depth=%p",
                 azdbg.id,azt_frame,role,(void *)cl,(void *)s->pso,(void *)s->trace_graphics_rs,
@@ -303,9 +341,9 @@ static void debug_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT cou
             if(p)log_msg("DEBUG ROLE_HASH id=%u role=%d ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx",
                 azdbg.id,role,(unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],
                 (unsigned long)p->vs_hash[0],(unsigned long)p->vs_hash[1],(unsigned long)p->vs_hash[2],(unsigned long)p->vs_hash[3]);
-            AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+            AztRoot *r=azt_bound_root(s,0);
             /* Partial layouts are useful for diagnostics, never for enabling rendering. */
-            if(r && p && p->rs==s->trace_graphics_rs){
+            if(r && p && azt_pso_root_matches(p,s)){
                 int complete=r->complete&&!azt_incomplete;
                 unsigned emitted=0;
                 for(UINT i=0;i<r->count && emitted<24;++i){
@@ -355,7 +393,7 @@ static void debug_trace_dispatch(ID3D12GraphicsCommandList *cl,UINT x,UINT y,UIN
     ListState *s=state_for(cl);
     AcquireSRWLockExclusive(&azt_lock);
     if(azdbg_aux_locked()){
-        AztPso *p=s?azt_pso_slot(s->pso,0):NULL;
+        AztPso pso_meta;AztPso *p=s&&s->list==cl&&s->direct_recording?azt_pso_get(s->pso,&pso_meta):NULL;
         log_msg("DEBUG DISPATCH id=%u resolve=%llu list=%p pso=%p root=%p groups=%u,%u,%u cs=%08lx-%08lx-%08lx-%08lx",
             azdbg.id,azt_frame,(void *)cl,(void *)(s?s->pso:NULL),(void *)(s?s->compute_rs:NULL),x,y,z,
             (unsigned long)(p&&p->compute?p->hash[0]:0),(unsigned long)(p&&p->compute?p->hash[1]:0),
@@ -431,7 +469,7 @@ static HRESULT STDMETHODCALLTYPE dbg_create_compute(ID3D12Device *dev,const D3D1
         if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out,&IID_ID3D12PipelineState,(void **)&pso))){
             AztPso v;memset(&v,0,sizeof(v));v.pso=pso;v.rs=d->pRootSignature;v.compute=1;
             if(d->CS.pShaderBytecode&&d->CS.BytecodeLength>=20&&!memcmp(d->CS.pShaderBytecode,"DXBC",4))memcpy(v.hash,(const BYTE *)d->CS.pShaderBytecode+4,16);
-            AcquireSRWLockExclusive(&azt_lock);AztPso *p=azt_pso_slot(pso,1);if(p)*p=v;ReleaseSRWLockExclusive(&azt_lock);
+            AcquireSRWLockExclusive(&azt_lock);azt_pso_store(&v);ReleaseSRWLockExclusive(&azt_lock);
             ID3D12PipelineState_Release(pso);
         }
     }

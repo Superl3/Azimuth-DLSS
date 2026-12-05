@@ -19,20 +19,40 @@ enum {NUR_NO_VARIANT,NUR_RECORDING,NUR_SHAPE,NUR_ROOT,NUR_BINDING,NUR_TARGET,NUR
 static const char *const aznur_gate_name[NUR_GATE_COUNT]={
     "no_variant","recording_or_renderpass","viewport_or_state","root_schema","required_binding",
     "target_state_or_lifetime","no_live_group","postfx_copy_or_recording","suffix_budget","allocation","work_serial","recorded"};
-static volatile LONG64 aznur_gate_counts[NUR_GATE_COUNT];
+static volatile LONG64 aznur_gate_counts[NUR_GATE_COUNT],aznur_root_counts[AZNUR_ROOT_BITS];
+static const char *const aznur_root_name[AZNUR_ROOT_BITS]={
+    "window_locked","metadata_incomplete","pso_metadata_absent","pso_identity_or_shader_invalid",
+    "graphics_root_absent","observed_pso_root_mismatch","variant_root_mismatch"};
 static volatile LONG64 aznur_applied,aznur_retired,aznur_not_sealed;
-static void aznur_gate(unsigned gate,const ListState *s,const AznurPso *p,uint64_t resolve,unsigned req){
+typedef struct {
+    unsigned root_missing,rt_format,rt_state,rt_state_known,rt_same_recording;
+    uint64_t pso_stamp,target_id,target_width,target_recording;
+    unsigned target_height;
+    uintptr_t target,observed_root;
+} AznurDrawEvidence;
+static void aznur_gate(unsigned gate,const ListState *s,const AznurPso *p,uint64_t resolve,unsigned req,const AznurDrawEvidence *e){
     LONG64 n=InterlockedIncrement64(&aznur_gate_counts[gate]);
-    if(gate!=NUR_RECORDED&&(n<=4||(n%8192)==0))
-        log_msg("UI NATIVE_DRAW_GATE reason=%s count=%lld pair=%u pso=%p recording=%llu work=%llu resolve=%llu requirement=%u psoReject=%s",
+    if(gate==NUR_ROOT)for(unsigned i=0;i<AZNUR_ROOT_BITS;++i)
+        if(e->root_missing&(1u<<i))InterlockedIncrement64(&aznur_root_counts[i]);
+    if(gate!=NUR_RECORDED&&(n<=4||(n%8192)==0)){
+        log_msg("UI NATIVE_DRAW_GATE reason=%s count=%lld pair=%u pso=%p recording=%llu work=%llu resolve=%llu requirement=%u psoReject=%s rootMissing=0x%x psoStamp=%llu graphicsRoot=%p observedRoot=%p variantRoot=%p target=%p targetId=%llu targetSize=%llux%u targetFmt=%u targetState=%u targetStateKnown=%u targetRecording=%llu targetSameRecording=%u vp=%.2f,%.2f,%.2f,%.2f sc=%ld,%ld,%ld,%ld qpc=%lld",
             aznur_gate_name[gate],(long long)n,p->pair,(void *)p->original,
-            s->trace_recording_id,s->trace_work_seq,resolve,req,p->reject?p->reject:"none");
+            s->trace_recording_id,s->trace_work_seq,resolve,req,p->reject?p->reject:"none",
+            e->root_missing,(unsigned long long)e->pso_stamp,(void *)s->trace_graphics_rs,(void *)e->observed_root,(void *)p->root,
+            (void *)e->target,(unsigned long long)e->target_id,(unsigned long long)e->target_width,e->target_height,e->rt_format,
+            e->rt_state,e->rt_state_known,(unsigned long long)e->target_recording,e->rt_same_recording,
+            (double)s->vp[0].TopLeftX,(double)s->vp[0].TopLeftY,(double)s->vp[0].Width,(double)s->vp[0].Height,
+            (long)s->sc[0].left,(long)s->sc[0].top,(long)s->sc[0].right,(long)s->sc[0].bottom,azt_life_qpc());
+    }
 }
 static void aznur_stats(uint64_t resolve){
     if(!azvis_native_ui)return;
     for(unsigned i=0;i<NUR_GATE_COUNT;++i)
         log_msg("UI NATIVE_GATE_COUNT gate=%s count=%lld resolve=%llu",aznur_gate_name[i],
             (long long)InterlockedCompareExchange64(&aznur_gate_counts[i],0,0),resolve);
+    for(unsigned i=0;i<AZNUR_ROOT_BITS;++i)
+        log_msg("UI NATIVE_ROOT_COUNT condition=%s count=%lld resolve=%llu overlap=1",aznur_root_name[i],
+            (long long)InterlockedCompareExchange64(&aznur_root_counts[i],0,0),resolve);
     log_msg("UI NATIVE_COUNTS applied=%lld retired=%lld suffixUnsealed=%lld resolve=%llu displayVerified=0",
         (long long)InterlockedCompareExchange64(&aznur_applied,0,0),
         (long long)InterlockedCompareExchange64(&aznur_retired,0,0),
@@ -52,8 +72,9 @@ static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12P
     const D3D12_RENDER_TARGET_BLEND_DESC *b=&d->BlendState.RenderTarget[0];
     const D3D12_DEPTH_STENCIL_DESC *ds=&d->DepthStencilState;
     p->depth_independent=aznur_depth_independent(ds->DepthEnable,ds->DepthFunc==D3D12_COMPARISON_FUNC_ALWAYS,ds->StencilEnable);
-    if(!d->pRootSignature||d->NumRenderTargets!=1||d->RTVFormats[0]!=DXGI_FORMAT_R10G10B10A2_UNORM)
-        p->reject="root_or_rtv";
+    if(!d->pRootSignature)p->reject="root_missing";
+    else if(d->NumRenderTargets!=1)p->reject="rtv_count";
+    else if(d->RTVFormats[0]!=DXGI_FORMAT_R10G10B10A2_UNORM)p->reject="rtv_format";
     else if(!p->depth_independent)p->reject="depth_or_stencil_dependent";
     else if(!b->BlendEnable||b->LogicOpEnable||b->SrcBlend!=D3D12_BLEND_ONE||b->DestBlend!=D3D12_BLEND_INV_SRC_ALPHA||
        b->BlendOp!=D3D12_BLEND_OP_ADD||b->RenderTargetWriteMask!=D3D12_COLOR_WRITE_ENABLE_ALL||
@@ -62,9 +83,8 @@ static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12P
     else if(d->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||d->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
        d->StreamOutput.NumEntries||d->GS.BytecodeLength||d->HS.BytecodeLength||d->DS.BytecodeLength)p->reject="raster_or_extra_stage";
     else{
-        AzrpRootEvidence e={0};UINT size=sizeof(e);
-        if(FAILED(d->pRootSignature->lpVtbl->GetPrivateData(d->pRootSignature,&azrp_layout_key,&size,&e))||
-           size!=sizeof(e))p->reject="root_metadata_unavailable";
+        AzrpRootEvidence e={0};
+        if(!azrp_schema_created(d->pRootSignature,&e))p->reject="root_metadata_unavailable";
         else{
             p->n=aznur_requirements(pair,p->req);
             for(unsigned i=0;i<p->n;++i)if(!aznur_resolve_binding(&p->req[i],e.row,e.rows,e.parameters,e.flags,e.overflow,&p->binding[i])){
@@ -100,8 +120,11 @@ static void aznur_native_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12P
             }
         }
     }
-    log_msg("UI NATIVE_PSO pair=%d pso=%p ready=%d reason=%s depth=%d depthFunc=%d depthWrite=%d stencil=%d dsvFmt=%d sampleMask=0x%08x topology=%d fill=%d gs=%llu hs=%llu ds=%llu hr=%08lx",
-        pair,(void *)original,p->variant!=NULL,p->reject?p->reject:"ok",ds->DepthEnable,ds->DepthFunc,ds->DepthWriteMask,ds->StencilEnable,
+    /* Retain the exact root with the ready variant's bounded process-life
+       registry. An unrelated recycled root address cannot inherit its schema. */
+    if(p->variant)ID3D12RootSignature_AddRef(p->root);
+    log_msg("UI NATIVE_PSO pair=%d pso=%p ready=%d reason=%s root=%p rtvCount=%u rtvFmt=%u depth=%d depthFunc=%d depthWrite=%d stencil=%d dsvFmt=%d sampleMask=0x%08x topology=%d fill=%d gs=%llu hs=%llu ds=%llu hr=%08lx",
+        pair,(void *)original,p->variant!=NULL,p->reject?p->reject:"ok",(void *)d->pRootSignature,d->NumRenderTargets,(unsigned)d->RTVFormats[0],ds->DepthEnable,ds->DepthFunc,ds->DepthWriteMask,ds->StencilEnable,
         d->DSVFormat,d->SampleMask,d->PrimitiveTopologyType,d->RasterizerState.FillMode,
         (unsigned long long)d->GS.BytecodeLength,(unsigned long long)d->HS.BytecodeLength,(unsigned long long)d->DS.BytecodeLength,(unsigned long)hr);
     InterlockedIncrement(&aznur_registry_generation);
@@ -128,7 +151,7 @@ static int aznur_bindings(ListState *s,const AznurPso *p,const AztDesc *target,u
     *bad=UINT_MAX;
     const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;
     if(s->has_dsv&&(!dsv||!dsv->resource))return 0;
-    AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+    AztRoot *root=azt_bound_root(s,0);
     if(!root||p->root!=s->trace_graphics_rs||azt_incomplete)return 0;
     uint64_t valid=azrp_valid_tables(s,root,s->trace_tables_mask,s->tables);
     if(!azrp_restore_ok(s,root,s->trace_tables_mask,valid))return 0;
@@ -148,7 +171,7 @@ static int aznur_bindings(ListState *s,const AznurPso *p,const AztDesc *target,u
                 /* Check actual sampler slot bounds, not only table base. */
                 unsigned hits=0;
                 for(UINT h=0;h<s->num_heaps&&h<2;++h){
-                    AztHeap *heap=azt_heap_for_ptr(s->heaps[h]);uintptr_t cpu;
+                    AztHeap *heap=azt_bound_heap(s,h);uintptr_t cpu;
                     if(heap&&heap->type==D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER&&
                        azroute_descriptor_cpu(s->tables[b->root].ptr,heap->gpu,heap->cpu,heap->inc,heap->count,b->offset,&cpu))++hits;
                 }
@@ -214,7 +237,7 @@ static int aznur_allocate(AzvisFrame *v,ID3D12GraphicsCommandList *cl){
    original draw still executes normally in the caller. */
 static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,
                          ID3D12PipelineState *variant,UINT count,UINT instances,int indexed,UINT first,INT base,UINT first_instance,
-                         int restart){
+                         int restart,const AznurScissor *clip){
     D3D12_CPU_DESCRIPTOR_HANDLE rt[2];u->rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(u->rtv,&rt[0]);
     rt[1].ptr=rt[0].ptr+ID3D12Device_GetDescriptorHandleIncrementSize(g_device,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     if(restart){
@@ -226,7 +249,7 @@ static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *
         real_ClearRenderTargetView(cl,rt[0],black,0,NULL);real_ClearRenderTargetView(cl,rt[1],white,0,NULL);
     }
     D3D12_VIEWPORT vp=s->vp[0];vp.Width=(float)azrp_profile.ow;vp.Height=(float)azrp_profile.oh;
-    D3D12_RECT sc={0,0,(LONG)azrp_profile.ow,(LONG)azrp_profile.oh};
+    D3D12_RECT sc={clip->left,clip->top,clip->right,clip->bottom};
     real_RSSetViewports(cl,1,&vp);real_RSSetScissorRects(cl,1,&sc);real_SetPipelineState(cl,variant);
     for(unsigned i=0;i<2;++i){
         real_OMSetRenderTargets(cl,1,&rt[i],FALSE,NULL);
@@ -237,7 +260,7 @@ static void aznur_record(AznurFrame *u,ID3D12GraphicsCommandList *cl,ListState *
     real_OMSetRenderTargets(cl,s->num_rtv,s->rtv,s->rtv_single,s->has_dsv?&s->dsv:NULL);
     real_RSSetViewports(cl,s->num_vp,s->vp);real_RSSetScissorRects(cl,s->num_sc,s->sc);
 }
-static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
+static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target,uint64_t target_id){
     if(!azvis_native_ui)return "disabled";
     if(!s->ui_pass_known||s->ui_pass_active)return "renderpass";
     if(!v->ui.tail.draws)return "no_recorded_draw";
@@ -249,8 +272,48 @@ static const char *aznur_final_reason(const AzvisFrame *v,const ListState *s,con
         aznur_adjacent(v->ui.composite_serial,s->ui_work_serial,1);
     int clear=azvis_tail_proven(&s->trace_tail,v->composite_work,s->trace_work_seq,h->image,(uintptr_t)target)&&
         aznur_adjacent(v->ui.composite_serial,s->ui_work_serial,2);
-    return adjacent||clear?NULL:"final_not_adjacent";
+    int hdr_clear=s->trace_ui_hdr_tail.start==v->composite_work&&s->trace_ui_hdr_tail.serial==v->ui.composite_serial&&
+        aznht_proven(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,s->trace_recording_id,
+        h->image,h->image_id,(uintptr_t)target,target_id,(unsigned)h->image_state);
+    return adjacent||clear||hdr_clear?NULL:"final_not_adjacent";
 }
-static int aznur_final_ready(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target){
-    return aznur_final_reason(v,s,h,target)==NULL;
+static int aznur_final_ready(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,ID3D12Resource *target,uint64_t target_id){
+    return aznur_final_reason(v,s,h,target,target_id)==NULL;
+}
+/* First few failing and newly admitted tails, independent of compact logging.
+   Values are diagnostic only; never use a retained CPU address as admission. */
+static void aznur_final_evidence(const AzvisFrame *v,const ListState *s,const AzHdrContract *h,
+                                 ID3D12Resource *target,uint64_t target_id,uint64_t resolve,const char *reason){
+    const AznurHdrTail *t=&s->trace_ui_hdr_tail;
+    log_msg("UI NATIVE_TAIL resolve=%llu reason=%s recording=%llu compositeWork=%llu finalWork=%llu compositeSerial=%llu finalSerial=%llu currentSerial=%llu suffixWork=%llu suffixSerial=%llu suffixDraws=%u restarts=%u oldTailStage=%u hdrInvalid=%u hdrSourceRead=%u hdrClear=%u hdrFinal=%u hdrLost=%u image=%p imageId=%llu output=%p outputId=%llu clear=%p clearId=%llu imageState=%u",
+        (unsigned long long)resolve,reason,s->trace_recording_id,v->composite_work,s->trace_work_seq,
+        (unsigned long long)v->ui.composite_serial,(unsigned long long)s->ui_work_serial,(unsigned long long)aznur_current_serial(),
+        (unsigned long long)v->ui.tail.work,(unsigned long long)v->ui.tail.serial,v->ui.tail.draws,v->ui.tail.restarts,
+        s->trace_tail.stage,t->invalid,t->source_read,t->cleared,t->final,t->lost,
+        (void *)h->image,(unsigned long long)h->image_id,(void *)target,(unsigned long long)target_id,
+        (void *)t->clear,(unsigned long long)t->clear_id,(unsigned)h->image_state);
+    for(unsigned i=0;i<t->events;++i){
+        const AznurHdrEvent *e=&t->event[i];
+        log_msg("UI NATIVE_TAIL_EVENT resolve=%llu index=%u kind=%u work=%llu serial=%llu resource=%p a=%u b=%u c=%u",
+            (unsigned long long)resolve,i,e->kind,(unsigned long long)e->work,(unsigned long long)e->serial,(void *)e->resource,e->a,e->b,e->c);
+    }
+    if(!aznur_work_trace)return;
+    AznurWorkEvent rows[AZNUR_WORK_HISTORY];memset(rows,0,sizeof(rows));
+    AcquireSRWLockShared(&aznur_work_lock);
+    memcpy(rows,aznur_work_history,sizeof(rows));
+    ReleaseSRWLockShared(&aznur_work_lock);
+    uint64_t first=v->ui.composite_serial,last=s->ui_work_serial;
+    if(!first||last<first)return;
+    if(last-first>=AZNUR_WORK_HISTORY){
+        log_msg("UI NATIVE_WORK_HISTORY_TRUNCATED resolve=%llu delta=%llu capacity=%u",(unsigned long long)resolve,(unsigned long long)(last-first),AZNUR_WORK_HISTORY);
+        first=last-(AZNUR_WORK_HISTORY-1u);
+    }
+    for(uint64_t serial=first;;++serial){
+        const AznurWorkEvent *e=&rows[serial%AZNUR_WORK_HISTORY];
+        if(e->serial==serial)log_msg("UI NATIVE_WORK_EVENT resolve=%llu serial=%llu list=%p recording=%llu work=%llu method=%s dst=%p src=%p pso=%p",
+            (unsigned long long)resolve,(unsigned long long)serial,(void *)e->list,(unsigned long long)e->recording,
+            (unsigned long long)e->work,e->method,(void *)e->dst,(void *)e->src,(void *)e->pso);
+        else log_msg("UI NATIVE_WORK_MISSING resolve=%llu serial=%llu",(unsigned long long)resolve,(unsigned long long)serial);
+        if(serial==last)break;
+    }
 }

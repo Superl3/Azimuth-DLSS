@@ -37,7 +37,7 @@ static int visible_work_detail_enabled(void){return !azsl_owned_play_compact&&!d
    Record the actual method and identities only in the short watched
    tail, never infer shader access from a bound descriptor. */
 static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const char *method,ID3D12Resource *dst,ID3D12Resource *src,UINT a,UINT b,UINT c,UINT d){
-    aznur_note_work(s);
+    aznur_note_work_named(s,method,dst,src);
     if(!azvis_observing()||!s)return;
     ++s->trace_work_seq;
     if(azn_output_trace_requested)azno_work(s,method,dst);
@@ -49,12 +49,20 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
             if(r){kind=AZTAIL_FINAL;target=(uintptr_t)r->resource;}
         }
         azvis_tail_work(&s->trace_tail,s->trace_work_seq,kind,target);
+        if(s->trace_ui_hdr_tail.active){
+            unsigned ui_kind=kind;
+            uintptr_t ui_target=target;
+            /* Clear proof is supplied by its hook after exact descriptor/state
+               inspection, not inferred from a currently bound OM RTV. */
+            if(!strcmp(method,"ClearRenderTargetView")){ui_kind=AZTAIL_CLEAR;ui_target=(uintptr_t)dst;}
+            aznht_work(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,ui_kind,ui_target);
+        }
     }
     if(!visible_work_detail_enabled()||!s->trace_watch_active||s->trace_watch_count>=64)return;
     ++s->trace_watch_count;
     AcquireSRWLockShared(&azt_lock);
     const ViewEntry *rt=s->num_rtv?view_find(s->rtv[0].ptr):NULL,*ds=s->has_dsv?view_find(s->dsv.ptr):NULL;
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     log_msg("VISIBLE WORK resolve=%llu list=%p recording=%llu work=%llu method=%s dst=%p src=%p pso=%p ps=%08lx-%08lx-%08lx-%08lx root=%p rtv=%p dsv=%p argc=%u,%u,%u,%u qpc=%lld",
         s->trace_watch_resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,method,(void *)dst,(void *)src,(void *)s->pso,
         (unsigned long)(p?p->hash[0]:0),(unsigned long)(p?p->hash[1]:0),(unsigned long)(p?p->hash[2]:0),(unsigned long)(p?p->hash[3]:0),
@@ -65,7 +73,7 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
     }
     if(!strcmp(method,"DrawInstanced")||!strcmp(method,"DrawIndexedInstanced")||!strcmp(method,"Dispatch")){
         int compute=!strcmp(method,"Dispatch");
-        AztRoot *r=azt_root_slot(compute?s->compute_rs:s->trace_graphics_rs,0);
+        AztRoot *r=azt_bound_root(s,compute);
         unsigned scanned=0,rows=0;
         /* For compute the generic graphics SRV resolver is inapplicable.
            Report unknown instead of fabricating access information. */
@@ -91,6 +99,9 @@ static void visible_work_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UIN
         int transition=x->Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         int full=transition&&x->Flags==D3D12_RESOURCE_BARRIER_FLAG_NONE&&x->Transition.Subresource==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         azvis_tail_barrier(&s->trace_tail,s->trace_work_seq,transition,full,transition?(uintptr_t)x->Transition.pResource:0,transition?(unsigned)x->Transition.StateBefore:0,transition?(unsigned)x->Transition.StateAfter:0);
+        aznht_barrier(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,transition,full,
+            transition?(uintptr_t)x->Transition.pResource:0,transition?(unsigned)x->Transition.StateBefore:0,
+            transition?(unsigned)x->Transition.StateAfter:0);
     }
     if(!visible_work_detail_enabled()||s->trace_watch_count>=64)return;
     for(UINT i=0;i<n&&s->trace_watch_count<64;++i){
@@ -280,7 +291,7 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
     int lineage_window=azdbg.id==1&&GetTickCount64()-azdbg.started_ms<azvis_ms+1000u;
     if(!hud_window&&!lineage_window)goto done;
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     if(!t||!t->res||!p)goto done;
     if(hud_window&&hud==(uintptr_t)t->res&&hud_resolve==azt_frame&&p->blend_enabled){
         const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;
@@ -293,7 +304,7 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
             (long)s->sc[0].left,(long)s->sc[0].top,(long)s->sc[0].right,(long)s->sc[0].bottom,(unsigned long long)s->trace_graphics_cbv_mask);
         /* Bound-resource observations, not proof of shader use. Include
            the root and physical offsets so disassembly can resolve them. */
-        AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
+        AztRoot *root=azt_bound_root(s,0);
         unsigned rows=0;
         if(root)for(UINT i=0;i<root->count&&rows<48;++i)for(UINT j=0;j<root->ranges[i].count&&rows<48;++j){
             AztDesc *d=azt_bound_srv(s,&root->ranges[i],j);
@@ -323,7 +334,7 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
                 azt_frame,(void *)cl,s->trace_recording_id,(void *)t->res,(void *)bm.chain,(unsigned long long)bm.generation,bm.index,(unsigned long long)t->desc.Width,t->desc.Height,(void *)s->pso,(unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],azvis_qpc());
         }
         if(!source_count||(!bb&&(s->has_dsv||p->depth_enabled||instances!=1||(count!=3&&count!=6))))goto done;
-        AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+        AztRoot *r=azt_bound_root(s,0);
         int matched=0;unsigned scanned=0;
         if(r)for(UINT i=0;i<r->count&&!matched&&scanned<256;++i)for(UINT k=0;k<r->ranges[i].count&&!matched&&scanned<256;++k){
             ++scanned;

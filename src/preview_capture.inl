@@ -642,10 +642,10 @@ static void preview_auto_observe_locked(ID3D12GraphicsCommandList *cl,ListState 
     if(!azpv_auto_test||azdbg.id||!resolve||!azrp_profile.ow||
        azpv_ready.last_resolve!=resolve||azpv_ready.streak<3||s->num_rtv!=1||
        s->has_dsv||s->num_vp!=1||s->num_sc!=1||!start_zero)return;
-    AztPso *p=azt_pso_slot(s->pso,0);
-    if(!p||!azfg_known_candidate(p)||!azc_pso_live(p,s->pso)||p->rs!=s->trace_graphics_rs||
+    AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
+    if(!p||!azfg_known_candidate(p)||!azt_pso_root_matches(p,s)||
        p->blend_enabled||p->depth_enabled)return;
-    AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+    AztRoot *r=azt_bound_root(s,0);
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
     const ViewEntry *live=view_find(s->rtv[0].ptr);
     if(!r||!t||!t->res||!live||live->resource!=t->res||
@@ -687,8 +687,8 @@ static int preview_before_candidate(ListState *s){
     AcquireSRWLockShared(&azt_lock);
     int kind=0;unsigned long long resolve=azt_frame;
     if(azvis_window_locked()&&!azt_incomplete){
-        AztPso *p=azt_pso_slot(s->pso,0);
-        if(p&&azfg_known_candidate(p)&&azc_pso_live(p,s->pso)){
+        AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
+        if(p&&azfg_known_candidate(p)){
             if(azpv_replace_final&&p->hash[0]==0x577d52ef&&s->vp[0].Width==(float)azrp_profile.ow&&s->vp[0].Height==(float)azrp_profile.oh)kind=1;
             if(azpv_replace_postfx&&p->hash[0]==0x479be24a&&s->vp[0].Width==(float)azrp_profile.rw&&s->vp[0].Height==(float)azrp_profile.rh)kind=2;
         }
@@ -710,6 +710,7 @@ static void preview_native_ui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UI
     const AznurPso *pso=aznur_variant(s->pso);
     if(!pso)return; /* not an exact observed UI shader pair */
     unsigned gate=NUR_NO_VARIANT,bad=UINT_MAX;
+    AznurDrawEvidence evidence={0};AznurScissor clip={0};
     uint64_t identity=0,resolve=0;
     if(!pso->variant)goto rejected;
     gate=NUR_RECORDING;
@@ -720,18 +721,29 @@ static void preview_native_ui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UI
        azsl_fg_requested_for_blur()!=0||
        (s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST&&s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)||
        s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->vp[0].Width!=(float)azrp_profile.rw||s->vp[0].Height!=(float)azrp_profile.rh||
-       s->sc[0].left!=0||s->sc[0].top!=0||s->sc[0].right<(LONG)azrp_profile.rw||s->sc[0].bottom<(LONG)azrp_profile.rh)goto rejected;
+       !aznur_scale_scissor((AznurScissor){s->sc[0].left,s->sc[0].top,s->sc[0].right,s->sc[0].bottom},
+                            azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,&clip))goto rejected;
     gate=NUR_SERIAL;
     if(!s->ui_work_serial||s->ui_work_serial!=aznur_current_serial())goto rejected;
     ID3D12Resource *native=NULL;
     AcquireSRWLockShared(&azt_lock);
     resolve=azt_frame;
-    AztPso *p=azt_pso_slot(s->pso,0);
+    AztPso pso_meta={0};int meta=azt_pso_read(s->pso,&pso_meta);
+    int meta_valid=meta==AZT_PSO_LIVE&&!pso_meta.compute&&
+        aznur_pair((const uint32_t *)pso_meta.hash,(const uint32_t *)pso_meta.vs_hash)==(int)pso->pair;
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
     const ViewEntry *view=view_find(s->rtv[0].ptr);
     AztState *st=azt_state_for_desc(t);
+    evidence.root_missing=aznur_root_missing(azvis_window_locked(),azt_incomplete,meta!=AZT_PSO_ABSENT,meta_valid,
+        (uintptr_t)s->trace_graphics_rs,(uintptr_t)pso_meta.rs,(uintptr_t)pso->root);
+    if(meta_valid&&!azt_pso_root_matches(&pso_meta,s))evidence.root_missing|=AZNUR_ROOT_OBSERVED_MISMATCH;
+    if(meta_valid){evidence.pso_stamp=pso_meta.object_stamp;evidence.observed_root=(uintptr_t)pso_meta.rs;}
+    if(t){evidence.target=(uintptr_t)t->res;evidence.target_id=t->life?t->life->identity:0;
+        evidence.target_width=t->desc.Width;evidence.target_height=t->desc.Height;evidence.rt_format=(unsigned)t->format;}
+    if(st){evidence.rt_state=(unsigned)st->state;evidence.rt_state_known=st->known;
+        evidence.target_recording=st->recording;evidence.rt_same_recording=st->list==cl&&st->recording==s->trace_recording_id;}
     gate=NUR_ROOT;
-    if(azvis_window_locked()&&!azt_incomplete&&p&&azc_pso_live(p,s->pso)&&p->rs==s->trace_graphics_rs&&pso->root==s->trace_graphics_rs){
+    if(!evidence.root_missing){
         gate=NUR_TARGET;
         if(t&&t->res&&view&&view->resource==t->res&&azt_life_live(t->life)&&t->simple&&
            t->format==DXGI_FORMAT_R10G10B10A2_UNORM&&azvis_texture(t->res,azrp_profile.rw,azrp_profile.rh)&&
@@ -756,7 +768,7 @@ static void preview_native_ui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UI
         if(s->ui_work_serial!=aznur_current_serial()){gate=NUR_SERIAL;u->tail.draws=0;break;}
         if(!aznur_budget(&u->tail,restart)){gate=NUR_BUDGET;u->tail.draws=0;break;}
         if(!aznur_allocate(v,cl)){gate=NUR_ALLOC;u->tail.draws=0;break;}
-        aznur_record(u,cl,s,native,pso->variant,count,instances,indexed,first,base,first_instance,restart);
+        aznur_record(u,cl,s,native,pso->variant,count,instances,indexed,first,base,first_instance,restart,&clip);
         aznur_note(&u->tail,s->trace_work_seq,s->ui_work_serial,restart);
         gate=NUR_RECORDED;
         if(s->ui_work_serial!=aznur_current_serial()){u->tail.draws=0;gate=NUR_SERIAL;}
@@ -765,7 +777,7 @@ static void preview_native_ui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UI
     ReleaseSRWLockExclusive(&azpv_lock);
     ID3D12Resource_Release(native);
 rejected:
-    aznur_gate(gate,s,pso,resolve,bad);
+    aznur_gate(gate,s,pso,resolve,bad,&evidence);
 }
 static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int start_zero,int native_pending) {
     if(!azpv_enabled||!azrp_ready()||!azpv_postfx||!s){if(native_pending)real_DrawInstanced(cl,3,1,0,0);return;}
@@ -780,19 +792,19 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     AcquireSRWLockExclusive(&azt_lock);
     if(azpv_auto_test&&!azdbg.id){preview_auto_observe_locked(cl,s,start_zero);ReleaseSRWLockExclusive(&azt_lock);if(native_pending)real_DrawInstanced(cl,3,1,0,0);return;}
     if((azdbg.active&&azdbg.id==1&&azdbg.observed<=AZPV_GROUPS)||azvis_window_locked()){
-        AztPso *p=azt_pso_slot(s->pso,0);
-        if(p&&azfg_known_candidate(p)&&azc_pso_live(p,s->pso)){
+        AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
+        if(p&&azfg_known_candidate(p)){
             hash=p->hash[0];resolve=azt_frame;generation=azt_generation;
             observe_fg_final=hash==(azvis_hdr?0x577d52ef:0xa93721c4)&&
                 azsl_d61_final_write&&azsl_observe_final&&azsl_live_available()&&azsl_fg_work_requested();
-            AztRoot *r=azt_root_slot(s->trace_graphics_rs,0);
+            AztRoot *r=azt_bound_root(s,0);
             AztDesc *t=nr==1?azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0):NULL;
             const ViewEntry *live=nr==1?view_find(s->rtv[0].ptr):NULL;
             AztState *st=azt_state_for_desc(t);
             if(azt_incomplete)missing|=1u;
             if(!start_zero||nr!=1||s->has_dsv||nv!=1||ns!=1||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
                s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)missing|=2u;
-            if(!r||p->rs!=s->trace_graphics_rs||p->blend_enabled||p->depth_enabled||
+            if(!r||!azt_pso_root_matches(p,s)||p->blend_enabled||p->depth_enabled||
                p->color_write_mask!=D3D12_COLOR_WRITE_ENABLE_ALL)missing|=4u;
             if(!t||!t->res||!live||live->resource!=t->res||!t->simple||
                t->format!=DXGI_FORMAT_R10G10B10A2_UNORM)missing|=8u;
@@ -817,7 +829,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
             if(!t||nv!=1||ns!=1||s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||
                s->vp[0].Width!=(float)t->desc.Width||s->vp[0].Height!=(float)t->desc.Height||
                s->sc[0].left!=0||s->sc[0].top!=0||s->sc[0].right<(LONG)t->desc.Width||s->sc[0].bottom<(LONG)t->desc.Height)missing|=32u;
-            if(r&&p->rs==s->trace_graphics_rs)for(UINT i=0;i<r->count;++i)
+            if(r&&azt_pso_root_matches(p,s))for(UINT i=0;i<r->count;++i)
                 if(r->ranges[i].reg==0&&r->ranges[i].space==0&&r->ranges[i].count){
                     AztDesc *a=azt_bound_srv(s,&r->ranges[i],0);
                     if(a&&a->res){input=a->res;input_id=a->life?a->life->identity:0;++found;
@@ -971,6 +983,9 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                native tail so an earlier gate cannot hide the next gap. */
             s->trace_watch_resolve=resolve;s->trace_watch_count=0;s->trace_watch_active=1;
             azvis_tail_begin(&s->trace_tail,s->trace_work_seq,(uintptr_t)target);
+            memset(&s->trace_ui_hdr_tail,0,sizeof(s->trace_ui_hdr_tail));
+            if(azvis_native_ui&&azvis_hdr&&g->visible.ui.sealed)
+                aznht_begin(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,s->trace_recording_id,(uintptr_t)target,target_id);
             if(!azsl_owned_play_compact)
                 log_msg("VISIBLE WORK_WATCH resolve=%llu list=%p recording=%llu work=%llu composite=%p privateComposite=%d",resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,(void *)target,g->visible.composite_ready);
         }
@@ -990,7 +1005,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                 AzpvBatch *batch=preview_batch(i,cl,s->trace_recording_id);
                 ID3D12DescriptorHeap **live_heap=i<AZPV_GROUPS||!azpv_hdr_heap_pool?NULL:&azpv_hdr_heaps[i-AZPV_GROUPS];
                 int timed=preview_timing_begin(batch,2);
-                int result=batch?visible_hdr_finalize(&g->visible,cl,s,&hdr,target,resolve,copy_match,capture||fg_capture,live_heap):0;
+                int result=batch?visible_hdr_finalize(&g->visible,cl,s,&hdr,target,target_id,resolve,copy_match,capture||fg_capture,live_heap):0;
                 preview_timing_end(batch,2,timed,result==1);
                 if(result==1)routed=1;
                 if(result==1&&fg_capture){
@@ -1208,7 +1223,9 @@ static void preview_forward_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandLi
     AzftEntry *call=azft_begin(AZFT_EXECUTE,q,lists&&n?lists[0]:NULL,NULL,n,0,0,0);
     aznur_note_work(NULL);
     uint64_t native_trace=azno_submit_begin(q,n,lists),ui_trace=azui_submit_begin(q,n,lists);
+    uint64_t motion_trace=mt_submit_begin(q,n,lists);
     original(q,n,lists);azft_end(call,S_OK);
+    mt_submit_end(motion_trace);
     azui_submit_end(ui_trace);azno_submit_end(native_trace);
 }
 static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *const *lists,AzpvExecute original) {

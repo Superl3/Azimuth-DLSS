@@ -8,9 +8,8 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
     memset(eout,0,sizeof(*eout));memset(uout,0,sizeof(*uout));
     if(native_ui&&(!direct||precompute||v->fg_hudless||!v->ui.composed))return 0;
     unsigned base_passes=v->fg_hudless?3u:2u,passes=base_passes+(precompute?1u:0u)+(native_ui?1u:0u);
-    AzrpRootEvidence e;memset(&e,0,sizeof(e));UINT bytes=(UINT)sizeof(e);
-    if(!s->trace_graphics_rs||FAILED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&bytes,&e))||
-       bytes!=sizeof(e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u))return 0;
+    AzrpRootEvidence e={0};
+    if(!azrp_schema_bound(s,&e)||e.overflow||e.rows>AZRP_SCHEMA_ROWS||e.parameters>AZRB_TABLES||(e.flags&0xc00u))return 0;
     AzvisReg req[4]={{0}},sampler={0};
     for(unsigned i=0;i<3;++i)if(!azvis_reg(&e,AZRB_SRV,i,&req[i])||req[i].mode!=AZRB_TABLE)return 0;
     if(!azvis_reg(&e,AZRB_SAMPLER,0,&sampler)||!azhdr_cb0(&e,&req[3]))return 0;
@@ -29,7 +28,7 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
     if(!total||!azhdr_distinct_slots(roots,offsets,count))return 0;
     int ok=0;const char *reason="restore";
     AcquireSRWLockExclusive(&azt_lock);
-    AztRoot *gr=azt_root_slot(s->trace_graphics_rs,0),*cr=s->compute_rs?azt_root_slot(s->compute_rs,0):NULL;
+    AztRoot *gr=azt_bound_root(s,0),*cr=s->compute_rs?azt_bound_root(s,1):NULL;
     uint64_t gv=azrp_valid_tables(s,gr,s->trace_tables_mask,s->tables),cv=azrp_valid_tables(s,cr,s->trace_compute_mask,s->trace_compute_tables);
     int graphics=azrp_restore_ok(s,gr,s->trace_tables_mask,gv);
     int compute=s->compute_rs?azrp_restore_ok(s,cr,s->trace_compute_mask,cv):s->trace_bindings_known&&!s->trace_bindings_uncertain&&!s->trace_compute_mask;
@@ -38,7 +37,7 @@ static int azhdr_final_bindings(ListState *s,const AzHdrContract *h,AzvisFrame *
     if((gv&mask)!=mask||(sampler.mode==AZRB_TABLE&&!(gv&azrb_bit(sampler.root)))){reason="unbound_tables";goto done;}
     int hi=-1;
     for(UINT i=0;i<s->num_heaps;++i){
-        AztHeap *heap=azt_heap_for_ptr(s->heaps[i]);
+        AztHeap *heap=azt_bound_heap(s,i);
         if(heap&&heap->type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
             if(hi>=0||heap->inc!=azrp_shadow_inc){reason="resource_heap";goto done;}hi=(int)i;
         }
@@ -106,7 +105,7 @@ done:
     return ok;
 }
 static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,const AzHdrContract *h,
-    ID3D12Resource *target,unsigned long long resolve,int copy_match,int capture,ID3D12DescriptorHeap **live_heap){
+    ID3D12Resource *target,uint64_t target_id,unsigned long long resolve,int copy_match,int capture,ID3D12DescriptorHeap **live_heap){
     AcquireSRWLockShared(&azt_lock);
     int active=azvis_window_locked();
     ReleaseSRWLockShared(&azt_lock);
@@ -134,13 +133,22 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         azvis_copy_layer(cl,v->layers,0,v->sr_surface.image);
     }
     if(direct)merge=direct_pso;
-    int native_ui=direct&&ui_combine&&aznur_final_ready(v,s,h,target);
+    int native_ui=direct&&ui_combine&&aznur_final_ready(v,s,h,target,target_id);
     if(azvis_native_ui&&v->ui.tail.total&&!native_ui){
         LONG64 n=InterlockedIncrement64(&aznur_not_sealed);
-        if(n<=8||n%1024==0)log_msg("UI NATIVE_FINAL_GATE resolve=%llu reason=%s recordedDraws=%u displayVerified=0",resolve,
-            !direct?"not_direct":!ui_combine?"combine_pso":aznur_final_reason(v,s,h,target),v->ui.tail.total);
+        if(n<=8||n%1024==0){
+            const char *reason=!direct?"not_direct":!ui_combine?"combine_pso":aznur_final_reason(v,s,h,target,target_id);
+            if(!reason)reason="concurrent_work";
+            log_msg("UI NATIVE_FINAL_GATE resolve=%llu reason=%s recordedDraws=%u displayVerified=0",resolve,reason,v->ui.tail.total);
+            if(n<=8&&v->ui.sealed)aznur_final_evidence(v,s,h,target,target_id,resolve,reason);
+        }
     }
     if(native_ui){
+        static unsigned proof_rows;
+        if(proof_rows<8&&aznht_proven(&s->trace_ui_hdr_tail,s->trace_work_seq,s->ui_work_serial,s->trace_recording_id,
+            h->image,h->image_id,(uintptr_t)target,target_id,(unsigned)h->image_state)){
+            ++proof_rows;aznur_final_evidence(v,s,h,target,target_id,resolve,"hdr_full_clear_proof");
+        }
         if(!v->ui.composed)v->ui.composed=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
         native_ui=v->ui.composed!=NULL;
     }
@@ -175,7 +183,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
         precompute=0;native_ui=0;
         if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,0,0))return 0;
     }
-    if(native_ui&&!aznur_final_ready(v,s,h,target)){
+    if(native_ui&&!aznur_final_ready(v,s,h,target,target_id)){
         native_ui=0;
         if(!azhdr_final_bindings(s,h,v,&a,&b,&f,&eout,&uout,resolve,live_heap,direct,0,0))return 0;
     }

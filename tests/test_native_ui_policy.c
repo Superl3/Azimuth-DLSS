@@ -10,11 +10,26 @@ int main(void){
     uint32_t ps3[]={0x6fe1ad18,0xd8997473,0x83fc3c0f,0x03d9db51};
     uint32_t vs2[]={0xc691132f,0xe8b69a3d,0x324bcde2,0x5706dbed};
     assert(aznur_pair(ps2,vs2)==2&&aznur_pair(ps3,vs2)==3&&!aznur_pair(ps3,vs));
+    assert(!aznur_root_missing(1,0,1,1,7,7,7));
+    assert(aznur_root_missing(0,1,0,0,0,0,7)==
+           (AZNUR_ROOT_WINDOW|AZNUR_ROOT_INCOMPLETE|AZNUR_ROOT_PSO_ABSENT|AZNUR_ROOT_GRAPHICS_ABSENT|AZNUR_ROOT_VARIANT_MISMATCH));
+    assert(aznur_root_missing(1,0,1,0,7,7,7)==AZNUR_ROOT_PSO_INVALID);
+    assert(aznur_root_missing(1,0,1,1,7,8,7)==AZNUR_ROOT_OBSERVED_MISMATCH);
+    assert(aznur_root_missing(1,0,1,1,7,7,8)==AZNUR_ROOT_VARIANT_MISMATCH);
     assert(aznur_depth_independent(0,0,0));
     assert(aznur_depth_independent(1,1,0));
     assert(!aznur_depth_independent(1,0,0)&&!aznur_depth_independent(1,1,1));
     assert(aznur_single_sample(1,0,1)&&aznur_single_sample(1,0,0xffffffffu));
     assert(!aznur_single_sample(1,0,2)&&!aznur_single_sample(2,0,1));
+    AznurScissor clip;
+    assert(aznur_scale_scissor((AznurScissor){80,45,410,280},1920,800,3840,1600,&clip));
+    assert(clip.left==160&&clip.top==90&&clip.right==820&&clip.bottom==560);
+    assert(aznur_scale_scissor((AznurScissor){0,0,1920,816},1920,800,3840,1600,&clip));
+    assert(clip.right==3840&&clip.bottom==1600);
+    assert(!aznur_scale_scissor((AznurScissor){1,1,128,128},2592,1080,3840,1600,&clip));
+    assert(!aznur_scale_scissor((AznurScissor){1920,0,1930,20},1920,800,3840,1600,&clip));
+    assert(!aznur_scale_scissor((AznurScissor){-1,0,20,20},1920,800,3840,1600,&clip));
+    assert(!aznur_scale_scissor((AznurScissor){0,0,20,20},0,800,3840,1600,&clip));
     AznurReq req[AZNUR_MAX_REQ];
     assert(aznur_requirements(1,req)==6);
     assert(aznur_requirements(2,req)==4);
