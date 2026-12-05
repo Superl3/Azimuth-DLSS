@@ -56,6 +56,7 @@ typedef struct {
     uintptr_t loss_input,loss_target,loss_expected;
     int loss_decision,loss_draw,loss_producer,loss_batch,loss_bindings,loss_replay;
     unsigned loss_copy_flags,loss_copy_slots;
+    uint64_t recovery_from,recovery_target_lifetime;
     AzvisFrame visible;
 } AzpvGroup;
 static SRWLOCK azpv_lock=SRWLOCK_INIT;
@@ -362,11 +363,18 @@ static void preview_reap_live(unsigned long long retire_before){
         if(!cache_ok)log_msg("PREVIEW GROUP_DISCARDED resolve=%llu slot=%u cache=0",p->resolve,g);
         if(cache_ok&&p->visible.routed){
             ++azpv_final_retired;
+            if(p->recovery_from)log_msg("SR RECOVERY_GPU_COMPLETE gapResolve=%llu resolve=%llu epoch=%lu target=%p targetLifetime=%llu allFences=1 displayVerified=0 qpc=%lld",
+                (unsigned long long)p->recovery_from,p->resolve,p->sr_epoch,(void *)p->visible.target_id,(unsigned long long)p->recovery_target_lifetime,azvis_qpc());
             if(p->visible.ui.applied){
-                static unsigned ui_completed;
-                ++ui_completed;
-                if(ui_completed<=24u||ui_completed%120u==0)log_msg("UI NATIVE_GPU_COMPLETE resolve=%llu draws=%u completed=%u qpc=%lld",
-                    p->resolve,p->visible.ui.tail.draws,ui_completed,azvis_qpc());
+                unsigned ui_completed=(unsigned)InterlockedIncrement64(&aznur_retired);
+                if(ui_completed<=24u||ui_completed%120u==0){
+                    D3D12_RESOURCE_DESC black,white,composed;
+                    p->visible.ui.black->lpVtbl->GetDesc(p->visible.ui.black,&black);
+                    p->visible.ui.white->lpVtbl->GetDesc(p->visible.ui.white,&white);
+                    p->visible.ui.composed->lpVtbl->GetDesc(p->visible.ui.composed,&composed);
+                    log_msg("UI NATIVE_GPU_COMPLETE resolve=%llu draws=%u completed=%u qpc=%lld blackSize=%llux%u whiteSize=%llux%u composedSize=%llux%u target=%p recording=%llu allFences=1 displayVerified=0",
+                        p->resolve,p->visible.ui.tail.draws,ui_completed,azvis_qpc(),black.Width,black.Height,white.Width,white.Height,composed.Width,composed.Height,(void *)p->visible.target_id,p->visible.recording);
+                }
             }
             log_msg("VISIBLE FINAL_GPU_COMPLETE resolve=%llu target=%p liveSlot=%u qpc=%lld",p->resolve,(void *)p->visible.target_id,g,azvis_qpc());
         }
@@ -463,8 +471,16 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     int live=azvis_window_locked()&&(!azvis_hdr||azvis_hdr_live||wanted);
     unsigned long long resolve=azt_frame+1;
     unsigned long sr_epoch=dlss_owned_sr_epoch();
-    uint64_t scene_id=0;
+    uint64_t scene_id=0,depth_id=0,motion_id=0,out_id=0;
+    int sample_lineage=live&&(resolve<=24u||reset||resolve%1024u==0);
     if((wanted||live)&&color){AztLifetime *life=azt_life_get(color);if(life)scene_id=life->identity;azt_life_drop(life);}
+    if(sample_lineage){
+        ID3D12Resource *resources[]={depth,motion,out};
+        uint64_t *ids[]={&depth_id,&motion_id,&out_id};
+        for(unsigned i=0;i<3;++i)if(resources[i]){
+            AztLifetime *life=azt_life_get(resources[i]);if(life)*ids[i]=life->identity;azt_life_drop(life);
+        }
+    }
     ListState *s=state_for(cl);
     if(s&&!s->trace_recording_id)s->trace_recording_id=++azt_generation;
     unsigned long long recording=s?s->trace_recording_id:0;
@@ -498,6 +514,9 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     AzpvBatch *batch=preview_batch(group,cl,recording);
     if(!batch){log_msg("PREVIEW FAILED resolve=%llu reason=core_batch",resolve);goto done;}
     log_msg("PREVIEW GROUP resolve=%llu reset=%d jitter=%d list=%p jitterX=%.7f jitterY=%.7f",resolve,reset,jitter_used,(void *)cl,(double)jx,(double)jy);
+    if(sample_lineage)
+        log_msg("SR INPUT_LINEAGE resolve=%llu recording=%llu epoch=%lu list=%p scene=%p sceneId=%llu depth=%p depthId=%llu motion=%p motionId=%llu srOutput=%p srOutputId=%llu freshMV=%d mvSeq=%llu nrLinkVerified=0 qpc=%lld",
+            resolve,recording,sr_epoch,(void *)cl,(void *)color,(unsigned long long)scene_id,(void *)depth,(unsigned long long)depth_id,(void *)motion,(unsigned long long)motion_id,(void *)out,(unsigned long long)out_id,fresh_mv,(unsigned long long)mv_seq,azvis_qpc());
     if(capture&&azvis_fg_probe)log_msg("FG INPUT_CORE resolve=%llu reset=%d fresh=%d jitter=%d jitterX=%.7f jitterY=%.7f recording=%llu",resolve,reset,fresh_mv,jitter_used,(double)jx,(double)jy,recording);
     if(capture){
     if(!azvis_fg_probe&&!preview_add(batch,color,read_state,"color"))log_msg("PREVIEW SKIP resolve=%llu stage=color",resolve);
@@ -640,59 +659,66 @@ static int preview_before_candidate(ListState *s){
    The private replay belongs to the already admitted postfx batch, not an
    independently submitted list. No new fence or early group reuse. */
 static void preview_native_ui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int indexed,UINT first,INT base,UINT first_instance){
-    if(!azvis_native_ui||!azpv_enabled||!s||!count||!instances||!s->direct_recording||!s->ui_pass_known||s->ui_pass_active||s->num_rtv!=1||
-       s->has_dsv||s->vp_jittered||s->num_vp!=1||s->num_sc!=1||s->trace_predicated||s->trace_queries||
-       s->trace_query_unknown||s->trace_bindings_uncertain||!s->trace_bindings_known||!s->trace_recording_id||
-       !s->ui_work_serial||s->ui_work_serial!=aznur_current_serial()||azsl_fg_requested_for_blur()!=0||
-       s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||
+    if(!azvis_native_ui||!azpv_enabled||!s)return;
+    const AznurPso *pso=aznur_variant(s->pso);
+    if(!pso)return; /* not an exact observed UI shader pair */
+    unsigned gate=NUR_NO_VARIANT,bad=UINT_MAX;
+    uint64_t identity=0,resolve=0;
+    if(!pso->variant)goto rejected;
+    gate=NUR_RECORDING;
+    if(!s->direct_recording||!s->ui_pass_known||s->ui_pass_active||!s->trace_recording_id||
+       s->trace_predicated||s->trace_queries||s->trace_query_unknown||s->trace_bindings_uncertain||!s->trace_bindings_known)goto rejected;
+    gate=NUR_SHAPE;
+    if(!count||!instances||s->num_rtv!=1||s->vp_jittered||s->num_vp!=1||s->num_sc!=1||
+       azsl_fg_requested_for_blur()!=0||
+       (s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST&&s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)||
        s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||s->vp[0].Width!=(float)azrp_profile.rw||s->vp[0].Height!=(float)azrp_profile.rh||
-       s->sc[0].left!=0||s->sc[0].top!=0||s->sc[0].right<(LONG)azrp_profile.rw||s->sc[0].bottom<(LONG)azrp_profile.rh)return;
-    int pair=0;ID3D12PipelineState *variant=aznur_variant(s->pso,&pair);
-    if(!variant)return;
-    ID3D12Resource *native=NULL;uint64_t identity=0,resolve=0;
+       s->sc[0].left!=0||s->sc[0].top!=0||s->sc[0].right<(LONG)azrp_profile.rw||s->sc[0].bottom<(LONG)azrp_profile.rh)goto rejected;
+    gate=NUR_SERIAL;
+    if(!s->ui_work_serial||s->ui_work_serial!=aznur_current_serial())goto rejected;
+    ID3D12Resource *native=NULL;
     AcquireSRWLockShared(&azt_lock);
+    resolve=azt_frame;
     AztPso *p=azt_pso_slot(s->pso,0);
-    AztRoot *root=azt_root_slot(s->trace_graphics_rs,0);
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
     const ViewEntry *view=view_find(s->rtv[0].ptr);
     AztState *st=azt_state_for_desc(t);
-    int bindings=root&&root->complete&&azrp_restore_ok(s,root,s->trace_tables_mask,azrp_valid_tables(s,root,s->trace_tables_mask,s->tables));
-    if(bindings&&pair==3){
-        AzrpRootEvidence e={0};UINT size=sizeof(e);AzvisReg reg={0};
-        bindings=SUCCEEDED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&size,&e))&&
-            size==sizeof(e)&&!e.overflow&&e.rows<=AZRP_SCHEMA_ROWS&&e.parameters<=AZRB_TABLES&&!(e.flags&0xc00u)&&
-            azvis_reg(&e,AZRB_SRV,0,&reg)&&reg.mode==AZRB_TABLE;
-        AztDesc *atlas=bindings?azhdr_table_desc(s,&reg):NULL;
-        bindings=atlas&&atlas->res&&(!t||atlas->res!=t->res)&&azt_life_live(atlas->life)&&
-            atlas->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&atlas->shadow_valid&&atlas->shadow_type==AZRB_SRV;
-    }
-    if(azvis_window_locked()&&!azt_incomplete&&p&&azc_pso_live(p,s->pso)&&p->rs==s->trace_graphics_rs&&bindings&&
-       t&&t->res&&view&&view->resource==t->res&&azt_life_live(t->life)&&t->simple&&
-       t->format==DXGI_FORMAT_R10G10B10A2_UNORM&&azvis_texture(t->res,azrp_profile.rw,azrp_profile.rh)&&
-       st&&st->known&&st->state==D3D12_RESOURCE_STATE_RENDER_TARGET&&st->list==cl&&st->recording==s->trace_recording_id){
-        native=t->res;ID3D12Resource_AddRef(native);identity=t->life->identity;resolve=azt_frame;
+    gate=NUR_ROOT;
+    if(azvis_window_locked()&&!azt_incomplete&&p&&azc_pso_live(p,s->pso)&&p->rs==s->trace_graphics_rs&&pso->root==s->trace_graphics_rs){
+        gate=NUR_TARGET;
+        if(t&&t->res&&view&&view->resource==t->res&&azt_life_live(t->life)&&t->simple&&
+           t->format==DXGI_FORMAT_R10G10B10A2_UNORM&&azvis_texture(t->res,azrp_profile.rw,azrp_profile.rh)&&
+           st&&st->known&&st->state==D3D12_RESOURCE_STATE_RENDER_TARGET&&st->list==cl&&st->recording==s->trace_recording_id){
+            gate=NUR_BINDING;
+            if(aznur_bindings(s,pso,t,&bad)){native=t->res;ID3D12Resource_AddRef(native);identity=t->life->identity;}
+        }
     }
     ReleaseSRWLockShared(&azt_lock);
-    if(!native)return;
+    if(!native)goto rejected;
+    gate=NUR_GROUP;
     AcquireSRWLockExclusive(&azpv_lock);
     for(unsigned i=AZPV_GROUPS;i<AZPV_TOTAL;++i){
         AzpvGroup *g=&azpv_groups[i];AzvisFrame *v=&g->visible;AznurFrame *u=&v->ui;
-        if(g->resolve!=resolve||g->closed||g->sr_epoch!=dlss_owned_sr_epoch()||!dlss_owned_sr_active()||
-           !v->pre_ready||v->composite_ready||!v->lean_candidate||v->list!=cl||v->recording!=s->trace_recording_id||
+        if(g->resolve!=resolve||g->closed||g->sr_epoch!=dlss_owned_sr_epoch()||!dlss_owned_sr_active())continue;
+        gate=NUR_LINEAGE;
+        if(!v->pre_ready||v->composite_ready||!v->lean_candidate||v->list!=cl||v->recording!=s->trace_recording_id||
            g->postfx!=(uintptr_t)native||g->postfx_id!=identity||
            !g->hdr_copy_full||g->hdr_copy_ambiguous||g->hdr_copy_list!=(uintptr_t)cl||
            g->hdr_copy_recording!=s->trace_recording_id)continue;
         int restart=!aznur_contiguous(&u->tail,s->trace_work_seq,s->ui_work_serial);
-        if(s->ui_work_serial!=aznur_current_serial()||!aznur_budget(&u->tail,restart)||!aznur_allocate(v,cl)){
-            u->tail.draws=0;break;
-        }
-        aznur_record(u,cl,s,native,variant,count,instances,indexed,first,base,first_instance,restart);
+        if(s->ui_work_serial!=aznur_current_serial()){gate=NUR_SERIAL;u->tail.draws=0;break;}
+        if(!aznur_budget(&u->tail,restart)){gate=NUR_BUDGET;u->tail.draws=0;break;}
+        if(!aznur_allocate(v,cl)){gate=NUR_ALLOC;u->tail.draws=0;break;}
+        aznur_record(u,cl,s,native,pso->variant,count,instances,indexed,first,base,first_instance,restart);
         aznur_note(&u->tail,s->trace_work_seq,s->ui_work_serial,restart);
-        if(s->ui_work_serial!=aznur_current_serial())u->tail.draws=0;
+        gate=NUR_RECORDED;
+        if(s->ui_work_serial!=aznur_current_serial()){u->tail.draws=0;gate=NUR_SERIAL;}
         break;
     }
     ReleaseSRWLockExclusive(&azpv_lock);
     ID3D12Resource_Release(native);
+rejected:
+    aznur_gate(gate,s,pso,resolve,bad);
 }
 static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int start_zero,int native_pending) {
     if(!azpv_enabled||!azrp_ready()||!azpv_postfx||!s){if(native_pending)real_DrawInstanced(cl,3,1,0,0);return;}
@@ -968,7 +994,10 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
        Bypass sampled PREVIEW/POSTFX/VISIBLE rows only for bounded loss evidence. */
     if((dlss_sr_play_mode()||azvis_owned_session)&&dlss_owned_sr_active()&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)){
         if(azvis_owned_session){++azpv_final_candidates;if(routed)++azpv_final_routed;}
-        static unsigned loss_rows;static int in_gap;
+        static unsigned loss_rows;static int in_gap;static uint64_t gap_resolve;static unsigned long gap_epoch;
+        unsigned long epoch=dlss_owned_sr_epoch();
+        if(gap_epoch!=epoch){gap_epoch=epoch;in_gap=0;gap_resolve=0;}
+        if(!routed&&!in_gap)gap_resolve=resolve;
         if(!routed&&!in_gap&&loss_rows<32u){
             ++loss_rows;
             int logged=0;
@@ -983,7 +1012,16 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
             }
             if(!logged)log_msg("SR LIVE_LOSS resolve=%llu reason=no_group traceGeneration=%llu recording=%llu target=%p targetId=%llu list=%p matchedGroups=%d finalMissing=0x%x qpc=%lld",resolve,generation,s->trace_recording_id,(void *)identity,target_id,(void *)cl,matched_group,missing,azvis_qpc());
         }
-        if(routed&&in_gap&&loss_rows<32u){++loss_rows;log_msg("SR LIVE_RECOVERY resolve=%llu traceGeneration=%llu recording=%llu target=%p targetId=%llu qpc=%lld recordedOnly=1",resolve,generation,s->trace_recording_id,(void *)identity,target_id,azvis_qpc());}
+        if(routed&&in_gap){
+            for(unsigned i=AZPV_GROUPS;i<AZPV_TOTAL;++i){
+                AzpvGroup *g=&azpv_groups[i];
+                if(g->resolve==resolve&&g->sr_epoch==epoch&&g->visible.routed&&
+                   g->visible.target_id==identity&&g->visible.recording==s->trace_recording_id){
+                    g->recovery_from=gap_resolve;g->recovery_target_lifetime=target_id;
+                }
+            }
+            if(loss_rows<32u){++loss_rows;log_msg("SR LIVE_RECOVERY resolve=%llu traceGeneration=%llu recording=%llu target=%p targetId=%llu qpc=%lld recordedOnly=1 gapResolve=%llu",resolve,generation,s->trace_recording_id,(void *)identity,target_id,azvis_qpc(),(unsigned long long)gap_resolve);}
+        }
         in_gap=!routed;
     }
     ReleaseSRWLockExclusive(&azpv_lock);
@@ -1269,6 +1307,7 @@ static void preview_poll(void) {
                     (long long)InterlockedCompareExchange64(&azpv_order_same,0,0),(long long)InterlockedCompareExchange64(&azpv_order_complete,0,0),
                     (long long)InterlockedCompareExchange64(&azpv_order_wait,0,0),(long long)InterlockedCompareExchange64(&azpv_order_removed,0,0),
                     (unsigned long long)azpv_order_untrusted);
+            aznur_stats(retire_before);
             log_msg("SR FINAL_COUNTS candidates=%llu routed=%llu nativeFallback=%llu submitted=%llu retiredAllFences=%llu displayVerified=0 resolve=%llu qpc=%lld",
                 (unsigned long long)azpv_final_candidates,(unsigned long long)azpv_final_routed,
                 (unsigned long long)(azpv_final_candidates-azpv_final_routed),

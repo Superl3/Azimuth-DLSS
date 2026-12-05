@@ -16,6 +16,7 @@
 #include "game_profile.h"
 #include "common.h"
 #include "replay_binding_policy.h"
+#include "root_argument_policy.h"
 #include "visible_lineage_policy.h"
 #include "visible_tail_policy.h"
 #include "lod_policy.h"
@@ -508,6 +509,7 @@ typedef struct {
     D3D12_GPU_DESCRIPTOR_HANDLE trace_compute_tables[AZRB_TABLES];
     D3D12_GPU_VIRTUAL_ADDRESS trace_graphics_cbv[AZRB_TABLES];
     uint64_t trace_graphics_constant_words[AZRB_TABLES];
+    AzraValues trace_root_values;
     unsigned long long trace_recording_id,trace_work_seq,trace_watch_resolve;
     uint64_t ui_work_serial; /* experimental native UI only; value identity */
     int ui_pass_known,ui_pass_active;
@@ -595,6 +597,7 @@ static void(STDMETHODCALLTYPE *real_ResolveQueryData)(ID3D12GraphicsCommandList 
 static void(STDMETHODCALLTYPE *real_EndQuery)(ID3D12GraphicsCommandList *,ID3D12QueryHeap *,D3D12_QUERY_TYPE,UINT);
 static void(STDMETHODCALLTYPE *real_ClearRenderTargetView)(ID3D12GraphicsCommandList *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const D3D12_RECT *);
 #include "debug_trace.inl"
+#include "nr_chain_trace.inl"
 #include "sr_route_hooks.inl"
 #include "fh2_motion_trace.inl"
 
@@ -807,12 +810,19 @@ static void STDMETHODCALLTYPE hook_SetComputeRootDescriptorTable(ID3D12GraphicsC
     else if(s)s->trace_bindings_uncertain=1;
     real_SetComputeRootDescriptorTable(cl,index,base);
 }
+static int azra_enabled(void){
+    static volatile LONG cached;
+    LONG c=InterlockedCompareExchange(&cached,0,0);
+    if(!c){c=azvis_owned_session&&azsl_d61_env(L"FH2_ROOT_ARGUMENT_RESTORE")?1:2;InterlockedCompareExchange(&cached,c,0);}
+    return c==1;
+}
 static void STDMETHODCALLTYPE hook_SetGraphicsRootSignature(ID3D12GraphicsCommandList *cl, ID3D12RootSignature *rs) {
     ListState *s = state_for(cl);
     if (s) {
         if(!azrp_sr_enabled||s->trace_graphics_rs!=rs){
             s->tables_mask=0;s->trace_tables_mask=0;s->trace_graphics_cbv_mask=0;
             memset(s->trace_graphics_constant_words,0,sizeof(s->trace_graphics_constant_words));
+            memset(&s->trace_root_values,0,sizeof(s->trace_root_values));
         }
         s->trace_graphics_rs=rs;
     }
@@ -844,13 +854,17 @@ static void STDMETHODCALLTYPE hook_SetGraphicsRootConstantBufferView(ID3D12Graph
 }
 static void STDMETHODCALLTYPE hook_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *cl,UINT index,UINT value,UINT offset){
     ListState *s=state_for(cl);uint64_t words=azrb_words(offset,1);
-    if(s&&index<AZRB_TABLES&&words)s->trace_graphics_constant_words[index]|=words;
+    if(s&&index<AZRB_TABLES&&words){s->trace_graphics_constant_words[index]|=words;
+        if(azra_enabled())azra_put(&s->trace_root_values,index,offset,1,&value);
+    }
     else if(s)s->trace_bindings_uncertain=1;
     real_SetGraphicsRoot32BitConstant(cl,index,value,offset);
 }
 static void STDMETHODCALLTYPE hook_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *cl,UINT index,UINT count,const void *data,UINT offset){
     ListState *s=state_for(cl);uint64_t words=azrb_words(offset,count);
-    if(s&&index<AZRB_TABLES&&words&&data)s->trace_graphics_constant_words[index]|=words;
+    if(s&&index<AZRB_TABLES&&words&&data){s->trace_graphics_constant_words[index]|=words;
+        if(azra_enabled())azra_put(&s->trace_root_values,index,offset,count,data);
+    }
     else if(s&&count)s->trace_bindings_uncertain=1;
     real_SetGraphicsRoot32BitConstants(cl,index,count,data,offset);
 }
@@ -904,6 +918,33 @@ void hooks_transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RE
     real_ResourceBarrier(cl, 1, &b);
 }
 
+/* Opt-in complete snapshot of the native graphics root at the NGX boundary.
+   This is a restore of observed values, not admission of unknown b13. */
+static int azra_validate(const ListState *s){
+    if(!s->trace_graphics_rs||!s->trace_recording_id||!s->direct_recording||
+       !s->trace_bindings_known||s->trace_bindings_uncertain||s->trace_predicated||
+       s->trace_queries||s->trace_query_unknown||!real_SetGraphicsRootSignature||
+       !real_SetGraphicsRootConstantBufferView||!real_SetGraphicsRoot32BitConstant)return 0;
+    AzrpRootEvidence e={0};UINT bytes=sizeof(e);
+    if(FAILED(s->trace_graphics_rs->lpVtbl->GetPrivateData(s->trace_graphics_rs,&azrp_layout_key,&bytes,&e))||
+       bytes!=sizeof(e)||!azra_schema_ok(e.row,e.rows,e.parameters,e.flags,e.overflow,
+          s->trace_graphics_cbv_mask,s->trace_graphics_constant_words,&s->trace_root_values))return 0;
+    int ok=0;
+    AcquireSRWLockShared(&azt_lock);
+    AztRoot *gr=azt_root_slot(s->trace_graphics_rs,0);
+    uint64_t valid=azrp_valid_tables(s,gr,s->trace_tables_mask,s->tables);
+    ok=!azt_incomplete&&azrp_restore_ok(s,gr,s->trace_tables_mask,valid);
+    ReleaseSRWLockShared(&azt_lock);
+    return ok;
+}
+static void azra_apply(ID3D12GraphicsCommandList *cl,const ListState *s){
+    for(unsigned i=0;i<AZRB_TABLES;++i)if(s->trace_graphics_cbv_mask&azrb_bit(i))
+        real_SetGraphicsRootConstantBufferView(cl,i,s->trace_graphics_cbv[i]);
+    for(unsigned i=0;i<s->trace_root_values.used;++i){
+        const AzraWord *w=&s->trace_root_values.words[i];
+        real_SetGraphicsRoot32BitConstant(cl,w->root,w->value,w->word);
+    }
+}
 /* After DLSS has recorded its compute work into the game's list, put back what it changed. */
 static void restore_after_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     if (s->num_heaps) {
@@ -1463,6 +1504,8 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
         ReleaseSRWLockExclusive(&azt_lock);
     }
     ListState saved = *s;
+    int root_attempt=azra_enabled()&&azvis_owned_session&&!azsl_fg_work_requested();
+    int root_restore=root_attempt&&azra_validate(&saved);
     LONG color_state = scene_color_state, depth_state = scene_depth_state;
     AcquireSRWLockShared(&mv_lock);
     /* The previously sampled sequence and actual shared texture must
@@ -1505,6 +1548,8 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     ReleaseSRWLockShared(&mv_lock);
     InterlockedExchange(&scene_color_state, color_state);
     InterlockedExchange(&scene_depth_state, depth_state);
+    root_restore=root_restore&&s->trace_recording_id==saved.trace_recording_id&&s->trace_graphics_rs==saved.trace_graphics_rs&&
+        s->compute_rs==saved.compute_rs&&!s->trace_bindings_uncertain&&azra_validate(&saved);
     if (s->trace_graphics_rs != saved.trace_graphics_rs) {
         saved.trace_graphics_rs=NULL; saved.trace_tables_mask=0;
         saved.trace_bindings_uncertain=1;
@@ -1514,12 +1559,27 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
            is not proof of their values; require subsequent native binds
            before accepting the SR replay. If a root signature changed,
            an entire recording is uncertain until reset. */
-        saved.trace_graphics_cbv_mask=0;
-        memset(saved.trace_graphics_constant_words,0,sizeof(saved.trace_graphics_constant_words));
+        if(!root_restore){
+            saved.trace_graphics_cbv_mask=0;
+            memset(saved.trace_graphics_constant_words,0,sizeof(saved.trace_graphics_constant_words));
+            memset(&saved.trace_root_values,0,sizeof(saved.trace_root_values));
+        }
         if(s->compute_rs!=saved.compute_rs||s->trace_bindings_uncertain)saved.trace_bindings_uncertain=1;
     }
     *s = saved;
+    if(root_restore){
+        real_SetGraphicsRootSignature(cl,s->trace_graphics_rs);
+        s->tables_mask=(UINT)s->trace_tables_mask;
+    }
     restore_after_dlss(cl, s);
+    if(root_restore)azra_apply(cl,s);
+    if(root_attempt){
+        static volatile LONG64 restored,rejected;
+        LONG64 n=root_restore?InterlockedIncrement64(&restored):InterlockedIncrement64(&rejected);
+        if(n<=8||n%1024==0)log_msg("SR ROOT_RESTORE applied=%d recording=%llu root=%p actualWords=%u restored=%lld rejected=%lld displayVerified=0",
+            root_restore,s->trace_recording_id,(void *)s->trace_graphics_rs,s->trace_root_values.used,
+            (long long)InterlockedCompareExchange64(&restored,0,0),(long long)InterlockedCompareExchange64(&rejected,0,0));
+    }
 
     /* In normal gameplay, a successful DLAA evaluation enables next-frame jitter.
        Fallback frames deliberately remain disconnected from history: dlss_end_frame(0)

@@ -54,6 +54,8 @@ typedef struct {
     DXGI_FORMAT format;
     unsigned simple;
     unsigned shadow,shadow_valid,shadow_type;
+    uint64_t cbv_address;
+    UINT cbv_bytes;
 } AztDesc;
 typedef struct { UINT root, offset, count, reg, space; } AztRange;
 typedef struct {
@@ -268,6 +270,7 @@ static void azt_write_desc(SIZE_T handle,UINT type,ID3D12Resource *res,DXGI_FORM
         if(res&&!life&&azt_state_identity_errors++<8u)log_msg("SR STATE IDENTITY_UNKNOWN operation=descriptor resource=%p handle=%p resolve=%llu qpc=%lld",(void *)res,(void *)handle,azt_frame,azt_life_qpc());
         azt_life_drop(d->life);d->life=life;
         d->res=res;d->desc=rd;d->format=format;d->simple=(unsigned)(simple!=0);d->shadow_valid=0;
+        d->cbv_address=0;d->cbv_bytes=0;
     }
     ReleaseSRWLockExclusive(&azt_lock);
 }
@@ -293,8 +296,8 @@ static void azt_copy_one(SIZE_T dst,SIZE_T src,UINT type) {
     if (!d) return;
     /* Retain before dropping, including a legal metadata self-copy. */
     AztLifetime *life=s?s->life:NULL;azt_life_hold(life);azt_life_drop(d->life);d->life=life;
-    if (s) {d->res=s->res;d->desc=s->desc;d->format=s->format;d->simple=s->simple;}
-    else {d->res=NULL;d->simple=0;d->format=DXGI_FORMAT_UNKNOWN;memset(&d->desc,0,sizeof(d->desc));}
+    if (s) {d->res=s->res;d->desc=s->desc;d->format=s->format;d->simple=s->simple;d->cbv_address=s->cbv_address;d->cbv_bytes=s->cbv_bytes;}
+    else {d->res=NULL;d->simple=0;d->format=DXGI_FORMAT_UNKNOWN;d->cbv_address=0;d->cbv_bytes=0;memset(&d->desc,0,sizeof(d->desc));}
     if(azt_shadow_copy&&type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
         if(s&&s->shadow_valid){d->shadow=azt_shadow_copy(d->shadow,s->shadow);d->shadow_valid=d->shadow!=0;d->shadow_type=s->shadow_type;}
         else d->shadow_valid=0;

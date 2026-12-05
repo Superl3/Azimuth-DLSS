@@ -22,6 +22,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT render_width=GetPrivateProfileIntW(L"Play",L"RenderWidth",0,ini);
     UINT force_720=GetPrivateProfileIntW(L"Play",L"AllowUnsupported720",0,ini);
     UINT ui_trace=GetPrivateProfileIntW(L"Play",L"UITrace",0,ini);
+    UINT nr_chain=GetPrivateProfileIntW(L"Play",L"NRChainTrace",0,ini);
     UINT output_width=GetPrivateProfileIntW(L"Play",L"OutputWidth",3840,ini);
     UINT output_height=GetPrivateProfileIntW(L"Play",L"OutputHeight",1600,ini);
     wchar_t presentation[32];
@@ -55,12 +56,13 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT hud_fast=GetPrivateProfileIntW(L"Quality",L"HUDDeltaFastPath",0,ini);
     UINT hud_fp16=GetPrivateProfileIntW(L"Quality",L"HUDPrecomputeFP16",0,ini);
     UINT native_ui=GetPrivateProfileIntW(L"Quality",L"NativeUIReplay",0,ini);
+    UINT root_restore=GetPrivateProfileIntW(L"Quality",L"RootArgumentRestore",0,ini);
     UINT area_down=GetPrivateProfileIntW(L"Quality",L"PostFXAreaDownsample",0,ini);
     UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
     AzOwnedResolution resolution={0};
     int valid_resolution=azres_from_ini(render_width,render_height,(AzSRSize){output_width,output_height},force_720,&resolution);
-    if(ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
+    if(nr_chain>1||root_restore>1||native_ui>1||ui_trace>1||selected==AZP_INVALID||!valid_resolution||(azres_sr_only(resolution)&&(selected!=AZP_MANAGED_FG||fg_start||postfx))||hdr>1||fg_start>1||multiplier<2||multiplier>6||transition_trace>1||lock_trace>1||motion_trace>1||scene_copy>1||motion_recording>1||perf>2||lean_hdr>1||pool>1||direct_sr>1||lean_fg>1||hud>1||final>1||postfx>1||gpu_timing>1||freeze_trace>1||producer_wait>1||producer_order>1||native_output_trace>1||fence_reuse>1||snapshot_reuse>1||hdr_heap_reuse>1||direct_output_reuse>1||hud_fast>1||hud_fp16>1||area_down>1||shader_disasm>1||blur_exact_off>1){
         SetEnvironmentVariableW(L"AZIMUTH_SR_MODE",L"trace");
         SetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",L"0");
         log_msg("OWNED BOOTSTRAP_SKIPPED reason=invalid_profile nativeFallback=1");return TRUE;
@@ -149,6 +151,8 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_HUD_PRECOMPUTE_FP16",hud_fp16?L"1":L"0");
     int ui_allowed=native_ui==1&&selected==AZP_MANAGED_FG&&hdr&&!fg_start&&lean_hdr&&!postfx;
     SetEnvironmentVariableW(L"FH2_NATIVE_UI_REPLAY",ui_allowed?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_ROOT_ARGUMENT_RESTORE",root_restore&&selected==AZP_MANAGED_FG&&!fg_start&&hdr?L"1":L"0");
+    SetEnvironmentVariableW(L"FH2_NR_CHAIN_TRACE",nr_chain?L"1":L"0");
     if(native_ui)log_msg("UI NATIVE_CONFIG requested=%u enabled=%d suffixOnly=1 legacyFallback=1",native_ui,ui_allowed);
     SetEnvironmentVariableW(L"FH2_POSTFX_AREA_DOWNSAMPLE",area_down?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_SHADER_DISASM",shader_disasm?L"1":L"0");
