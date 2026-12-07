@@ -2,7 +2,7 @@
 
 Unofficial NVIDIA DLAA, experimental DLSS Super Resolution and Frame Generation for Forza games running through [Azimuth](https://almost-there-games.itch.io/azimuth).
 
-> **Development checkpoint: v0.3.0-alpha.3 (2026-12-07).** Consolidated candidate, not a stable or published release. [Candidate branch](https://github.com/Superl3/Azimuth-DLSS/tree/experiment/fh2-v0.3.0-alpha.3) | [Windows CI](https://github.com/Superl3/Azimuth-DLSS/actions/workflows/sr-build.yml?query=branch%3Aexperiment%2Ffh2-v0.3.0-alpha.3) | [Recovery and wrap-up report](reports/parallel/ALPHA3-WRAPUP.md)
+> **Development milestone: v0.3.0-alpha.3 (2026-12-07) - FH2 cutscene SR and Bokeh DOF.** The consolidated development line includes the locally exercised Bokeh delta route. This is experimental software, not a stable or published release. [Windows CI](https://github.com/Superl3/Azimuth-DLSS/actions/workflows/sr-build.yml) | [Recovery and wrap-up report](reports/parallel/ALPHA3-WRAPUP.md)
 
 [Changelog](CHANGELOG.md) | [Installation](docs/INSTALL.md) | [Configuration](docs/CONFIGURATION.md) | [Release gates](docs/RELEASE_CHECKLIST.md) | [Development index](docs/README.md)
 
@@ -17,7 +17,7 @@ FH2 is the main development target. The engine-aware SR path uses scene color, d
 | FG 2x/4x | Historical automatic request / SDK and physical-chain observations; 4x used an external unlocker |
 | Resource and descriptor lifetime | Object/generation-aware tracking, recycling and regression work integrated |
 | Native UI | Output-size replay and strict HDR tail proof implemented; actual displayed HUD not yet verified |
-| Cutscene SR | Fresh-input window experiment; missing-MV cases remain; recovered Bokeh delta held for GPU safety |
+| **Cutscene SR / Bokeh DOF** | Maintainer reports successful local use; output-resolution DOF delta replay observed with matching SR Final GPU completions. Opt-in via `CutsceneSR=1`; unresolved fresh-MV gaps and lifetime regression remain |
 | SR Jitter and FG | Opt-in scene jitter, jitter-aware ABI and toggle policy; real regression pending |
 | RenoDX / NR | Existing chain retained; exact NR-to-SR lineage unverified |
 | NativeSR / performance | Experimental; independent native output and controlled performance verification pending |
@@ -26,7 +26,13 @@ FH2 is the main development target. The engine-aware SR path uses scene color, d
 
 Earlier 800p runs: RTX 4080, 1920x800 -> 3840x1600 HDR Performance. AutoFG 2x reported two outputs in 540/544 successful queries; 4x (game-controlled multiplier) reported four in 819/823. The latter physical-chain run measured 109.1 displayed frames/s over 28.46 seconds; PresentMon classified rows as Application, so individual generated frames were not independently identified. Different drives are not a performance benchmark. The unlocker is not required for ordinary SR, bundled, or a project-wide goal.
 
-T4 and subsequent local work recorded SR GPU completions and Bokeh replay evidence, but not confirmed native-resolution displayed HUD or complete cutscene MV continuity. The exact source-to-installed-DLL match for the last recovered local run is unknown. The consolidated build does not enable the recovered unretired Bokeh-copy path. Read the [detailed evidence and limits](docs/FH2_INTEGRATION_STATUS.md) and [wrap-up report](reports/parallel/ALPHA3-WRAPUP.md).
+### Alpha.3 highlight: cutscene SR with Bokeh DOF
+
+The recovered implementation extends the SR window beyond qualified gameplay and reconstructs the native Bokeh depth-of-field contribution at output resolution. It snapshots the native extraction source, compares the native DOF result against that source, and transfers the difference onto the SR image, attenuating SR detail where the native blur changes the image. FG still requires qualified gameplay. This is a post-processing continuity solution, not a new motion-vector producer.
+
+The maintainer reports that the previously failing cutscene SR now works in local use. The retained log contains 12 sampled `BOKEH_DELTA_RECORDED` rows, **all 12 matching a `VISIBLE FINAL_GPU_COMPLETE` Resolve**; the last sample is row 1200, Resolve 19461 at 3840x1600. This supports real SR final GPU work on those resolves, not proof of every frame being displayed or every cutscene being supported. The latest installed binary is not byte-identical to the remaining local build. The exact CI package still needs hardware regression; copy-ring retirement and broader write coverage remain open. Native UI displayed pixels and missing fresh-MV cases remain separate work.
+
+Read the [detailed evidence and limits](docs/FH2_INTEGRATION_STATUS.md) and [wrap-up report](reports/parallel/ALPHA3-WRAPUP.md).
 
 ## Development milestones
 
@@ -36,7 +42,7 @@ T4 and subsequent local work recorded SR GPU completions and Bokeh replay eviden
 | SR v0.2 experiments | Actual NGX SR, HDR, input tracing |
 | v0.3.0-alpha.1 | Owned-frame DLSS-G, controls, early packaging |
 | v0.3.0-alpha.2 | Exact-build 800p startup, auto FG, local 2x/4x evidence |
-| **v0.3.0-alpha.3** | Metadata lifetime, HDR UI tail, cutscene/NR evidence, local source recovery and consolidated packaging |
+| **v0.3.0-alpha.3** | Cutscene SR/Bokeh DOF delta, metadata lifetime, HDR UI tail, jitter-aware FG, NR evidence and consolidated packaging |
 | Beta (planned) | Exact runtime stability, HDR/HUD quality, controlled performance and independent review |
 
 Original local changes are preserved in [the recovery commit](https://github.com/Superl3/Azimuth-DLSS/commit/c31a456e901a0869d1722126beaebc5ad8b238d0). These are development milestones, not retroactively published releases.
@@ -56,7 +62,7 @@ Inherited DLAA was validated upstream on Azimuth 1.0.3/1.0.4 (FH2) and 1.0.4 (FH
 
 There is no stable SR/FG release. Use an exact successful candidate CI run. The versioned player artifact is `Azimuth-DLSS-v0.3.0-alpha.3-windows-x64`; the developer artifact is `azimuth-sr-experimental-windows-x64`. Verify archive digest, BUILD-MANIFEST.json, SHA256SUMS and source commit before installation. A CI pass is not hardware certification. Preserve an existing ReShade front/child chain and back up the installation. Follow [INSTALL.md](docs/INSTALL.md).
 
-New templates default to inherited DLAA; enable only one SR experiment. FG starts OFF. AutoFG, Native UI, CutsceneSR, SRJitter and FG resource retention are opt-in. Recovered Bokeh delta is disabled pending fence/lineage proof. NVIDIA runtime DLLs, ReShade, NR addons, unlockers and game assets are not bundled.
+New templates default to inherited DLAA; enable only one SR experiment. FG starts OFF. AutoFG, Native UI, CutsceneSR, SRJitter and FG resource retention are opt-in. To use the alpha.3 cutscene/Bokeh feature, set `[Play] CutsceneSR=1` in `azimuth_owned_play.ini` and restart. For the complete tested-profile settings and known limits see [Configuration](docs/CONFIGURATION.md#alpha3-cutscene-sr-and-bokeh-dof). NVIDIA runtime DLLs, ReShade, NR addons, unlockers and game assets are not bundled.
 
 ## Controls
 

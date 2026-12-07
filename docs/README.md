@@ -5,6 +5,8 @@
 - [Configuration](CONFIGURATION.md)
 - [Known issues / release gates](RELEASE_CHECKLIST.md)
 - [Changelog](../CHANGELOG.md)
+- [Alpha.3 cutscene/Bokeh configuration](CONFIGURATION.md#alpha3-cutscene-sr-and-bokeh-dof)
+- [Current integration status](FH2_INTEGRATION_STATUS.md), [recovery report](../reports/parallel/ALPHA3-WRAPUP.md)
 
 ## Developer references
 - [Game profiles](ADDING_A_GAME.md), [SR experiments](SR_EXPERIMENT.md), [SR play](SR_PLAY.md), [SR profiles](SR_PROFILES.md)

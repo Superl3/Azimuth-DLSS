@@ -83,7 +83,7 @@ static int azvis_window_locked(void){
 }
 static void visible_init(void){
     azvis_owned_cutscene_sr=azsl_d61_env(L"FH2_OWNED_CUTSCENE_SR");
-    if(azvis_owned_cutscene_sr)log_msg("SR CUTSCENE_GATE enabled=1 gameplayApprovalRequiredForFG=1 bokehDeltaGpuProven=%d",AZBK_DELTA_GPU_PROVEN);
+    if(azvis_owned_cutscene_sr)log_msg("SR CUTSCENE_GATE enabled=1 gameplayApprovalRequiredForFG=1");
     aznur_work_trace=azsl_d61_env(L"FH2_UI_TRACE");
     char b[8];DWORD n=GetEnvironmentVariableA("FH2_LEAN_HDR",b,sizeof(b));
     azvis_lean_hdr=n==1&&b[0]=='1';

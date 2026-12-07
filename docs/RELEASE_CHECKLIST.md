@@ -16,10 +16,10 @@ Historical runtime baseline dda72bb / CI 47530303358 PASS; earlier local 800p SR
 
 Known limits: only qualified profiles; 800p FG is an exact-build opt-in experiment, not arbitrary resolution support. FH3/DLC SR/FG unvalidated. No in-place updater or automated runtime download. No blanket multiplier-unlocker compatibility promise.
 
-## Alpha.3 recovery blockers
+## Alpha.3 remaining validation (not a ban on development integration)
 
-- [ ] Bokeh extraction snapshots: implement explicit retirement/recording ownership, not a rotating unretired ring. Prove copy and target write coverage including compute, aliasing and cross-list/queue use before enabling the delta.
+- [ ] Bokeh extraction snapshots: implement explicit retirement/recording ownership, not a rotating unretired ring. Prove copy and target write coverage including compute, aliasing and cross-list/queue use before certifying the enabled opt-in delta for stable release.
 - [ ] Match actual cutscene SR GPU completion and images to an exact recovered-source build; resolve remaining fresh-MV gaps, not merely DOF output transfer.
 - [ ] Verify real Native UI final composition and displayed HUD pixels; previous WARP and CPU record evidence do not suffice.
 - [ ] Regress jitter-aware FG constants, user toggle qualification, retain-resources opt-in and NR lineage with the exact candidate.
-- [ ] Confirm build hashes and user-data-free release packaging. No public tag/release or stable declaration while these gates are open.
+- [ ] Confirm build hashes and user-data-free release packaging. No stable declaration while these gates are open. Development integration is distinct from stable certification.

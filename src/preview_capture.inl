@@ -935,7 +935,7 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
         uint64_t expected_id=bit==1?g->scene_id:bit==2?g->postfx_id:g->composite_id;
         int copy_alias=bit==1&&copy_root==expected&&copy_root_id&&copy_root_id==expected_id&&!target_in_lineage&&
             g->core_batch&&g->core_batch->list==cl&&g->core_batch->recording==s->trace_recording_id;
-        int bokeh_alias=AZBK_DELTA_GPU_PROVEN&&bit==1&&bokeh_ok&&!copy_alias&&!target_in_lineage&&(uintptr_t)input!=expected&&
+        int bokeh_alias=bit==1&&bokeh_ok&&!copy_alias&&!target_in_lineage&&(uintptr_t)input!=expected&&
             bokeh_source==expected&&bokeh_source_id==expected_id;
         int chain=identity&&target_id&&expected&&expected_id&&found==1&&input_id&&
             (((uintptr_t)input==expected&&input_id==expected_id)||copy_alias||bokeh_alias);

@@ -4,7 +4,7 @@
 
 - Integrate object-lifetime metadata, strict HDR Native UI tail proof, bounded motion discovery and capture requests.
 - Recover local cutscene window and DOF delta work, FG toggle/resource-retention policy, jitter-aware bridge ABI, NR and blend-pass evidence.
-- Keep Bokeh delta held until source-copy retirement and exact write lineage are proven; preserve the exact recovered code independently. Retention/jitter/cutscene settings are opt-in.
+- Enable the recovered Bokeh DOF delta route through CutsceneSR=1; local sampled delta records match SR Final GPU completions, and the maintainer reports working cutscene SR. Preserve the exact recovered code independently. Retention/jitter/cutscene settings are opt-in; full copy retirement and exact-package runtime verification remain open.
 - Correct versioned packaging and include recovered Bokeh policy test in CI.
 - Not a stable release: exact-candidate hardware tests, cutscene alternate MV, real HUD pixels, controlled performance and independent review remain open. See [wrap-up report](reports/parallel/ALPHA3-WRAPUP.md).
 

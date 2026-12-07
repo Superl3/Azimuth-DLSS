@@ -22,7 +22,7 @@ Installed proxy SHA-256 `035627faa6f4f925277c8b873a82c498842f839c759d664832a7bda
 
 ## Consolidation decisions
 
-The recovered Bokeh source rotates eight extraction copies without a proven retirement contract and its lineage permits unknown compute writes. It must not be treated as a finished GPU-safe implementation. The consolidated candidate hard-holds only this delta path (including old opt-in INIs), while retaining the exact recovery source and the separate opt-in cutscene SR window. No fresh-MV gate is relaxed. The original small SR diagnostic budget is restored unless NR tracing is explicitly enabled. FG resource retention remains available, but is opt-in rather than a new default. No runtime setting is changed on the user's installed game.
+The recovered Bokeh source rotates eight extraction copies without a proven retirement contract and its lineage permits unknown compute writes. It must not be treated as a finished GPU-safe implementation. The initial wrap-up hard-held the delta. At the maintainer's explicit direction on 2026-12-07, that hold was removed and the original recovered Bokeh implementation restored byte-for-byte, retaining the existing CutsceneSR opt-in. The maintainer considers the locally exercised feature working. The retained log confirms 12 sampled BOKEH_DELTA_RECORDED rows, all with matching VISIBLE FINAL_GPU_COMPLETE resolves (1451-1458, 3762, 4441, 4741, 19461). This is functional evidence, not a proof of the GPU retirement contract. No fresh-MV gate is relaxed. The original small SR diagnostic budget is restored unless NR tracing is explicitly enabled. FG resource retention remains available, but is opt-in rather than a new default. No runtime setting is changed on the user's installed game.
 
 ## Status
 
@@ -31,10 +31,10 @@ The recovered Bokeh source rotates eight extraction copies without a proven reti
 | Exact source recovery and remote preservation | PASS |
 | Packaging/README consolidation | implementation completed; see exact CI |
 | Prior 800p/HDR/SR/automatic FG observations | historical evidence, not re-certified |
-| Recovered Bokeh delta | HOLD in consolidated candidate |
+| Recovered Bokeh delta | AVAILABLE via CutsceneSR=1; historical local functional evidence; exact merged-build runtime and retirement regression pending |
 | Fresh alternate cutscene MV / displayed Native UI | NOT_EXERCISED for this candidate |
 | Jitter-aware FG, NR lineage, latency/retention, endurance | NOT_EXERCISED for this candidate |
 | Controlled native-vs-SR performance and independent review | NOT_EXERCISED |
 | Stable release | HOLD |
 
-The branch is a versioned development checkpoint. CI success does not imply real-game success. Do not publish a stable release or merge the experimental code to main as a finished feature without independent review of the remaining gates.
+The branch is a versioned development checkpoint. CI success does not imply real-game success. At the maintainer's request, integrate the experimental development line into main. This is not a stable release or an assertion that the remaining gates passed. The prior candidate CI failed because the host metadata stub lacked DEPTH_WRITE and STREAM_OUT; the real SDK flag values have been added for the rerun.

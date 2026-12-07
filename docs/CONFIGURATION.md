@@ -217,8 +217,39 @@ In a separate FG-off diagnostic process launched for GPU capture using PIX/pixto
 
 ### Recovered alpha.3 work (development only)
 
-- `[Play] CutsceneSR=1`: experimental extension of the managed SR window beyond qualified gameplay. Fresh same-frame inputs and existing output guards remain required; FG is still gameplay-gated. Default 0. The recovered Bokeh delta path is intentionally disabled in the consolidated candidate until copy ownership/retirement and write lineage are proven.
+- `[Play] CutsceneSR=1`: experimental extension of the managed SR window beyond qualified gameplay. Fresh same-frame inputs and existing output guards remain required; FG is still gameplay-gated. Default 0. The recovered Bokeh delta path runs with this option when its recorded source/target lineage and replay conditions qualify; copy retirement and broader write coverage still need independent regression.
 - `[Quality] SRJitter=1`: opt-in, restart-only. The new Streamline ABI carries scene jitter into FG constants; missing new ABI preserves the legacy no-jitter contract. Exact hardware regression is pending.
 - `[Quality] SRReactiveTrace=1`: diagnostic blend-pass evidence, not a reactive-mask implementation. Default 0.
 - `[Play] NRChainTrace=1`: up to 8192 bounded CPU observations; off keeps the original small SR guide log budget. Neither vendor evaluation nor matching addresses prove NR-to-SR lineage. Disable for performance tests.
 - Environment `FH2_FG_RETAIN_OFF=1`: explicit opt-in to retain DLSS-G resources while off. Default off in the consolidated candidate pending resource/transition regression. This is not a guarantee of reduced hitching.
+
+### Alpha.3 cutscene SR and Bokeh DOF
+
+To try the recovered locally exercised 800p HDR profile, edit the existing owned-play INI (do not overwrite a working configuration). Use the supported Azimuth build and actual matching resources. These are the relevant SR settings observed in the maintainer's current installation; other unrelated settings and external addons remain unchanged.
+
+```ini
+[Play]
+Enabled=1
+HDR=1
+PresentationMode=ManagedFG
+RenderWidth=1920
+RenderHeight=800
+UseAzimuthRenderHeight=1
+OutputWidth=3840
+OutputHeight=1600
+FrameGeneration=0
+AutoFG=0
+Experiment800pFG=1
+SceneCopyLineage=1
+CutsceneSR=1
+
+[Quality]
+PerformanceProfile=1
+SRQuality=performance
+SRPreset=K
+SRLodBias=-1.0
+SRJitter=1
+NativeUIReplay=0
+```
+
+Start with FG off to isolate SR and Bokeh. The actual historical installation had AutoFG=1; the example sets 0 intentionally for an isolated comparison. Restore the preferred automatic FG setting only after the SR path is confirmed. CutsceneSR=0 disables the recovered path at restart. Jitter and preset are independent experiments, not requirements for the Bokeh algorithm. The mod still requires valid same-frame SR inputs; it does not synthesize missing motion vectors. The Bokeh extraction-copy ring and broader compute/cross-recording hazards have not been independently certified. For a freeze or regression, preserve logs, restore the previous working build/config, and report the exact commit.

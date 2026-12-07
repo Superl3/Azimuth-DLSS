@@ -20,7 +20,9 @@ FG control does not force ON or recover freezes. Qualified profiles only.
 Exact 800p AutoFG is opt-in; default FG remains OFF.
 Prior local evidence is described in FH2_INTEGRATION_STATUS.md.
 This is a development checkpoint, not a public release. CutsceneSR and SRJitter
-are opt-in; recovered Bokeh delta is disabled pending GPU retirement proof.
+are opt-in. CutsceneSR=1 enables the recovered Bokeh DOF delta route.
+The maintainer observed working cutscene SR; local Bokeh samples match SR Final
+GPU completions. Exact package hardware regression and copy retirement remain open.
 See RELEASE_CHECKLIST.md before qualifying a deployment.
 
 Primary log: azimuth_dlaa.log; FG: azimuth-play-logs\fg-live.log.
