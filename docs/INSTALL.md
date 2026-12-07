@@ -1,10 +1,10 @@
-# Installation / restoration — 0.3.0-alpha.2 candidate
+# Installation / restoration — 0.3.0-alpha.3 candidate
 
 Technical preview only. Install on a known working Windows x64 Azimuth setup with compatible RTX GPU/driver; close all Azimuth instances first. Turn native AA Off. Set game resolution and HDR yourself. No game INI is changed.
 
 ## Dependencies and package
 
-Get the candidate artifact named Azimuth-DLSS-v0.3.0-alpha.2-windows-x64 from a successful exact-commit alpha.2 CI run. Extract to a separate folder. Check exact commit.txt, BUILD-MANIFEST.json and SHA256SUMS against the Actions artifact digest. These hashes are integrity checks, not signatures.
+Get the candidate artifact named Azimuth-DLSS-v0.3.0-alpha.3-windows-x64 from a successful exact-commit alpha.3 CI run. Extract to a separate folder. Check exact commit.txt, BUILD-MANIFEST.json and SHA256SUMS against the Actions artifact digest. These hashes are integrity checks, not signatures.
 
 Supply compatible official nvngx_dlss.dll beside azimuth.exe yourself. For a qualified FH2 owned profile, supply compatible authentic Streamline 2.14.1 runtime components (PCL, Reflex, DLSS-G/common and dependencies; prior DLSS-G runtime 310.9.1) under azimuth-streamline. Use matching versions from a trusted source; keep Smooth Motion OFF. ReShade, NR Render and multiplier overrides are external, optional where applicable, and not installed or modified. Capability checks remain mandatory.
 

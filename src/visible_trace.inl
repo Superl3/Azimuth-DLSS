@@ -163,7 +163,7 @@ static ID3D12Resource *azbk_copy_slot(void){
     return azbk_copies[i];
 }
 static void azbk_note_work(ID3D12GraphicsCommandList *cl,const ListState *s,const char *method,ID3D12Resource *dst,UINT a,UINT b,UINT c,UINT d){
-    if(!azvis_owned_cutscene_sr||!s)return;
+    if(!AZBK_DELTA_GPU_PROVEN||!azvis_owned_cutscene_sr||!s)return;
     int draw=!strncmp(method,"Draw",4)||!strcmp(method,"ExecuteIndirect");
     int extract_shape=!strcmp(method,"DrawInstanced")&&a==3&&b==1&&!c&&!d&&s->num_rtv==1&&s->pso&&
         cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT;

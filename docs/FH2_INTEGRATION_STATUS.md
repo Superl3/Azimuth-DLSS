@@ -47,3 +47,8 @@ Do not equate ancestry with runtime validation or merge with publication.
 No branch deletion or removal of prior evidence. Main integration requires
 successful CI and actual race validation. No stale/zero motion, forced FG
 or cross-frame blur mismatch. See FH2_RACE_MOTION_TRACE.md.
+
+
+## Alpha.3 consolidated checkpoint (2026-12-07)
+
+The active candidate is `experiment/fh2-v0.3.0-alpha.3`. It incorporates the alpha.3 metadata-lifetime and Native UI tail work plus recovered local cutscene/NR/SR/FG changes, with Bokeh delta held pending GPU ownership proof. See [the recovery and wrap-up report](../reports/parallel/ALPHA3-WRAPUP.md) for provenance, observed local log evidence, and release blockers. Historical alpha.2 numbers above remain historical; no candidate-specific hardware pass is implied.

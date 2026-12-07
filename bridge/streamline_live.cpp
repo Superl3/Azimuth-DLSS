@@ -1347,11 +1347,11 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     options.depthBufferFormat=DXGI_FORMAT_R32_FLOAT;options.mvecBufferFormat=DXGI_FORMAT_R16G16_FLOAT;
     options.queueParallelismMode=sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
     // PREPARE/ACTIVE split: keep DLSS-G resources allocated while mode==eOff so
-    // a user/gate re-enable does not re-initialise them (≈190 ms hitch).
-    // Opt-out: FH2_FG_RETAIN_OFF=0.
+    // a user/gate re-enable does not re-initialise them (about 190 ms hitch).
+    // Opt-in only: FH2_FG_RETAIN_OFF=1 (measure retention and transition safety).
     {
         wchar_t keep[2]{};const DWORD n=GetEnvironmentVariableW(L"FH2_FG_RETAIN_OFF",keep,2);
-        const bool retain=!(n==1&&keep[0]==L'0');
+        const bool retain=n==1&&keep[0]==L'1';
         if(retain)options.flags=options.flags|sl::DLSSGFlags::eRetainResourcesWhenOff;
         log("FG RETAIN_RESOURCES_WHEN_OFF enabled=%d",retain);
     }

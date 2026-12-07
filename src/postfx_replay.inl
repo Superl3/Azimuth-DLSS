@@ -132,7 +132,7 @@ static void postfx_replay_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d,ID3D12
         }
         log_msg("SR POSTFX_DOWNSAMPLE_PSO original=%p ready=%d filter=%s nativeFallbackExact=0",(void *)pso,azrp_psos[slot].down!=NULL,azrp_down_area?"area":"bilinear");
     }
-    if(azsl_d61_env(L"FH2_OWNED_CUTSCENE_SR")){
+    if(AZBK_DELTA_GPU_PROVEN&&azsl_d61_env(L"FH2_OWNED_CUTSCENE_SR")){
         char source[sizeof(azbk_delta_shader)+200];
         int n=snprintf(source,sizeof(source),"#define AZ_RW %u\n#define AZ_RH %u\n#define AZ_OW %u.0\n#define AZ_OH %u.0\n%s",
             azrp_profile.rw,azrp_profile.rh,azrp_profile.ow,azrp_profile.oh,azbk_delta_shader);
@@ -267,7 +267,7 @@ static ID3D12Resource *postfx_replay_draw(ID3D12GraphicsCommandList *cl,ListStat
 typedef struct {ID3D12Resource *image;ID3D12DescriptorHeap *rtv,*srv;} AzbkSurface;
 static ID3D12Resource *azbk_delta_draw(ID3D12GraphicsCommandList *cl,ListState *s,unsigned long long resolve,const AzrpBindings *b,
                                        ID3D12Resource *dof,ID3D12Resource *src,AzbkSurface *out,AzbkSurface *cache){
-    if(!azrp_enabled||!azrp_ready()||!s||!cl||!b||!dof||!src||!out||out->image||(b->ps_srv_mask&7u)!=7u||
+    if(!AZBK_DELTA_GPU_PROVEN||!azrp_enabled||!azrp_ready()||!s||!cl||!b||!dof||!src||!out||out->image||(b->ps_srv_mask&7u)!=7u||
        s->num_rtv!=1||s->has_dsv||s->num_vp!=1||s->num_sc!=1||s->vp_jittered||
        s->vp[0].Width!=(float)azrp_profile.rw||s->vp[0].Height!=(float)azrp_profile.rh||s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||
        s->trace_predicated||s->trace_queries||s->trace_query_unknown||s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)return NULL;

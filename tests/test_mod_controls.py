@@ -24,12 +24,23 @@ class Controls(unittest.TestCase):
         self.assertIn("blur_history_compatible",bridge)
         self.assertIn("azslFinalWithBlur",bridge)
         self.assertIn("status_requested.exchange(false)",bridge)
+    def test_wrapup_safety_defaults(self):
+        policy=(ROOT/"src/fh2_bokeh_lineage_policy.h").read_text()
+        trace=(ROOT/"src/visible_trace.inl").read_text()
+        preview=(ROOT/"src/preview_capture.inl").read_text()
+        replay=(ROOT/"src/postfx_replay.inl").read_text()
+        bridge=(ROOT/"bridge/streamline_live.cpp").read_text()
+        self.assertIn("AZBK_DELTA_GPU_PROVEN = 0",policy)
+        self.assertIn("!AZBK_DELTA_GPU_PROVEN||!azvis_owned_cutscene_sr",trace)
+        self.assertIn("bokeh_alias=AZBK_DELTA_GPU_PROVEN&&",preview)
+        self.assertIn("if(!AZBK_DELTA_GPU_PROVEN||!azrp_enabled",replay)
+        self.assertIn("const bool retain=n==1&&keep[0]==L'1';",bridge)
     def test_old_ini_and_new_template(self):
         boot=(ROOT/"src/owned_play_bootstrap.inl").read_text()
         self.assertIn('L"FrameGeneration",1,ini',boot)
         self.assertIn('L"FH2_OWNED_FG_START"',boot)
         template=(ROOT/"release/azimuth_owned_play.ini").read_text()
-        for s in ("Enabled=0","FrameGeneration=0","Multiplier=2","MotionGapTrace=0","MotionBlurScale=1","KeyBlur=0"):
+        for s in ("Enabled=0","FrameGeneration=0","Multiplier=2","MotionGapTrace=0","MotionBlurScale=1","KeyBlur=0","CutsceneSR=0","AutoFG=0","SRJitter=0","SRReactiveTrace=0"):
             self.assertIn(s,template)
         controls=(ROOT/"release/azimuth_controls.ini").read_text()
         self.assertIn("ToggleBlur=None",controls)

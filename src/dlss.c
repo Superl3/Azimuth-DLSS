@@ -61,7 +61,7 @@ static AzSRStable sr_stable;
 static AzSRGuideOptions sr_guides={0,0,1,1,1,1};
 static int sr_guides_override;
 static uint64_t sr_last_evaluate_ms;
-static unsigned sr_guide_log_budget=8192;
+static unsigned sr_guide_log_budget=16;
 typedef int (*PfnNgxSetGuides)(const AzSRGuideOptions *);
 static PfnNgxSetGuides p_set_guides;
 static volatile LONG sr_play_disabled,sr_play_reset;
@@ -207,6 +207,9 @@ static void sr_read_config(void) {
     else if (!strcmp(b, "route")) sr_mode = AZSR_ROUTE;
     else if (strcmp(b, "dlaa")) log_msg("SR: unknown mode; retaining DLAA");
     if (sr_mode < AZSR_PROBE) return;
+    wchar_t nr_trace_budget[2]={0};
+    if(GetEnvironmentVariableW(L"FH2_NR_CHAIN_TRACE",nr_trace_budget,2)==1&&nr_trace_budget[0]==L'1')
+        sr_guide_log_budget=8192;
     n = GetEnvironmentVariableA("AZIMUTH_SR_OUTPUT", b, sizeof(b));
     if (!n || n >= sizeof(b) || sscanf(b, "%ux%u%c", &sr_output.w, &sr_output.h, &tail) != 2 ||
         sr_output.w < 320 || sr_output.h < 200 || sr_output.w > 7680 || sr_output.h > 4320) {

@@ -1,4 +1,4 @@
-Azimuth-DLSS 0.3.0-alpha.2 - FH2 800p development milestone
+Azimuth-DLSS 0.3.0-alpha.3 - consolidated FH2 development candidate
 
 Read INSTALL.md and CONFIGURATION.md. The default remains inherited DLAA.
 SR and FG are experimental, not a stable release. No real-game validation
@@ -19,6 +19,9 @@ New SR and owned-play profiles start disabled. Do not enable both.
 FG control does not force ON or recover freezes. Qualified profiles only.
 Exact 800p AutoFG is opt-in; default FG remains OFF.
 Prior local evidence is described in FH2_INTEGRATION_STATUS.md.
+This is a development checkpoint, not a public release. CutsceneSR and SRJitter
+are opt-in; recovered Bokeh delta is disabled pending GPU retirement proof.
+See RELEASE_CHECKLIST.md before qualifying a deployment.
 
 Primary log: azimuth_dlaa.log; FG: azimuth-play-logs\fg-live.log.
 Report exact commit, hardware/runtime, config, and redacted logs.

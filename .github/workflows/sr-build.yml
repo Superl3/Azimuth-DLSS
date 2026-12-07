@@ -72,6 +72,8 @@ jobs:
           ./build/warp-tests/test_metadata_lifetime_warp.exe
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_fh2_input_lineage_policy.c -o build/test_fh2_input_lineage_policy.exe
           ./build/test_fh2_input_lineage_policy.exe
+          zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_fh2_bokeh_lineage_policy.c -o build/test_fh2_bokeh_lineage_policy.exe
+          ./build/test_fh2_bokeh_lineage_policy.exe
           python tests/test_trace_analyzer.py
           python tests/test_capture_sr.py
           zig cc -target x86_64-windows-gnu -std=c11 -Wall -Wextra -Werror tests/test_debug_capture_policy.c -o build/test_debug_capture_policy.exe

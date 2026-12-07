@@ -3,6 +3,12 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Release hold: recovered source has no retired-fence ownership for the
+   eight rotating source copies, and unknown dispatch writes remain unproven.
+   Do not enable this path until both contracts are implemented and tested.
+   The exact recovered experiment is preserved in the recovery branch. */
+enum { AZBK_DELTA_GPU_PROVEN = 0 };
+
 /* CPU-recorded lineage for the FH2 cutscene bokeh DOF input of 479be24a.
    Proven from disassembly (writer-shader run):
      8be9a6a4 (fullscreen DrawInstanced 3,1,0,0): o0 = txSource(t0) sampled at

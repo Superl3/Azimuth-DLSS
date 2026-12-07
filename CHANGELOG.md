@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0-alpha.3 - consolidated development checkpoint (2026-12-07)
+
+- Integrate object-lifetime metadata, strict HDR Native UI tail proof, bounded motion discovery and capture requests.
+- Recover local cutscene window and DOF delta work, FG toggle/resource-retention policy, jitter-aware bridge ABI, NR and blend-pass evidence.
+- Keep Bokeh delta held until source-copy retirement and exact write lineage are proven; preserve the exact recovered code independently. Retention/jitter/cutscene settings are opt-in.
+- Correct versioned packaging and include recovered Bokeh policy test in CI.
+- Not a stable release: exact-candidate hardware tests, cutscene alternate MV, real HUD pixels, controlled performance and independent review remain open. See [wrap-up report](reports/parallel/ALPHA3-WRAPUP.md).
+
 ## 0.3.0-alpha.2 — FH2 800p SR / automatic FG development milestone (2026-12-05)
 
 Unreleased technical preview. Runtime source baseline: [dda72bb](https://github.com/Superl3/Azimuth-DLSS/commit/dda72bbabf918f86e7b198b8443ab10cf6002e1f); [Windows CI 47530303358](https://github.com/Superl3/Azimuth-DLSS/actions/runs/47530303358) PASS. The alpha.2 version update changes documentation and packaging metadata, not the runtime.

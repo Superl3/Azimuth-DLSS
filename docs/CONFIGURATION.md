@@ -142,13 +142,13 @@ height for startup validation. A missing or unsupported value uses native
 fallback. Set `UseAzimuthRenderHeight=0` to use the explicit DLSS dimensions or
 the existing auto profile.
 
-For an experimental 800p run at 3840¡¿1600, use ManagedFG,
+For an experimental 800p run at 3840Ã—1600, use ManagedFG,
 `FrameGeneration=0`, `AllowUnsupported720=0`, `ReplaceNativePostFX=0` and
-`[Quality] SRQuality=performance`. The expected scene is 1920¡¿800. When Azimuth
+`[Quality] SRQuality=performance`. The expected scene is 1920Ã—800. When Azimuth
 requests a different size, the proxy records the configured height, actual
 swapchain dimensions and available executable return addresses as RVAs in
 `azimuth_dlaa.log`. The existing geometry and NGX checks still decide whether
-to apply SR. For the verified Azimuth 1.0.4 build, the FH2 1920¡¿800 ¡æ 3840¡¿1600
+to apply SR. For the verified Azimuth 1.0.4 build, the FH2 1920Ã—800 â†’ 3840Ã—1600
 profile installs a process-local correction at the title-start resolution
 selector. It keeps 800 only when that selector returns 720 for a request of
 800. Check `OWNED AZIMUTH_HEIGHT_FIX installed=1` and the actual scene
@@ -214,3 +214,11 @@ In a separate FG-off diagnostic process launched for GPU capture using PIX/pixto
 - `[Quality] SRJitter=1` (default 0, restart required): sub-pixel viewport jitter on the
   scene pass for SR (Halton, motion vectors stay unjittered). Pair with `SRLodBias=-1.0`
   (allowed -2.5..0). Off = previous no-jitter baseline.
+
+### Recovered alpha.3 work (development only)
+
+- `[Play] CutsceneSR=1`: experimental extension of the managed SR window beyond qualified gameplay. Fresh same-frame inputs and existing output guards remain required; FG is still gameplay-gated. Default 0. The recovered Bokeh delta path is intentionally disabled in the consolidated candidate until copy ownership/retirement and write lineage are proven.
+- `[Quality] SRJitter=1`: opt-in, restart-only. The new Streamline ABI carries scene jitter into FG constants; missing new ABI preserves the legacy no-jitter contract. Exact hardware regression is pending.
+- `[Quality] SRReactiveTrace=1`: diagnostic blend-pass evidence, not a reactive-mask implementation. Default 0.
+- `[Play] NRChainTrace=1`: up to 8192 bounded CPU observations; off keeps the original small SR guide log budget. Neither vendor evaluation nor matching addresses prove NR-to-SR lineage. Disable for performance tests.
+- Environment `FH2_FG_RETAIN_OFF=1`: explicit opt-in to retain DLSS-G resources while off. Default off in the consolidated candidate pending resource/transition regression. This is not a guarantee of reduced hitching.
