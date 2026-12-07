@@ -42,6 +42,20 @@ struct Gate {
         ready={};active=false;transfer_recovery=true;
         return true;
     }
+    // A user FG on/off press is not a menu transition. If native Final has
+    // already been continuous and qualified, keep that run and only cut every
+    // existing packet so fresh packets must rebuild the SDK history (same
+    // semantics as miss_input). Anything else keeps the full requalification.
+    bool user_toggle(Id gen,Id t,Id serial){
+        if(!external_blocked&&!transition_pending&&frequency&&gen==generation&&recent(gen,t)&&
+           final.qualified(frames,ticks(span_ms))){
+            if(serial>cut)cut=serial;
+            ready={};active=false;transfer_recovery=true;
+            return true;
+        }
+        invalidate_transition(gen,serial);
+        return false;
+    }
     void invalidate_transition(Id gen,Id serial){
         // Startup and an ordinary GPU-ready miss keep the short policy.
         // Once a real FG history existed, explicit transition invalidation

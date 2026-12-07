@@ -30,7 +30,7 @@ void hooks_block_800_fg(void);
 void dlss_sr_play_miss(void);
 ID3D12Resource *hooks_preview_acquire_output(ID3D12GraphicsCommandList *cl,UINT w,UINT h);
 void hooks_preview_finish_output(ID3D12Resource *out);
-void hooks_nr_trace_begin(ID3D12GraphicsCommandList *wrapper,ID3D12GraphicsCommandList *native);
+void hooks_nr_trace_begin(ID3D12GraphicsCommandList *wrapper,ID3D12GraphicsCommandList *native, ID3D12Resource *color, ID3D12Resource *depth, ID3D12Resource *motion, ID3D12Resource *output, int fresh);
 void hooks_nr_trace_end(int ok);
 void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID3D12Resource *depth,ID3D12Resource *motion,ID3D12Resource *out,D3D12_RESOURCE_STATES read_state,int reset,int jitter_used,float jx,float jy,int fresh_mv);
 unsigned dlss_debug_ini_uint(const wchar_t *key,unsigned fallback);

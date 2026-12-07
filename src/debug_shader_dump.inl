@@ -88,7 +88,11 @@ static void debug_shader_dump_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc
     AztPso candidate;memset(&candidate,0,sizeof(candidate));
     if(!azsd_hash(&desc->PS,candidate.hash)||!azsd_hash(&desc->VS,candidate.vs_hash))return;
     char visible[8];DWORD n=GetEnvironmentVariableA("AZIMUTH_DEBUG_VISIBLE_SR",visible,sizeof(visible));
-    if(role==ROLE_NONE&&!azfg_known_candidate(&candidate)&&!(n==1&&visible[0]=='1'&&azsd_hud_candidate(&candidate)))return;
+    /* Diagnostic-only: cutscene writer of the 479be24a input observed in
+       writer-trace. Disassembly is for static resource reflection only. */
+    static const DWORD cutscene_writer[4]={0x8be9a6a4,0xd54e8504,0xaff9cd2a,0x08351917};
+    int writer=!memcmp(candidate.hash,cutscene_writer,16);
+    if(role==ROLE_NONE&&!writer&&!azfg_known_candidate(&candidate)&&!(n==1&&visible[0]=='1'&&azsd_hud_candidate(&candidate)))return;
     AcquireSRWLockExclusive(&azsd_lock);
     azsd_dump(&desc->PS,'p',candidate.hash);azsd_dump(&desc->VS,'v',candidate.vs_hash);
     ReleaseSRWLockExclusive(&azsd_lock);

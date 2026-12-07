@@ -71,12 +71,19 @@ typedef struct {
     ID3D12Resource *layers,*merged,*probe_final,*hdr_scene,*fg_hudless,*hud_overlay;
     ID3D12DescriptorHeap *rtv,*heap;
 } AzvisFrame;
+static int azvis_owned_cutscene_sr;
+static int azvis_sr_gate_locked(void){
+    /* Managed play can route a proven SR scene before FG gameplay approval. */
+    return azdbg.id==1||(azvis_owned_cutscene_sr&&azvis_owned_session&&azdbg.id==0&&!azdbg.active);
+}
 static int azvis_window_locked(void){
-    return azvis_enabled&&azsl_sr_geometry_ready()&&!InterlockedCompareExchange(&azvis_chain_changed,0,0)&&azdbg.id==1&&
+    return azvis_enabled&&azsl_sr_geometry_ready()&&!InterlockedCompareExchange(&azvis_chain_changed,0,0)&&azvis_sr_gate_locked()&&
         (dlss_sr_play_mode()?dlss_sr_play_available():
             (azvis_owned_session?dlss_owned_sr_active():GetTickCount64()-azdbg.started_ms<azvis_ms));
 }
 static void visible_init(void){
+    azvis_owned_cutscene_sr=azsl_d61_env(L"FH2_OWNED_CUTSCENE_SR");
+    if(azvis_owned_cutscene_sr)log_msg("SR CUTSCENE_GATE enabled=1 gameplayApprovalRequiredForFG=1");
     aznur_work_trace=azsl_d61_env(L"FH2_UI_TRACE");
     char b[8];DWORD n=GetEnvironmentVariableA("FH2_LEAN_HDR",b,sizeof(b));
     azvis_lean_hdr=n==1&&b[0]=='1';
@@ -466,6 +473,7 @@ static void azvis_fg_draw(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState 
 static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Resource *native,ID3D12Resource *target,unsigned long long resolve,int allow_probe){
     AcquireSRWLockShared(&azt_lock);
     int active=azvis_window_locked();
+    int fg_window=azdbg.id==1;
     ReleaseSRWLockShared(&azt_lock);
     if(!active){log_msg("VISIBLE SKIP resolve=%llu stage=final reason=trial_ended_or_chain_changed",resolve);return 0;}
     if(!v->enabled||!v->pre_ready||!v->composite_ready||v->list!=cl||v->recording!=s->trace_recording_id||
@@ -492,7 +500,7 @@ static int visible_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,ListStat
     if(!merge){log_msg("VISIBLE SKIP resolve=%llu stage=final reason=no_exact_sdr_pso",resolve);return 0;}
     v->merged=azvis_get_texture(cl,v->reuse?&v->reuse->merged:NULL,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(probe){v->probe_final=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);if(!v->probe_final)return 0;}
-    if(!probe&&((azvis_fg_probe&&allow_probe)||(azsl_live_available()&&azsl_fg_work_requested()&&azsl_wants_final&&azsl_wants_final(resolve))))
+    if(fg_window&&!probe&&((azvis_fg_probe&&allow_probe)||(azsl_live_available()&&azsl_fg_work_requested()&&azsl_wants_final&&azsl_wants_final(resolve))))
         v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=(probe?2u:1u)+(v->fg_hudless?1u:0u);
     if(!v->merged||!(v->rtv=azvis_get_rtv(v,&hd))){

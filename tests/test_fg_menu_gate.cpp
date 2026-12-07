@@ -305,6 +305,33 @@ int main(){
         auto sdk_failure=azowned::attempt_tag([]{return true;},[]{return true;},[&]{++sdk_calls;return false;});
         CHECK(sdk_failure==azowned::TagAttempt::sdk_rejected&&azowned::cancels_session(sdk_failure)&&sdk_calls==2);
     }
+    {
+        // User FG toggle: a qualified native Final run is kept; only fresh
+        // packets after the cut rebuild history (2 ready candidates).
+        Gate u;u.configure(10000,8,200,250,200);u.suspend(3,10);
+        Id now=10000;Id r=100,p=11;
+        for(unsigned i=0;i<12;++i,++r,++p,now+=300)CHECK(u.native_final(3,r,p,now,p,true));
+        CHECK(u.final.qualified(8,u.ticks(200)));
+        CHECK(u.user_toggle(3,now,p));
+        CHECK(u.cut>=p&&!u.active&&u.transfer_recovery&&u.final.count==12);
+        CHECK(!u.native_final(3,r,p,now,p,true));++r;++p;now+=300;   // p==cut: excluded, run continues
+        CHECK(u.native_final(3,r,p,now,p,true));
+        CHECK(!u.candidate(3,r-1,p-1,now,false,p));      // still excluded by the cut
+        ++r;++p;now+=300;CHECK(u.native_final(3,r,p,now,p,true));
+        CHECK(!u.candidate(3,r,p,now+1,false,p));          // first fresh candidate
+        ++r;++p;now+=300;CHECK(u.native_final(3,r,p,now,p,true));
+        CHECK(u.candidate(3,r,p,now+1,false,p));           // second: qualified
+        u.tagged();
+        // Not qualified yet / pending transition / external block: full requalification.
+        Gate v;v.configure(10000,8,200,250,200);v.suspend(3,10);
+        CHECK(v.native_final(3,100,11,10000,11,true));
+        CHECK(!v.user_toggle(3,10001,11)&&v.final.count==0);
+        Gate w;w.configure(10000,8,200,250,200);w.suspend(3,10);
+        for(unsigned i=0;i<12;++i)CHECK(w.native_final(3,100+i,11+i,10000+i*300,11+i,true));
+        w.ever_tagged=true;w.transition_pending=true;
+        CHECK(!w.user_toggle(3,10000+11*300+1,22)&&w.final.count==0);
+    }
+    std::puts("PASS user FG toggle keeps qualified native run, cuts old packets, falls back to full gate");
     std::puts("PASS owned camera recovery: reject before copy/SDK, fresh cutoff qualification, SDK failure stays cancelled");
     std::puts("PASS FH2 Play Alpha: multiplier/capability, continuous budget and diagnostic quota isolation");
     std::puts("PASS FH2 loading gate: post-transition span, long external inhibit, fresh cut and generation");

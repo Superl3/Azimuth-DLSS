@@ -115,6 +115,37 @@ static AztDesc *mt_table_slot(const ListState *s,int compute,const AzrbSchemaRow
     }
     return hits==1?result:NULL;
 }
+/* Cutscene bokeh: does the current dispatch bind the target as a UAV?
+   Caller holds azt_lock. 0 = no bound table UAV can be the target (root
+   UAVs are buffers by API), 1 = target bound, 2 = unknown (fail closed). */
+static int azbk_dispatch_uav(const ListState *s,uintptr_t target,const char **why){
+    *why="ok";
+    if(!s||s->trace_bindings_uncertain||!s->trace_bindings_known||!s->pso){*why="bindings";return 2;}
+    AztPso info;AztPso *p=azt_pso_get(s->pso,&info);
+    if(!p){*why="pso_untracked";return 2;}
+    if(!p->compute){*why="pso_not_compute";return 2;}
+    AztRoot *root=azt_bound_root(s,1);
+    AzrpRootEvidence schema={0};
+    if(!root||!p->root_id||p->root_id!=root->life->id||p->rs!=root->rs||
+       !azrp_schema_copy(root,&schema)||schema.overflow||schema.flags&0xc00u){*why="root";return 2;}
+    unsigned seen=0;
+    for(unsigned i=0;i<schema.rows;++i){
+        const AzrbSchemaRow *row=&schema.row[i];
+        if(row->type!=AZRB_UAV||row->kind!=AZRB_TABLE)continue;
+        if(row->count==UINT_MAX||row->count>64){*why="range_size";return 2;}
+        for(unsigned k=0;k<row->count;++k){
+            if(++seen>256){*why="slot_budget";return 2;}
+            uintptr_t cpu=0;uint64_t generation=0;
+            AztDesc *d=mt_table_slot(s,1,row,k,&cpu,&generation);
+            if(!d){*why="slot_unresolved";return 2;}
+            if(d->uav_kind==1)continue;
+            if(d->uav_kind!=2||!d->motion_uav){*why="slot_unclassified";return 2;}
+            if(!azt_life_live(d->motion_uav->life)){*why="slot_stale";return 2;}
+            if(d->motion_uav->resource==target){*why="target_bound";return 1;}
+        }
+    }
+    return 0;
+}
 static void mt_uav_candidates(const ListState *s,const AztPso *p,LONG64 shape,MtEvent *e){
     if(!s||!p||!shape||!s->mt_origin||s->trace_bindings_uncertain||!s->trace_bindings_known){++e->uav_unknown;return;}
     int compute=p->compute!=0;

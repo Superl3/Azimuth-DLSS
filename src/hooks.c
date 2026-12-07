@@ -350,6 +350,38 @@ static void azguide_build(const GameProfile *profile,const D3D12_GRAPHICS_PIPELI
     }
     if(out[0])ID3D12PipelineState_Release(out[0]);if(out[1])ID3D12PipelineState_Release(out[1]);
 }
+/* Reactive-mask groundwork (trace only, opt-in AZIMUTH_REACTIVE_TRACE=1):
+   remember blend/depth state per graphics PSO so scene-pass draws that blend
+   into the scene colour (particles, glass, decals) can be identified. */
+typedef struct{ID3D12PipelineState *pso;unsigned ps_hash;UINT src,dst,srca,dsta,op,opa;unsigned char blend,depth_enable,depth_write,mask;DXGI_FORMAT rt0;}AzBlendPSO;
+#define AZB_MAX 16384u
+static AzBlendPSO azb_tab[AZB_MAX];
+static SRWLOCK azb_lock=SRWLOCK_INIT;
+static volatile LONG azb_trace_state=-1;
+static int azb_trace_on(void){
+    LONG v=azb_trace_state;
+    if(v<0){
+        char b[4];v=GetEnvironmentVariableA("AZIMUTH_REACTIVE_TRACE",b,sizeof(b))==1&&b[0]=='1';
+        InterlockedExchange(&azb_trace_state,v);
+        if(v)log_msg("REACTIVE TRACE enabled (blend draws into the scene pass; no behaviour change)");
+    }
+    return (int)v;
+}
+static unsigned azb_slot(const void *p){size_t x=(size_t)p;x^=x>>17;x*=0x9E3779B1u;return (unsigned)(x>>3)&(AZB_MAX-1);}
+static void azb_note_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,ID3D12PipelineState *pso){
+    if(!azb_trace_on()||!desc||!pso||!desc->PS.pShaderBytecode||!desc->NumRenderTargets)return;
+    unsigned h=2166136261u;const unsigned char *b=(const unsigned char *)desc->PS.pShaderBytecode;
+    for(SIZE_T i=0;i<desc->PS.BytecodeLength;++i)h=(h^b[i])*16777619u;
+    AzBlendPSO e={0};const D3D12_RENDER_TARGET_BLEND_DESC *r=&desc->BlendState.RenderTarget[0];
+    e.pso=pso;e.ps_hash=h;e.blend=r->BlendEnable!=0;e.src=r->SrcBlend;e.dst=r->DestBlend;e.srca=r->SrcBlendAlpha;e.dsta=r->DestBlendAlpha;
+    e.op=r->BlendOp;e.opa=r->BlendOpAlpha;e.mask=r->RenderTargetWriteMask;
+    e.depth_enable=desc->DepthStencilState.DepthEnable!=0;e.depth_write=desc->DepthStencilState.DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ZERO;e.rt0=desc->RTVFormats[0];
+    AcquireSRWLockExclusive(&azb_lock);
+    unsigned i=azb_slot(pso);
+    for(unsigned n=0;n<64&&azb_tab[i].pso&&azb_tab[i].pso!=pso;++n)i=(i+1)&(AZB_MAX-1);
+    azb_tab[i]=e;
+    ReleaseSRWLockExclusive(&azb_lock);
+}
 /* Records the selected game's exact passes and builds its full-resolution MV variant. */
 static void consider_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12PipelineState *pso,unsigned origin) {
     if (!desc || !pso || !g_device) {
@@ -357,6 +389,7 @@ static void consider_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, ID3D12P
     }
 
     sr_trace_pso(desc,pso,origin);
+    azb_note_pso(desc,pso);
     postfx_replay_pso(desc,pso);
     visible_pso(desc,pso);
     int role = ROLE_NONE;
@@ -433,6 +466,15 @@ static HRESULT STDMETHODCALLTYPE hook_CreateGraphicsPipelineState(
 }
 
 static HRESULT(STDMETHODCALLTYPE *real_LoadGraphicsPipeline)(ID3D12PipelineLibrary *, LPCWSTR, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *, REFIID, void **);
+static HRESULT(STDMETHODCALLTYPE *real_LoadComputePipeline)(ID3D12PipelineLibrary *, LPCWSTR, const D3D12_COMPUTE_PIPELINE_STATE_DESC *, REFIID, void **);
+static void dbg_note_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC *d,void *obj,unsigned origin);
+static HRESULT STDMETHODCALLTYPE hook_LoadComputePipeline(ID3D12PipelineLibrary *lib, LPCWSTR name,
+                                                          const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+                                                          REFIID riid, void **out) {
+    HRESULT hr = real_LoadComputePipeline(lib, name, desc, riid, out);
+    if (SUCCEEDED(hr) && out && *out) dbg_note_compute(desc, *out, 2);
+    return hr;
+}
 static HRESULT(STDMETHODCALLTYPE *real_CreatePipelineLibrary)(ID3D12Device1 *, const void *, SIZE_T, REFIID, void **);
 
 static HRESULT STDMETHODCALLTYPE hook_LoadGraphicsPipeline(ID3D12PipelineLibrary *lib, LPCWSTR name,
@@ -451,6 +493,9 @@ static HRESULT STDMETHODCALLTYPE hook_CreatePipelineLibrary(ID3D12Device1 *dev, 
     if (SUCCEEDED(hr) && out && *out) {
         patch_slot(VT_SLOT(*out, ID3D12PipelineLibraryVtbl, LoadGraphicsPipeline), (void *)hook_LoadGraphicsPipeline,
                    (void **)&real_LoadGraphicsPipeline);
+        if (dlss_sr_debug_mode())
+            patch_slot(VT_SLOT(*out, ID3D12PipelineLibraryVtbl, LoadComputePipeline), (void *)hook_LoadComputePipeline,
+                       (void **)&real_LoadComputePipeline);
         static LONG logged;
         if (!InterlockedExchange(&logged, 1)) {
             log_msg("pipeline library hooked");
@@ -1130,7 +1175,7 @@ static void azsl_record_camera(ID3D12GraphicsCommandList *cl,ListState *s,UINT w
        !s||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
        s->trace_topology!=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST||cl->lpVtbl->GetType(cl)!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
     AcquireSRWLockExclusive(&azt_lock);
-    int active=azvis_window_locked()&&!azt_incomplete;
+    int active=azdbg.id==1&&azvis_window_locked()&&!azt_incomplete;
     uint64_t resolve=azt_frame+1;
     if(active&&!s->trace_recording_id)s->trace_recording_id=++azt_generation;
     uint64_t recording=s->trace_recording_id;
@@ -1624,6 +1669,39 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
 
 /* Resolve dispatch is exact-hash-specific inside the active game profile. */
 
+static volatile LONG azb_draws,azb_blend_draws,azb_logged;
+static volatile LONG azb_seen[64];
+static void azb_draw(const ListState *s,UINT count,UINT instances){
+    if(!azb_trace_on()||!s||!s->dsv_scene||!s->pso||!s->num_rtv)return;
+    AzBlendPSO e={0};
+    AcquireSRWLockShared(&azb_lock);
+    unsigned i=azb_slot(s->pso);
+    for(unsigned n=0;n<64&&azb_tab[i].pso&&azb_tab[i].pso!=s->pso;++n)i=(i+1)&(AZB_MAX-1);
+    if(azb_tab[i].pso==s->pso)e=azb_tab[i];
+    ReleaseSRWLockShared(&azb_lock);
+    InterlockedIncrement(&azb_draws);
+    if(!e.pso||!e.blend)return;
+    InterlockedIncrement(&azb_blend_draws);
+    LONG slot=-1;
+    for(LONG k=0;k<64;++k){
+        if(azb_seen[k]==(LONG)e.ps_hash){slot=k;break;}
+        if(!azb_seen[k]&&InterlockedCompareExchange(&azb_seen[k],(LONG)e.ps_hash,0)==0){slot=-2;break;}
+    }
+    if(slot==-2&&InterlockedIncrement(&azb_logged)<=64){
+        const ViewEntry *v=view_find(s->rtv[0].ptr);
+        log_msg("REACTIVE PSO ps=%08x blend src=%u dst=%u srcA=%u dstA=%u op=%u opA=%u mask=0x%x depthTest=%u depthWrite=%u rt0=%u view=%ux%u/%u vp=%.0fx%.0f verts=%u inst=%u",
+            e.ps_hash,e.src,e.dst,e.srca,e.dsta,e.op,e.opa,(unsigned)e.mask,(unsigned)e.depth_enable,(unsigned)e.depth_write,(unsigned)e.rt0,
+            v?(unsigned)v->width:0,v?(unsigned)v->height:0,v?(unsigned)v->format:0,
+            s->num_vp?(double)s->vp[0].Width:0.0,s->num_vp?(double)s->vp[0].Height:0.0,count,instances);
+    }
+}
+static void azb_frame(void){
+    if(!azb_trace_on())return;
+    static volatile LONG frames;
+    LONG f=InterlockedIncrement(&frames);
+    if(f%180==0)log_msg("REACTIVE FRAME frame=%ld sceneDraws=%ld blendDraws=%ld distinctBlendPSO=%ld",f,(long)InterlockedExchange(&azb_draws,0),(long)InterlockedExchange(&azb_blend_draws,0),(long)(azb_logged>64?64:azb_logged));
+}
+
 static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, UINT vc, UINT ic, UINT sv, UINT si) {
     ListState *s = state_for(cl);
     if(!s||s->list!=cl||!s->direct_recording){
@@ -1642,7 +1720,9 @@ static void STDMETHODCALLTYPE hook_DrawInstanced(ID3D12GraphicsCommandList *cl, 
     visible_count_work(cl,s,"DrawInstanced",NULL,NULL,vc,ic,sv,si);
     azui_draw(cl,s,vc,ic,0,sv,0,si);
     debug_trace_draw(cl,s,vc,role);
+    azb_draw(s,vc,ic);
     if (role == ROLE_RESOLVE && s) {
+        azb_frame();
         mt_boundary(cl,s);
         sr_trace_begin_resolve();
         BOOL scene_ok = note_scene_resources(s,cl);
@@ -1692,7 +1772,9 @@ static void STDMETHODCALLTYPE hook_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     visible_count_work(cl,s,"DrawIndexedInstanced",NULL,NULL,index_count,instance_count,start_index,(UINT)base_vertex);
     azui_draw(cl,s,index_count,instance_count,1,start_index,base_vertex,start_instance);
     debug_trace_draw(cl,s,index_count,role);
+    azb_draw(s,index_count,instance_count);
     if (role == ROLE_RESOLVE && s) {
+        azb_frame();
         mt_boundary(cl,s);
         sr_trace_begin_resolve();
         const GameProfile *profile = game_profile_active();

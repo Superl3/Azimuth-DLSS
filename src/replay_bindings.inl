@@ -44,6 +44,9 @@ typedef struct {
     D3D12_GPU_DESCRIPTOR_HANDLE down_table;
     uint64_t mask;
     D3D12_GPU_DESCRIPTOR_HANDLE tables[AZRB_TABLES];
+    /* Private-heap CPU slots of PS t0..t2 (bit i set when written). */
+    D3D12_CPU_DESCRIPTOR_HANDLE ps_srv_cpu[3];
+    unsigned ps_srv_mask;
 } AzrpBindings;
 static D3D12_CPU_DESCRIPTOR_HANDLE azrp_shadow_handle(unsigned slot) {
     D3D12_CPU_DESCRIPTOR_HANDLE h={azrp_shadow_base.ptr+(SIZE_T)(slot-1)*azrp_shadow_inc};return h;
@@ -412,6 +415,7 @@ static int azrp_prepare_bindings(ListState *s,ID3D12Resource *scene,uint64_t sce
             if(l->kind[q->root]==2)out->tables[q->root]=s->tables[q->root];
             else{
                 D3D12_CPU_DESCRIPTOR_HANDLE dst={cpu.ptr+(SIZE_T)(base[q->root]+q->offset)*azrp_shadow_inc};
+                if(i<3&&q->stage==AZRB_PS&&q->type==AZRB_SRV&&q->reg==i){out->ps_srv_cpu[i]=dst;out->ps_srv_mask|=1u<<i;}
                 if(i==0){
                     D3D12_SHADER_RESOURCE_VIEW_DESC view={0};view.Format=DXGI_FORMAT_R11G11B10_FLOAT;
                     view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;view.Texture2D.MipLevels=1;

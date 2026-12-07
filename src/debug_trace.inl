@@ -464,16 +464,23 @@ static void debug_trace_queue_hook(ID3D12CommandQueue *q,const D3D12_COMMAND_QUE
 static HRESULT (STDMETHODCALLTYPE *dbg_real_create_compute)(ID3D12Device *,const D3D12_COMPUTE_PIPELINE_STATE_DESC *,REFIID,void **);
 static HRESULT STDMETHODCALLTYPE dbg_create_compute(ID3D12Device *dev,const D3D12_COMPUTE_PIPELINE_STATE_DESC *d,REFIID riid,void **out) {
     HRESULT hr=dbg_real_create_compute(dev,d,riid,out);
-    if(SUCCEEDED(hr)&&d&&out&&*out){
+    if(SUCCEEDED(hr)&&out&&*out)dbg_note_compute(d,*out,1);
+    return hr;
+}
+/* origin 1 CreateComputePipelineState, 2 ID3D12PipelineLibrary::LoadComputePipeline */
+static volatile LONG dbg_compute_count[3];
+static void dbg_note_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC *d,void *obj,unsigned origin){
+    if(d&&obj&&origin<3){
         ID3D12PipelineState *pso=NULL;
-        if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out,&IID_ID3D12PipelineState,(void **)&pso))){
+        LONG n=InterlockedIncrement(&dbg_compute_count[origin]);
+        if(n==1||n%1000==0)log_msg("SR COMPUTE_PSO_TRACKED origin=%u count=%ld",origin,(long)n);
+        if(SUCCEEDED(IUnknown_QueryInterface((IUnknown *)obj,&IID_ID3D12PipelineState,(void **)&pso))){
             AztPso v;memset(&v,0,sizeof(v));v.pso=pso;v.rs=d->pRootSignature;v.compute=1;
             if(d->CS.pShaderBytecode&&d->CS.BytecodeLength>=20&&!memcmp(d->CS.pShaderBytecode,"DXBC",4))memcpy(v.hash,(const BYTE *)d->CS.pShaderBytecode+4,16);
             AcquireSRWLockExclusive(&azt_lock);azt_pso_store(&v);ReleaseSRWLockExclusive(&azt_lock);
             ID3D12PipelineState_Release(pso);
         }
     }
-    return hr;
 }
 static void debug_trace_device_hook(ID3D12Device *dev) {
     if(dlss_sr_debug_mode())patch_slot(VT_SLOT(dev,ID3D12DeviceVtbl,CreateComputePipelineState),(void *)dbg_create_compute,(void **)&dbg_real_create_compute);

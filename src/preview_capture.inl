@@ -57,10 +57,13 @@ typedef struct {
     int loss_decision,loss_draw,loss_producer,loss_batch,loss_bindings,loss_replay;
     unsigned loss_copy_flags,loss_copy_slots;
     uint64_t recovery_from,recovery_target_lifetime;
+    AzbkSurface bokeh; /* cutscene bokeh delta, retired with the group */
     AzvisFrame visible;
 } AzpvGroup;
 static SRWLOCK azpv_lock=SRWLOCK_INIT;
 static AzpvGroup azpv_groups[AZPV_TOTAL];
+static AzbkSurface azbk_cache[AZPV_TOTAL];
+static volatile LONG azbk_accept_rows,azbk_state_reject_rows,azbk_fail_rows;
 static AzpvBatch azpv_batches[AZPV_BATCHES];
 static unsigned azpv_count,azpv_batch_count;
 static UINT64 azpv_bytes;
@@ -81,6 +84,9 @@ static SRWLOCK azpv_gap_lock=SRWLOCK_INIT;
 static AzpvGapStamp azpv_gap_stamps[16];
 static void preview_gap_note(uint64_t resolve,unsigned long epoch,uint64_t recording,const char *stage,int producer){
     if(!azpv_gap_trace)return;
+    if(!producer&&strcmp(stage,"evaluated")&&strcmp(stage,"snapshot_recorded"))
+        log_msg("SR PREVIEW_DECISION resolve=%llu recording=%llu epoch=%lu reason=%s qpc=%lld",
+            (unsigned long long)resolve,(unsigned long long)recording,epoch,stage,azvis_qpc());
     AcquireSRWLockExclusive(&azpv_gap_lock);
     AzpvGapStamp *stamp=&azpv_gap_stamps[resolve%ARRAYSIZE(azpv_gap_stamps)];
     if(stamp->resolve!=resolve||stamp->epoch!=epoch)*stamp=(AzpvGapStamp){.resolve=resolve,.epoch=epoch};
@@ -429,6 +435,14 @@ static void preview_reap_live(unsigned long long retire_before){
             if(cache_ok&&azpv_snapshot_reuse_enabled()&&!azpv_snapshot_cache[g])azpv_snapshot_cache[g]=p->sr_snapshot;
             else ID3D12Resource_Release(p->sr_snapshot);
         }
+        /* Bokeh surface ends in PSR; recycle only after all fences. */
+        if(p->bokeh.image&&p->bokeh.rtv&&cache_ok&&!azbk_cache[g].image&&!azbk_cache[g].rtv){
+            azbk_cache[g].image=p->bokeh.image;azbk_cache[g].rtv=p->bokeh.rtv;p->bokeh.image=NULL;p->bokeh.rtv=NULL;
+        }
+        if(p->bokeh.srv&&cache_ok&&!azbk_cache[g].srv){azbk_cache[g].srv=p->bokeh.srv;p->bokeh.srv=NULL;}
+        if(p->bokeh.image)ID3D12Resource_Release(p->bokeh.image);
+        if(p->bokeh.rtv)ID3D12DescriptorHeap_Release(p->bokeh.rtv);
+        if(p->bokeh.srv)ID3D12DescriptorHeap_Release(p->bokeh.srv);
         if(cache_ok&&azpv_pool_enabled&&p->visible.routed)visible_cache_retired(&p->visible,&azpv_visible_cache[g]);
         visible_release(&p->visible);
         memset(p,0,sizeof(*p));
@@ -513,6 +527,7 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     }
     int wanted=!dlss_sr_play_mode()&&azdbg.active&&azdbg.id==1&&azdbg.observed<azpv_capture_group_limit();
     int live=azvis_window_locked()&&(!azvis_hdr||azvis_hdr_live||wanted);
+    int fg_window=azdbg.id==1;
     unsigned long long resolve=azt_frame+1;
     unsigned long sr_epoch=dlss_owned_sr_epoch();
     uint64_t scene_id=0,depth_id=0,motion_id=0,out_id=0;
@@ -529,11 +544,19 @@ void hooks_preview_record(ID3D12GraphicsCommandList *cl,ID3D12Resource *color,ID
     if(s&&!s->trace_recording_id)s->trace_recording_id=++azt_generation;
     unsigned long long recording=s?s->trace_recording_id:0;
     ReleaseSRWLockExclusive(&azt_lock);
-    if(!wanted&&!live){preview_gap_note(resolve,sr_epoch,recording,"window_closed",0);return;}
+    if(!wanted&&!live){
+        if(azpv_gap_trace)log_msg("SR PREVIEW_WINDOW resolve=%llu recording=%llu enabled=%d geometryReady=%d chainChanged=%ld captureId=%d playMode=%d playAvailable=%d owned=%d srActive=%d hdr=%d hdrLive=%d wanted=%d qpc=%lld",
+            resolve,recording,azvis_enabled,azsl_sr_geometry_ready(),(long)InterlockedCompareExchange(&azvis_chain_changed,0,0),
+            azdbg.id,dlss_sr_play_mode(),dlss_sr_play_available(),azvis_owned_session,dlss_owned_sr_active(),
+            azvis_hdr,azvis_hdr_live,wanted,azvis_qpc());
+        preview_gap_note(resolve,sr_epoch,recording,"window_closed",0);
+        return;
+    }
     preview_gap_note(resolve,sr_epoch,recording,"evaluated",0);
-    if(live&&azsl_live_available()&&azsl_fg_work_requested()&&azsl_core&&recording){
+    if(live&&fg_window&&azsl_live_available()&&azsl_fg_work_requested()&&azsl_core&&recording){
         AzftEntry *sdk=azft_begin(AZFT_SDK_CORE,motion,cl,NULL,0,recording,resolve,(uintptr_t)depth);
-        azsl_core(cl,depth,motion,(unsigned)read_state,resolve,recording,(uint64_t)mv_seq,reset,fresh_mv,jitter_used);
+        if(azsl_core_j)azsl_core_j(cl,depth,motion,(unsigned)read_state,resolve,recording,(uint64_t)mv_seq,reset,fresh_mv,jitter_used,jx,jy);
+        else azsl_core(cl,depth,motion,(unsigned)read_state,resolve,recording,(uint64_t)mv_seq,reset,fresh_mv,jitter_used);
         azft_end(sdk,S_OK);
     }
     AcquireSRWLockExclusive(&azpv_lock);
@@ -786,16 +809,24 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
     uintptr_t identity=0;DWORD hash=0;unsigned long long resolve=0,generation=0,input_id=0,target_id=0;
     unsigned missing=0,found=0;int known=0,recording_match=0,state_value=-1,observe_fg_final=0,small_aux=0;
     uint64_t copy_root_id=0;uintptr_t copy_root=0;int target_in_lineage=0;
+    int bokeh_ok=0;uintptr_t bokeh_source=0,bokeh_copy=0;uint64_t bokeh_source_id=0;
     unsigned copy_flags=0,copy_slots=0;
     UINT nr=s->num_rtv,nv=s->num_vp,ns=s->num_sc;
     /* Failure bits are diagnostic; no weaker resource-state inference. */
     AcquireSRWLockExclusive(&azt_lock);
-    if(azpv_auto_test&&!azdbg.id){preview_auto_observe_locked(cl,s,start_zero);ReleaseSRWLockExclusive(&azt_lock);if(native_pending)real_DrawInstanced(cl,3,1,0,0);return;}
+    if(azpv_auto_test&&!azdbg.id){
+        preview_auto_observe_locked(cl,s,start_zero);
+        if(!azvis_window_locked()){
+            ReleaseSRWLockExclusive(&azt_lock);
+            if(native_pending)real_DrawInstanced(cl,3,1,0,0);
+            return;
+        }
+    }
     if((azdbg.active&&azdbg.id==1&&azdbg.observed<=AZPV_GROUPS)||azvis_window_locked()){
         AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
         if(p&&azfg_known_candidate(p)){
             hash=p->hash[0];resolve=azt_frame;generation=azt_generation;
-            observe_fg_final=hash==(azvis_hdr?0x577d52ef:0xa93721c4)&&
+            observe_fg_final=azdbg.id==1&&hash==(azvis_hdr?0x577d52ef:0xa93721c4)&&
                 azsl_d61_final_write&&azsl_observe_final&&azsl_live_available()&&azsl_fg_work_requested();
             AztRoot *r=azt_bound_root(s,0);
             AztDesc *t=nr==1?azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0):NULL;
@@ -838,6 +869,28 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                         }
                     }
                 }
+            if(hash==0x479be24a&&azvis_owned_cutscene_sr&&input&&input_id&&azbk_same(&azbk,(uintptr_t)cl,s->trace_recording_id)&&
+               azbk.resolve==resolve&&(uintptr_t)input==azbk.target&&input_id==azbk.target_id){
+                /* Both native inputs of the delta must be readable now, in
+                   this recording, with the exact lifetimes recorded. */
+                const D3D12_RESOURCE_STATES writes=D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_UNORDERED_ACCESS|
+                    D3D12_RESOURCE_STATE_COPY_DEST|D3D12_RESOURCE_STATE_RESOLVE_DEST|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_STREAM_OUT;
+                AztState *ts=azt_state(input,0);
+                int t_ok=ts&&ts->known&&ts->list==cl&&ts->recording==s->trace_recording_id&&azt_life_live(ts->life)&&ts->life->identity==azbk.target_id&&
+                    (ts->state&D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)&&!(ts->state&writes);
+                int s_ok=azbk.copy!=0; /* source copied at the extraction draw */
+                bokeh_ok=t_ok&&s_ok&&!azt_incomplete;
+                if(bokeh_ok){bokeh_source=azbk.source;bokeh_source_id=azbk.source_id;bokeh_copy=azbk.copy;}
+                else{LONG row=InterlockedIncrement(&azbk_state_reject_rows);
+                    if(row<=16||row%600==0)log_msg("SR BOKEH_ALIAS_REJECT row=%ld resolve=%llu recording=%llu reason=state targetOk=%d sourceOk=%d targetState=0x%x sourceState=0x%x targetRec=%llu sourceRec=%llu sprites=%u",
+                        (long)row,resolve,s->trace_recording_id,t_ok,s_ok,ts?(unsigned)ts->state:0u,0u,
+                        ts?(unsigned long long)ts->recording:0ULL,0ULL,azbk.sprites);}
+            }else if(hash==0x479be24a&&azvis_owned_cutscene_sr&&input&&azbk.list==(uintptr_t)cl&&(uintptr_t)input==azbk.target){
+                static volatile LONG skip_rows;LONG row=InterlockedIncrement(&skip_rows);
+                if(row<=16||row%600==0)log_msg("SR BOKEH_ALIAS_SKIP row=%ld resolve=%llu recording=%llu valid=%u reason=%s lineageResolve=%llu lineageRecording=%llu inputId=%llu targetId=%llu",
+                    (long)row,resolve,s->trace_recording_id,azbk.valid,azbk.reason?azbk.reason:"none",(unsigned long long)azbk.resolve,
+                    (unsigned long long)azbk.recording,input_id,(unsigned long long)azbk.target_id);
+            }
             if(hash==0x479be24a&&azc_scene_enabled){
                 copy_flags=(azc_scene.active?1u:0u)|(azc_scene.poisoned?2u:0u)|
                     (azt_pending.unmodified?4u:0u)|(azc_scene.list==(uintptr_t)cl&&azc_scene.recording==s->trace_recording_id?8u:0u)|
@@ -882,14 +935,22 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
         uint64_t expected_id=bit==1?g->scene_id:bit==2?g->postfx_id:g->composite_id;
         int copy_alias=bit==1&&copy_root==expected&&copy_root_id&&copy_root_id==expected_id&&!target_in_lineage&&
             g->core_batch&&g->core_batch->list==cl&&g->core_batch->recording==s->trace_recording_id;
+        int bokeh_alias=bit==1&&bokeh_ok&&!copy_alias&&!target_in_lineage&&(uintptr_t)input!=expected&&
+            bokeh_source==expected&&bokeh_source_id==expected_id;
         int chain=identity&&target_id&&expected&&expected_id&&found==1&&input_id&&
-            (((uintptr_t)input==expected&&input_id==expected_id)||copy_alias);
+            (((uintptr_t)input==expected&&input_id==expected_id)||copy_alias||bokeh_alias);
+        if(bokeh_alias){LONG row=InterlockedIncrement(&azbk_accept_rows);
+            if(row<=8||row%300==0)log_msg("SR BOKEH_ALIAS_ACCEPT row=%ld resolve=%llu recording=%llu input=%p inputId=%llu scene=%p sceneId=%llu chain=%d qpc=%lld",
+                (long)row,resolve,s->trace_recording_id,(void *)input,input_id,(void *)expected,(unsigned long long)expected_id,chain,azvis_qpc());}
         int final_mode=bit!=4||!g->visible.enabled||hash==(azvis_hdr?0x577d52ef:0xa93721c4);
         int disjoint=identity&&target_id&&!target_in_lineage&&identity!=(uintptr_t)g->scene&&identity!=g->postfx&&
             identity!=g->composite&&identity!=g->hdr_copy&&identity!=(uintptr_t)g->sr_snapshot;
         unsigned seen_before=g->postfx_seen;
         int decision=azpv_claim_postfx(&g->postfx_seen,bit,chain,final_mode,disjoint);
         int claimed=decision==1;
+        if(azc_scene_enabled&&azvis_owned_cutscene_sr&&hash==0x479be24a&&g&&expected&&input&&
+           (uintptr_t)input!=expected&&!copy_alias&&!bokeh_alias)
+            azc_postfx_watch_input(input,input_id,resolve);
         if(claimed&&copy_alias){static unsigned copy_rows;if(copy_rows<32u){++copy_rows;log_msg("SR SCENE_COPY_ACCEPT resolve=%llu recording=%llu sceneId=%llu inputId=%llu recordedOnly=1",resolve,s->trace_recording_id,(unsigned long long)expected_id,input_id);}}
         if(bit==1){
             ++g->loss_candidates;
@@ -947,7 +1008,21 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                 /* Independent preflight runs even when the producer or
                    draw gate prevents any replay work. */
                 g->loss_draw=draw_ready;g->loss_producer=producer_ready;g->loss_batch=batch!=NULL;
-                g->loss_bindings=azrp_prepare_bindings(s,copy_alias?input:g->scene,copy_alias?input_id:g->scene_id,copy_alias?g->scene_id:0,g->sr_snapshot,&bindings,resolve,producer_ready,draw_ready&&batch!=NULL,capture,g->visible.reuse?&g->visible.reuse->sr.srv:NULL,native_pending==2&&chain&&!missing&&target&&g->visible.enabled);
+                ID3D12Resource *t0_image=g->sr_snapshot;
+                if(bokeh_alias){
+                    /* Fail closed: without a recorded delta there is no SR t0. */
+                    t0_image=NULL;
+                    AzrpBindings delta;
+                    if(draw_ready&&producer_ready&&batch&&
+                       azrp_prepare_bindings(s,input,input_id,0,g->sr_snapshot,&delta,resolve,producer_ready,1,0,&azbk_cache[i].srv,0)){
+                        t0_image=azbk_delta_draw(cl,s,resolve,&delta,input,(ID3D12Resource *)bokeh_copy,&g->bokeh,&azbk_cache[i]);
+                        if(!t0_image)ID3D12DescriptorHeap_Release(delta.heap);
+                    }
+                    if(!t0_image&&draw_ready&&producer_ready&&batch){LONG row=InterlockedIncrement(&azbk_fail_rows);
+                        if(row<=16||row%600==0)log_msg("SR BOKEH_DELTA_SKIP row=%ld resolve=%llu reason=bindings_or_draw",(long)row,resolve);}
+                }
+                g->loss_bindings=(bokeh_alias&&!t0_image)?0:
+                    azrp_prepare_bindings(s,(copy_alias||bokeh_alias)?input:g->scene,(copy_alias||bokeh_alias)?input_id:g->scene_id,copy_alias?g->scene_id:0,t0_image,&bindings,resolve,producer_ready,draw_ready&&batch!=NULL,capture,g->visible.reuse?&g->visible.reuse->sr.srv:NULL,native_pending==2&&chain&&!missing&&target&&g->visible.enabled);
                 if(g->loss_bindings){
                     int timed=preview_timing_begin(batch,1);
                     ID3D12Resource *image=postfx_replay_draw(cl,s,resolve,&bindings,g->visible.enabled?&g->visible.sr_surface:NULL,g->visible.reuse?&g->visible.reuse->sr:NULL);

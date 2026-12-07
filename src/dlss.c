@@ -61,7 +61,7 @@ static AzSRStable sr_stable;
 static AzSRGuideOptions sr_guides={0,0,1,1,1,1};
 static int sr_guides_override;
 static uint64_t sr_last_evaluate_ms;
-static unsigned sr_guide_log_budget=16;
+static unsigned sr_guide_log_budget=8192;
 typedef int (*PfnNgxSetGuides)(const AzSRGuideOptions *);
 static PfnNgxSetGuides p_set_guides;
 static volatile LONG sr_play_disabled,sr_play_reset;
@@ -239,10 +239,14 @@ static void sr_read_config(void) {
         n=GetEnvironmentVariableA("AZIMUTH_DEBUG_PREVIEW_JITTER",b,sizeof(b));
         sr_preview_jitter=n==1&&b[0]=='1';
         log_msg("PREVIEW TEMPORAL viewportJitter=%d (experimental; original displayed scene may be jittered)",sr_preview_jitter);
-        wchar_t owned[2],session[2];
-        sr_owned_runtime=!sr_play&&!sr_preview_jitter&&
-            GetEnvironmentVariableW(L"FH2_OWNED_PLAY",owned,2)==1&&owned[0]==L'1'&&
+        wchar_t owned[2],session[2],jit[2];
+        const int owned_env=GetEnvironmentVariableW(L"FH2_OWNED_PLAY",owned,2)==1&&owned[0]==L'1'&&
             GetEnvironmentVariableW(L"FH2_OWNED_SESSION",session,2)==1&&session[0]==L'1';
+        /* Owned-play opt-in jitter ([Quality] SRJitter=1). The debug-only env
+           still keeps the owned runtime off, as before. */
+        const int owned_jitter=owned_env&&!sr_play&&GetEnvironmentVariableW(L"FH2_OWNED_SR_JITTER",jit,2)==1&&jit[0]==L'1';
+        if(owned_jitter){sr_preview_jitter=1;log_msg("OWNED SR_JITTER enabled=1 viewport=scene mvJittered=0");}
+        sr_owned_runtime=!sr_play&&(!sr_preview_jitter||owned_jitter)&&owned_env;
         wchar_t flag[2];
         sr_owned_dynamic=sr_owned_runtime&&GetEnvironmentVariableW(L"FH2_OWNED_SR_ONLY",flag,2)==1&&flag[0]==L'1';
         sr_allow_720=sr_owned_dynamic&&GetEnvironmentVariableW(L"FH2_ALLOW_UNSUPPORTED_720",flag,2)==1&&flag[0]==L'1';
@@ -631,7 +635,7 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
         int reset=need_reset!=0;
         int sampled=sr_guide_log_budget||reset;
         LARGE_INTEGER sr_enter={0},sr_exit={0};if(sampled)QueryPerformanceCounter(&sr_enter);
-        if(sampled)hooks_nr_trace_begin(cl,ngx_list);
+        if(sampled)hooks_nr_trace_begin(cl,ngx_list,color,depth,motion,eval_out,fresh_mv);
         ok = p_evaluate_sr(ngx_list,color,depth,motion,eval_out,w,h,ow,oh,(int)sr_quality,
                           jitter_used ? jx : 0.0f,jitter_used ? jy : 0.0f,sx,sy,reset,&r);
         if(sampled)hooks_nr_trace_end(ok);

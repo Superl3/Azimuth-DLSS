@@ -210,3 +210,7 @@ Set `MotionGapTrace=1`, `SRGapTrace=1` and `MotionGapCapture=1` in the owned-pla
 #### PIX alternative for the same motion-gap request
 
 In a separate FG-off diagnostic process launched for GPU capture using PIX/pixtool, set MotionGapCapture=1 with MotionGapTrace=1 and SRGapTrace=1, and set FH2_MOTION_PIX_CAPTURE_DIR to an existing local evidence directory before launch. If RenderDoc is not loaded, the already-loaded PIX capturer can queue one Present-to-Present frame via its CaptureNextFrame export (PIXGpuCaptureNextFrames wrapper). No DLL is injected or loaded by Azimuth-DLSS. The returned HRESULT, requested Resolve and QPC are diagnostic only; confirm the actual .wpix file and frame contents. Do not run both capture tools together. See https://learn.microsoft.com/en-us/windows/pix/get-started/programmatic-capture . If startup or capture fails, keep ordinary runtime settings and record the failure rather than removing existing addons or relaxing guards.
+
+- `[Quality] SRJitter=1` (default 0, restart required): sub-pixel viewport jitter on the
+  scene pass for SR (Halton, motion vectors stay unjittered). Pair with `SRLodBias=-1.0`
+  (allowed -2.5..0). Off = previous no-jitter baseline.

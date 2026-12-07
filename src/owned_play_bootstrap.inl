@@ -75,6 +75,9 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     UINT root_restore=GetPrivateProfileIntW(L"Quality",L"RootArgumentRestore",0,ini);
     UINT area_down=GetPrivateProfileIntW(L"Quality",L"PostFXAreaDownsample",0,ini);
     UINT shader_disasm=GetPrivateProfileIntW(L"Play",L"ShaderDisasm",0,ini);
+    /* Diagnostic opt-in for the managed cutscene SR route; 0 leaves an
+       externally set FH2_OWNED_CUTSCENE_SR untouched. FG gating is unchanged. */
+    UINT cutscene_sr=GetPrivateProfileIntW(L"Play",L"CutsceneSR",0,ini);
     UINT blur_exact_off=GetPrivateProfileIntW(L"Quality",L"MotionBlurExactOff",0,ini);
     AzOwnedResolution resolution={0};
     int fh2_title=!lstrcmpiW(launcher_title,L"1a96545b");
@@ -205,6 +208,7 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     if(native_ui)log_msg("UI NATIVE_CONFIG requested=%u enabled=%d suffixOnly=1 legacyFallback=1",native_ui,ui_allowed);
     SetEnvironmentVariableW(L"FH2_POSTFX_AREA_DOWNSAMPLE",area_down?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_SHADER_DISASM",shader_disasm?L"1":L"0");
+    if(cutscene_sr==1)SetEnvironmentVariableW(L"FH2_OWNED_CUTSCENE_SR",L"1");
     log_msg("SR PERF_OPTIONS profile=%u pool=%u directSR=%u leanFG=%u hudPrecompute=%u replaceFinal=%u replacePostFX=%u",perf,pool,direct_sr,lean_fg,hud,final,postfx);
     InterlockedExchange(&azperf_compact_log,!transition_trace&&!motion_trace&&!lock_trace);
     log_msg("SR PERF_CONFIG leanHDR=%u compactLog=%d motionTrace=%u",lean_hdr,!transition_trace&&!motion_trace&&!lock_trace,motion_trace);
@@ -238,7 +242,13 @@ static BOOL CALLBACK owned_bootstrap(PINIT_ONCE once,PVOID parameter,PVOID *cont
     SetEnvironmentVariableW(L"FH2_POSTFX_BLUR_SCALE",blur);
     SetEnvironmentVariableW(L"FH2_POSTFX_BLUR_EXACT_OFF",blur_exact_off?L"1":L"0");
     log_msg("OWNED BLUR_CONFIG requested=%ls startupOnly=1",blur);
-    log_msg("OWNED QUALITY_CONFIG preset=%ls lodBias=%ls jitter=0 startupOnly=1",preset,lod);
+    /* Opt-in (default 0): sub-pixel viewport jitter on the scene pass so SR can
+       resolve sub-pixel detail. Motion vectors stay unjittered (mvJittered=0). */
+    const UINT sr_jitter=GetPrivateProfileIntW(L"Quality",L"SRJitter",0,ini)==1;
+    SetEnvironmentVariableW(L"FH2_OWNED_SR_JITTER",sr_jitter?L"1":L"0");
+    log_msg("OWNED QUALITY_CONFIG preset=%ls lodBias=%ls jitter=%u startupOnly=1",preset,lod,sr_jitter);
+    /* Diagnostic only (default 0): log blend draws in the scene pass for the reactive-mask study. */
+    SetEnvironmentVariableW(L"AZIMUTH_REACTIVE_TRACE",GetPrivateProfileIntW(L"Quality",L"SRReactiveTrace",0,ini)==1?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_SR_HUD",L"delta");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_VISIBLE_HDR",hdr?L"1":L"0");
     SetEnvironmentVariableW(L"AZIMUTH_DEBUG_HDR_LIVE",hdr?L"1":L"0");

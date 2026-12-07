@@ -261,6 +261,7 @@ struct Packet {
     uint64_t id=0,resolve=0,seq=0,gen=0;
     bool reset=false,bad=false,presented=false,tagged=false,quarantined=false,probe_only=false;
     bool guide_initialized=false,core_initialized=false,hud_initialized=false,d13_pinned=false;
+    float jitter_x=0,jitter_y=0; // SR viewport jitter (pixels) of the scene that produced this packet
     bool owned_color_initialized=false;
     uint64_t owned_source=0;
     unsigned blur_permille=1000;
@@ -287,10 +288,11 @@ void d13_submitted(uint64_t record_id,uint64_t submit,ID3D12CommandQueue *q,cons
 Packet *find_packet(uint64_t id){
     if(!id)return nullptr;for(auto &p:ring)if(p.id==id)return &p;return nullptr;
 }
-void off(const char *reason){
+void off(const char *reason,bool keep_gate=false){
     // A true active history failure starts a new epoch. A producer-side
     // invalidation has already set the cutoff; do not move it again here.
-    if(armed&&menu_gate_enabled&&menu_gate.active)menu_suspend(reason);
+    // keep_gate: the caller (user toggle) applies its own gate policy.
+    if(!keep_gate&&armed&&menu_gate_enabled&&menu_gate.active)menu_suspend(reason);
     if(armed&&set_options){options.mode=sl::DLSSGMode::eOff;
         lock_event("sdk_off","enter");
         auto r=set_options(sl::ViewportHandle(0),options);
@@ -310,7 +312,7 @@ bool packet_stages_safe(Packet &p){
 }
 void reset_metadata(Packet &p){
     p.id=p.resolve=p.seq=p.gen=0;p.reset=p.bad=p.presented=p.tagged=p.quarantined=p.probe_only=false;
-    p.owned_source=0;p.blur_permille=1000;
+    p.owned_source=0;p.blur_permille=1000;p.jitter_x=p.jitter_y=0;
     p.owned_output={};p.final_source.Reset();
     p.camera={};p.core={};p.final={};p.consumption={};p.token=nullptr;
 }
@@ -923,8 +925,13 @@ void apply_runtime_request(){
     const unsigned next=azruntime::multiplier(old_multiplier,owned_max_generated,known,steps);
     // Do not change swapchain generation or bypass permanent SDK failures.
     // Off first, cut all existing packets, retain every fence/SDK reference.
-    off("user_runtime_change");
-    menu_suspend("user_runtime_change",true);
+    off("user_runtime_change",true);
+    if(menu_gate_enabled){
+        aux_final.clear(generation);
+        const bool soft=menu_gate.user_toggle(generation,qpc(),serial);
+        log("FG MENU_GATE_SUSPEND reason=user_runtime_change soft=%d generation=%llu cutPacket=%llu transitionPending=%d spanRequiredMs=%u qpc=%lld",
+            soft,generation,menu_gate.cut,menu_gate.transition_pending,menu_gate.required_span_ms(),qpc());
+    }
     for(auto &p:ring)if(p.id&&!p.tagged)p.bad=true;
     discard_deferred_pending();
     d9_window(false);
@@ -1339,6 +1346,15 @@ AZEXPORT HRESULT __cdecl azslCreateManagedHdrChain(IDXGIFactory2 *factory,IUnkno
     options.colorBufferFormat=options.hudLessBufferFormat=DXGI_FORMAT_R10G10B10A2_UNORM;
     options.depthBufferFormat=DXGI_FORMAT_R32_FLOAT;options.mvecBufferFormat=DXGI_FORMAT_R16G16_FLOAT;
     options.queueParallelismMode=sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+    // PREPARE/ACTIVE split: keep DLSS-G resources allocated while mode==eOff so
+    // a user/gate re-enable does not re-initialise them (≈190 ms hitch).
+    // Opt-out: FH2_FG_RETAIN_OFF=0.
+    {
+        wchar_t keep[2]{};const DWORD n=GetEnvironmentVariableW(L"FH2_FG_RETAIN_OFF",keep,2);
+        const bool retain=!(n==1&&keep[0]==L'0');
+        if(retain)options.flags=options.flags|sl::DLSSGFlags::eRetainResourcesWhenOff;
+        log("FG RETAIN_RESOURCES_WHEN_OFF enabled=%d",retain);
+    }
     if(set_options(sl::ViewportHandle(0),options)!=sl::Result::eOk)return E_ABORT;
     sl::ReflexOptions reflex;reflex.mode=sl::ReflexMode::eLowLatency;
     if(reflex_options(reflex)!=sl::Result::eOk)return E_ABORT;
@@ -1544,13 +1560,14 @@ AZEXPORT void __cdecl azslCameraEnd(ID3D12GraphicsCommandList *cl,uint64_t id){
     n->CopyTextureRegion(&d,0,0,0,&s,nullptr);transition(n.Get(),tex.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
     add(n.Get(),{cam,0,0,id});
 }
-AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *depth,ID3D12Resource *mv,unsigned state,uint64_t resolve,uint64_t recording,uint64_t seq,int reset,int fresh,int jitter){
+static void azsl_core_impl(ID3D12GraphicsCommandList *cl,ID3D12Resource *depth,ID3D12Resource *mv,unsigned state,uint64_t resolve,uint64_t recording,uint64_t seq,int reset,int fresh,int jitter,bool jitter_ok,float jx,float jy){
     std::lock_guard<MetadataMutex> g(lock);if(!runtime_capture_enabled())return;auto *p=packet_for(resolve,seq);
     if(!p||p->core.record)return;
-    auto n=native<ID3D12GraphicsCommandList>(cl);if(!fresh||jitter||!n||n.Get()==cl||!hook_list(n.Get())){p->bad=true;return;}
+    auto n=native<ID3D12GraphicsCommandList>(cl);if(!fresh||(jitter&&!jitter_ok)||!n||n.Get()==cl||!hook_list(n.Get())){p->bad=true;return;}
     auto &r=record(n.Get());if(!r.known||r.submitted){p->bad=true;return;}
     auto d=native<ID3D12Resource>(depth),m=native<ID3D12Resource>(mv);
     r.has_private_stage=true;p->core.record=r.id;p->core.game_record=recording;p->reset=reset!=0;
+    p->jitter_x=jitter?jx:0.0f;p->jitter_y=jitter?jy:0.0f;
     // Record the stage even on partial allocation failure, so resources
     // stay alive until that recording is retired and its fence completes.
     bool a=clone(n.Get(),d.Get(),p->depth,rw,rh,DXGI_FORMAT_R32_FLOAT,(D3D12_RESOURCE_STATES)state,p->core_initialized);
@@ -1558,6 +1575,14 @@ AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *dep
     p->core_initialized=a&&b;if(!a||!b){p->bad=true;p->quarantined=true;}
     if(probe_owned_enabled)d13_core(*p,n.Get());
     add(n.Get(),{core,0,0,p->id});
+}
+// Legacy ABI: a jittered scene is rejected (no-jitter contract).
+AZEXPORT void __cdecl azslCore(ID3D12GraphicsCommandList *cl,ID3D12Resource *depth,ID3D12Resource *mv,unsigned state,uint64_t resolve,uint64_t recording,uint64_t seq,int reset,int fresh,int jitter){
+    azsl_core_impl(cl,depth,mv,state,resolve,recording,seq,reset,fresh,jitter,false,0.0f,0.0f);
+}
+// Jitter-aware ABI: the packet carries the viewport jitter into sl::Constants::jitterOffset.
+AZEXPORT void __cdecl azslCoreJ(ID3D12GraphicsCommandList *cl,ID3D12Resource *depth,ID3D12Resource *mv,unsigned state,uint64_t resolve,uint64_t recording,uint64_t seq,int reset,int fresh,int jitter,float jx,float jy){
+    azsl_core_impl(cl,depth,mv,state,resolve,recording,seq,reset,fresh,jitter,true,jx,jy);
 }
 AZEXPORT int __cdecl azslWantsFinal(uint64_t resolve){
     std::lock_guard<MetadataMutex> g(lock);return initialized&&!fatal&&runtime_capture_enabled()&&managed_color_ready()&&producer_ready()&&final_packet(resolve)!=nullptr;

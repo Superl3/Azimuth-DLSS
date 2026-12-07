@@ -9,6 +9,9 @@
 #include "sr_resource_lifetime.h"
 #include "sr_metadata_lifetime.h"
 #include "fh2_input_lineage_policy.h"
+#include "fh2_bokeh_lineage_policy.h"
+/* Cutscene bokeh DOF lineage, guarded by azt_lock. */
+static AzbkLineage azbk;
 static AzcLineage azc_scene;
 static int azc_scene_enabled,azc_dsv_enabled;
 
@@ -72,6 +75,9 @@ typedef struct {
     UINT cbv_bytes;
     unsigned next_bucket,next_heap;
     AztMotionUav *motion_uav;
+    /* UAV descriptor class: 0 unknown, 1 cannot alias a 2D texture target
+       (null/buffer/3D/MSAA), 2 2D texture with motion_uav identity. */
+    unsigned uav_kind;
 } AztDesc;
 typedef struct { UINT root, offset, count, reg, space; } AztRange;
 typedef struct AztRoot {
@@ -365,7 +371,7 @@ static void azt_write_desc(SIZE_T handle,UINT type,ID3D12Resource *res,DXGI_FORM
         AztLifetime *life=res?azt_life_get(res):NULL;
         if(res&&!life&&azt_state_identity_errors++<8u)log_msg("SR STATE IDENTITY_UNKNOWN operation=descriptor resource=%p handle=%p resolve=%llu qpc=%lld",(void *)res,(void *)handle,azt_frame,azt_life_qpc());
         azt_life_drop(d->life);d->life=life;
-        azt_motion_uav_drop(d->motion_uav);d->motion_uav=NULL;
+        azt_motion_uav_drop(d->motion_uav);d->motion_uav=NULL;d->uav_kind=0;
         d->res=res;d->desc=rd;d->format=format;d->simple=(unsigned)(simple!=0);d->shadow_valid=0;
         d->cbv_address=0;d->cbv_bytes=0;
     }
@@ -394,6 +400,7 @@ static void azt_copy_one(SIZE_T dst,SIZE_T src,UINT type) {
     /* Retain before dropping, including a legal metadata self-copy. */
     AztLifetime *life=s?s->life:NULL;azt_life_hold(life);azt_life_drop(d->life);d->life=life;
     AztMotionUav *u=s?s->motion_uav:NULL;azt_motion_uav_hold(u);azt_motion_uav_drop(d->motion_uav);d->motion_uav=u;
+    d->uav_kind=s?s->uav_kind:0;
     if (s) {d->res=s->res;d->desc=s->desc;d->format=s->format;d->simple=s->simple;d->cbv_address=s->cbv_address;d->cbv_bytes=s->cbv_bytes;}
     else {d->res=NULL;d->simple=0;d->format=DXGI_FORMAT_UNKNOWN;d->cbv_address=0;d->cbv_bytes=0;memset(&d->desc,0,sizeof(d->desc));}
     if(azt_shadow_copy&&type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){
@@ -740,6 +747,10 @@ static void sr_trace_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UINT n,
     if(!s->trace_recording_id) s->trace_recording_id=++azt_generation;
     for(UINT i=0;i<n;++i){
         if(b[i].Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){
+            {unsigned was=azbk.valid;
+            azbk_barrier(&azbk,(uintptr_t)cl,(uintptr_t)b[i].Aliasing.pResourceBefore,1,0,1);
+            azbk_barrier(&azbk,(uintptr_t)cl,(uintptr_t)b[i].Aliasing.pResourceAfter,1,0,1);
+            if(was&&!azbk.valid)log_msg("SR BOKEH_LINEAGE_INVALID resolve=%llu recording=%llu reason=%s before=%p after=%p",azt_frame,s->trace_recording_id,azbk.reason,(void *)b[i].Aliasing.pResourceBefore,(void *)b[i].Aliasing.pResourceAfter);}
             if(azc_scene.active){azc_write(&azc_scene,(uintptr_t)b[i].Aliasing.pResourceBefore);azc_write(&azc_scene,(uintptr_t)b[i].Aliasing.pResourceAfter);}
             if(azt_pending.scene && (!b[i].Aliasing.pResourceAfter || b[i].Aliasing.pResourceAfter==azt_pending.scene || b[i].Aliasing.pResourceBefore==azt_pending.scene))azt_pending.unmodified=0;
             if(b[i].Aliasing.pResourceAfter){AztState *a=azt_state(b[i].Aliasing.pResourceAfter,0);if(a)a->known=0;}
@@ -748,6 +759,15 @@ static void sr_trace_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UINT n,
         }
         if(b[i].Type!=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !b[i].Transition.pResource)continue;
         ID3D12Resource *res=b[i].Transition.pResource;
+        {
+            const D3D12_RESOURCE_STATES writes=D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_UNORDERED_ACCESS|
+                D3D12_RESOURCE_STATE_COPY_DEST|D3D12_RESOURCE_STATE_RESOLVE_DEST|D3D12_RESOURCE_STATE_DEPTH_WRITE|D3D12_RESOURCE_STATE_STREAM_OUT;
+            D3D12_RESOURCE_STATES w=b[i].Transition.StateAfter&writes;
+            unsigned was=azbk.valid;
+            azbk_barrier(&azbk,(uintptr_t)cl,(uintptr_t)res,w!=0,
+                (w&~(D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_UNORDERED_ACCESS))==0,0);
+            if(was&&!azbk.valid)log_msg("SR BOKEH_LINEAGE_INVALID resolve=%llu recording=%llu reason=%s resource=%p stateAfter=0x%x",azt_frame,s->trace_recording_id,azbk.reason,(void *)res,(unsigned)b[i].Transition.StateAfter);
+        }
         AztState *a=azt_state_impl(res,1,cl,s->trace_recording_id);
         if(a){a->known=b[i].Flags==D3D12_RESOURCE_BARRIER_FLAG_NONE && (b[i].Transition.Subresource==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || b[i].Transition.Subresource==0);a->state=b[i].Transition.StateAfter;a->list=cl;a->recording=s->trace_recording_id;}
         if(b[i].Transition.StateAfter & (D3D12_RESOURCE_STATE_RENDER_TARGET|D3D12_RESOURCE_STATE_UNORDERED_ACCESS|D3D12_RESOURCE_STATE_COPY_DEST|D3D12_RESOURCE_STATE_RESOLVE_DEST)){

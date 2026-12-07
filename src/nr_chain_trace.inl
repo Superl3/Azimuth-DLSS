@@ -3,6 +3,7 @@
 typedef struct {
     ID3D12GraphicsCommandList *wrapper,*native;
     unsigned call,seen,logged;
+    unsigned long long resolve,recording;
 } AznrTrace;
 static _Thread_local AznrTrace aznr_trace;
 static volatile LONG aznr_trace_calls;
@@ -10,11 +11,25 @@ static unsigned long long aznr_filetime(void){
     FILETIME ft;GetSystemTimeAsFileTime(&ft);
     return ((unsigned long long)ft.dwHighDateTime<<32)|ft.dwLowDateTime;
 }
-void hooks_nr_trace_begin(ID3D12GraphicsCommandList *wrapper,ID3D12GraphicsCommandList *native){
+static unsigned long long aznr_tracked_identity(ID3D12Resource *resource){
+    AztState *state=resource?azt_state(resource,0):NULL;
+    return state&&state->life?state->life->identity:0;
+}
+void hooks_nr_trace_begin(ID3D12GraphicsCommandList *wrapper,ID3D12GraphicsCommandList *native,
+    ID3D12Resource *color,ID3D12Resource *depth,ID3D12Resource *motion,ID3D12Resource *output,int fresh){
     if(!azvis_owned_session||aznr_trace.call||!azsl_d61_env(L"FH2_NR_CHAIN_TRACE")||
-       InterlockedCompareExchange(&aznr_trace_calls,0,0)>=16)return;
-    LONG n=InterlockedIncrement(&aznr_trace_calls);if(n>16)return;
-    aznr_trace=(AznrTrace){wrapper,native,(unsigned)n,0,0};
+       InterlockedCompareExchange(&aznr_trace_calls,0,0)>=8192)return;
+    LONG n=InterlockedIncrement(&aznr_trace_calls);if(n>8192)return;
+    ListState *list=state_for(wrapper);
+    AcquireSRWLockShared(&azt_lock);
+    unsigned long long resolve=azt_frame+1,recording=list?list->trace_recording_id:0;
+    unsigned long long color_id=aznr_tracked_identity(color),depth_id=aznr_tracked_identity(depth);
+    unsigned long long mv_id=aznr_tracked_identity(motion),output_id=aznr_tracked_identity(output);
+    ReleaseSRWLockShared(&azt_lock);
+    aznr_trace=(AznrTrace){.wrapper=wrapper,.native=native,.call=(unsigned)n,.resolve=resolve,.recording=recording};
+    log_msg("NR CHAIN_INPUT call=%u expectedResolve=%llu recording=%llu color=%p colorId=%llu depth=%p depthId=%llu mv=%p mvId=%llu output=%p outputId=%llu fresh=%d mvSeq=%lld qpc=%lld",
+        aznr_trace.call,resolve,recording,(void *)color,color_id,(void *)depth,depth_id,(void *)motion,mv_id,
+        (void *)output,output_id,fresh,(long long)InterlockedCompareExchange64(&mv_seq,0,0),azvis_qpc());
     log_msg("NR CHAIN_BEGIN call=%u wrapper=%p nativeList=%p tid=%lu utcFiletime=%llu qpc=%lld coverageUnverified=1",
         aznr_trace.call,(void *)wrapper,(void *)native,(unsigned long)GetCurrentThreadId(),aznr_filetime(),azvis_qpc());
 }

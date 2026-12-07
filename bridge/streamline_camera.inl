@@ -34,7 +34,7 @@ bool camera_constants(const Packet &p,sl::Constants &c,bool reset,const char **r
     sl_matrix(c.cameraViewToClip,clip);sl_matrix(c.clipToCameraView,clip_inverse);
     sl_matrix(c.clipToLensClip,XMMatrixIdentity());sl_matrix(c.clipToPrevClip,prior);sl_matrix(c.prevClipToClip,prior_inverse);
     c.cameraRight=sl_vector(world.r[0]);c.cameraUp=sl_vector(world.r[1]);c.cameraFwd=sl_vector(world.r[2]);c.cameraPos=sl_vector(world.r[3]);
-    c.jitterOffset={0,0};c.cameraPinholeOffset={0,0};c.mvecScale={1,1};c.cameraNear=-zo/zs;c.cameraFar=-zo/(zs-1);
+    c.jitterOffset={p.jitter_x,p.jitter_y};c.cameraPinholeOffset={0,0};c.mvecScale={1,1};c.cameraNear=-zo/zs;c.cameraFar=-zo/(zs-1);
     c.cameraFOV=2*std::atan(1/sy);c.cameraAspectRatio=sy/sx;
     c.depthInverted=sl::Boolean::eFalse;c.cameraMotionIncluded=sl::Boolean::eTrue;c.motionVectors3D=sl::Boolean::eFalse;
     c.motionVectorsJittered=sl::Boolean::eFalse;c.motionVectorsDilated=sl::Boolean::eFalse;c.reset=reset?sl::Boolean::eTrue:sl::Boolean::eFalse;

@@ -108,6 +108,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
     ID3D12Resource *target,uint64_t target_id,unsigned long long resolve,int copy_match,int capture,ID3D12DescriptorHeap **live_heap){
     AcquireSRWLockShared(&azt_lock);
     int active=azvis_window_locked();
+    int fg_window=azdbg.id==1;
     ReleaseSRWLockShared(&azt_lock);
     int recording=v->pre_ready&&v->composite_ready&&v->list==cl&&v->recording==s->trace_recording_id;
     int contract=h->replay_inputs_ok&&h->scene_ref&&h->image_ref&&
@@ -158,7 +159,7 @@ static int visible_hdr_finalize(AzvisFrame *v,ID3D12GraphicsCommandList *cl,List
     if(!direct)v->hdr_scene=azvis_get_texture(cl,v->reuse?&v->reuse->hdr_scene:NULL,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(mode==2)v->probe_final=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(!v->merged||(!direct&&!v->hdr_scene)||(mode==2&&!v->probe_final))return 0;
-    if(mode==1&&((azvis_fg_probe&&capture)||(azsl_live_available()&&azsl_fg_work_requested()&&azsl_wants_final&&azsl_wants_final(resolve))))v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if(fg_window&&mode==1&&((azvis_fg_probe&&capture)||(azsl_live_available()&&azsl_fg_work_requested()&&azsl_wants_final&&azsl_wants_final(resolve))))v->fg_hudless=azvis_new_texture(1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
     if(v->fg_hudless)native_ui=0;
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=(mode==2?3u:2u)+(v->fg_hudless?1u:0u)+(native_ui?1u:0u);
     v->rtv=azvis_get_rtv(v,&hd);
