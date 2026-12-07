@@ -54,7 +54,7 @@ PerformanceProfile and overrides remain; ReplaceNativePostFX is explicitly
 blocked in NativeSR pending a current-frame downstream Final proof. In ManagedFG
 it requires explicit ReplaceNativePostFX=1, even for profile 2. Other profile
 optimizations remain available. This prevents an implicit non-native fallback.
-Enable only for 2592x1080 -> 3840x1600 Quality/HUD Delta/no jitter. Explicit
+The earlier tested profile was 2592x1080 -> 3840x1600 Quality/HUD Delta/no jitter. For the separate exact-build 800p experiment, see RenderHeight below. Explicit
 Multiplier=3 for the existing test baseline. TransitionTrace=1 for short tests;
 LockTrace=0 and MotionGapTrace=0 normally; enable MotionGapTrace=1 for bounded CPU observations. All trace options off selects compact informational logging.
 [Quality] SRPreset=default, SRLodBias=off, MotionBlurScale=1 (baseline).

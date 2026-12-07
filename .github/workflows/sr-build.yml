@@ -245,12 +245,16 @@ jobs:
           if-no-files-found: error
 
       - name: Package minimal player candidate
+        id: player_package
         shell: pwsh
         run: |
+          $version = (Get-Content release/VERSION.txt -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$') { throw 'Invalid player version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
           python tools/package_release.py sr-build release-build --expected-commit $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw 'Player package validation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Azimuth-DLSS-v0.3.0-alpha.1-windows-x64
+          name: Azimuth-DLSS-v${{ steps.player_package.outputs.version }}-windows-x64
           path: release-build/
           if-no-files-found: error
