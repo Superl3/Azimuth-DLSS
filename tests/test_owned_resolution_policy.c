@@ -1,0 +1,85 @@
+#include <assert.h>
+#include <stdio.h>
+#include "../src/owned_resolution_policy.h"
+int main(void){
+    AzOwnedResolution p={0};
+    AzSRSize wide={3840,1600},full={3840,2160},fhd={1920,1080},qhd={2560,1440};
+    assert(azres_from_ini(0,1080,wide,0,&p)&&azres_fg_allowed(p)&&p.render.w==2592);
+    assert(azres_from_ini(0,720,wide,1,&p)&&azres_sr_only(p)&&p.render.w==1728);
+    assert(azres_720_override(p.render,p.output,AZSR_PERFORMANCE,1));
+    assert(!azres_720_override(p.render,p.output,AZSR_PERFORMANCE,0));
+    assert(!azres_720_override(p.render,p.output,AZSR_ULTRA_PERFORMANCE,1));
+    assert(!azres_720_override((AzSRSize){1280,720},fhd,AZSR_PERFORMANCE,1));
+    assert(!azres_720_override((AzSRSize){1920,800},wide,AZSR_PERFORMANCE,1));
+    assert(!azres_from_ini(0,800,wide,1,&p));
+    assert(!azres_from_ini(0,720,fhd,1,&p));
+    assert(azres_from_ini(0,0,wide,1,&p)&&p.automatic&&!azres_fg_allowed(p));
+    assert(azres_chain_input(p,(AzSRSize){1728,720}));
+    assert(azres_chain_input(p,(AzSRSize){1920,800}));
+    assert(azres_frame_matches(p,(AzSRSize){1920,800},(AzSRSize){1920,800}));
+    assert(!azres_frame_matches(p,(AzSRSize){1920,800},(AzSRSize){1728,720}));
+    assert(!azres_frame_matches(p,(AzSRSize){1728,720},(AzSRSize){0,0}));
+    assert(!azres_from_ini(1234,0,wide,0,&p));
+    assert(azres_from_ini(0,900,fhd,0,&p)&&p.render.w==1600&&!azres_fg_allowed(p));
+    assert(azres_from_ini(1920,1080,qhd,0,&p)&&!azres_fg_allowed(p));
+    assert(azres_from_ini(0,1440,full,0,&p)&&p.render.w==2560);
+    assert(azres_from_ini(0,0,full,0,&p)&&azres_chain_input(p,(AzSRSize){2560,1440}));
+    assert(!azres_chain_input(p,full));
+    assert(!azres_chain_input(p,(AzSRSize){1920,800}));
+    assert(!azres_from_ini(0,720,(AzSRSize){7680,4320},0,&p));
+    assert(!azres_from_ini(0,200,full,0,&p));
+    assert(!azres_from_strings("auto","3840x1600 ",0,&p));
+    assert(!azres_from_strings("auto","99999999999999999x1600",0,&p));
+    assert(!azres_from_strings("auto","-3840x1600",0,&p));
+    assert(azres_from_strings("1728x720","3840x1600",1,&p)&&azres_sr_only(p));
+    assert(!azres_chain_input(p,(AzSRSize){2592,1080}));
+    assert(azres_from_ini(1920,800,wide,0,&p)&&azres_sr_only(p));
+    assert(!azres_fg_allowed(p)&&azres_frame_matches(p,(AzSRSize){1920,800},(AzSRSize){1920,800}));
+    assert(azres_fg800_candidate(p,"performance"));
+    assert(!azres_fg800_candidate(p,"auto")&&!azres_fg800_candidate(p,"quality"));
+    assert(!azres_fg800_candidate(p,NULL));
+    AzOwnedResolution p800=p;
+    p800.allow_720=1;assert(!azres_fg800_candidate(p800,"performance"));
+    p800=p;p800.render.h=801;assert(!azres_fg800_candidate(p800,"performance"));
+    assert(azres_fg800_sdk_geometry(1920,800,3840,1600,800,1,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,801,1,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,0,1,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,256,0,1));
+    assert(!azres_fg800_sdk_geometry(1920,800,3840,1600,256,1,0));
+    assert(azres_fg800_capture(1,0,1,1));
+    for(int candidate=0;candidate<=1;++candidate)for(int blocked=0;blocked<=1;++blocked)
+        for(int geometry=0;geometry<=1;++geometry)for(int runtime=0;runtime<=1;++runtime)
+            assert(azres_fg800_capture(candidate,blocked,geometry,runtime)==(candidate&&!blocked&&geometry&&runtime));
+    AzOwnedResolution other;
+    assert(azres_from_ini(0,720,wide,1,&other)&&!azres_fg800_candidate(other,"performance"));
+    assert(azres_from_ini(0,1080,wide,0,&other)&&!azres_fg800_candidate(other,"quality"));
+    assert(azres_from_ini(0,0,wide,0,&other)&&!azres_fg800_candidate(other,"performance"));
+    assert(!azres_frame_matches(p,(AzSRSize){1920,800},(AzSRSize){1920,799}));
+    assert(!strcmp(azres_quality_request(p,"default"),"auto"));
+    assert(!strcmp(azres_quality_request(p,"performance"),"performance"));
+    assert(!strcmp(azres_quality_request(p,"balanced"),"balanced"));
+    assert(!azres_quality_request(p,"native")&&!azres_quality_request(p,"performance "));
+    assert(azres_from_ini(0,800,wide,0,&p)&&p.render.w==1920);
+    assert(!azres_720_override(p.render,p.output,AZSR_PERFORMANCE,1));
+    AzSROptimal perf={1920,800,3840,1600,1920,800,0};
+    assert(azsr_in_range(p.render,perf));
+    perf.min_h=801;assert(!azsr_in_range(p.render,perf));
+    assert(azres_from_ini(0,1080,wide,0,&p)&&!strcmp(azres_quality_request(p,"default"),"quality"));
+    assert(!azres_quality_request(p,"auto")&&!azres_quality_request(p,"performance"));
+    assert(azres_from_ini(0,720,wide,1,&p)&&!strcmp(azres_quality_request(p,"default"),"performance"));
+    assert(!azres_quality_request(p,"quality"));
+    assert(azres_from_ini(0,0,wide,1,&p)&&!strcmp(azres_quality_request(p,"default"),"auto"));
+    assert(!azres_quality_request(p,"performance"));
+    assert(azres_from_ini(1600,900,fhd,0,&p)&&!strcmp(azres_quality_request(p,"ultraperformance"),"ultraperformance"));
+    assert(azres_chain_gate(1,1,3,1,1,1,0,1)==AZRES_CHAIN_OK);
+    assert(azres_chain_gate(0,1,3,1,1,1,0,1)==AZRES_CHAIN_ARGUMENT);
+    assert(azres_chain_gate(1,0,3,1,1,1,0,1)==AZRES_CHAIN_GEOMETRY);
+    assert(azres_chain_gate(1,1,2,1,1,1,0,1)==AZRES_CHAIN_BUFFER_COUNT);
+    assert(azres_chain_gate(1,1,3,0,1,1,0,1)==AZRES_CHAIN_FORMAT);
+    assert(azres_chain_gate(1,1,3,1,0,1,0,1)==AZRES_CHAIN_SWAP_EFFECT);
+    assert(azres_chain_gate(1,1,3,1,1,2,0,1)==AZRES_CHAIN_SAMPLE);
+    assert(azres_chain_gate(1,1,3,1,1,1,1,1)==AZRES_CHAIN_SAMPLE);
+    assert(azres_chain_gate(1,1,3,1,1,1,0,0)==AZRES_CHAIN_FULLSCREEN);
+    puts("PASS: shared bounded resolution, exact exception, actual input match, SR-only/FG admission; 800p and quality/chain contracts");
+    return 0;
+}
