@@ -23,7 +23,8 @@ bool camera_constants(const Packet &p,sl::Constants &c,bool reset,const char **r
     for(unsigned i=13;i<61;++i)if(!std::isfinite(x[i]))return reject("camera_nonfinite");
     float sx=x[29],sy=x[34],zs=x[39],zo=x[40];
     if(sx<=0||sy<=0||zs<=1||zo>=0||std::abs(x[43]-1)>.0001f||std::abs(x[44])>.0001f)return reject("camera_projection");
-    if(std::abs(sy/sx-2.4f)>.005f)return reject("camera_aspect");
+    const float expected_aspect=(ow&&oh)?(float(ow)/float(oh)):2.4f;
+    if(std::abs(sy/sx-expected_aspect)>.005f)return reject("camera_aspect");
     XMFLOAT4X4 a,b,d;std::memcpy(&a,x+13,sizeof(a));std::memcpy(&b,x+29,sizeof(b));std::memcpy(&d,x+45,sizeof(d));
     auto view=XMMatrixTranspose(XMLoadFloat4x4(&a)),clip=XMMatrixTranspose(XMLoadFloat4x4(&b)),prior=XMLoadFloat4x4(&d);
     if(!azowned::camera_view_determinant_valid(XMVectorGetX(XMMatrixDeterminant(view))))return reject("camera_view_matrix");

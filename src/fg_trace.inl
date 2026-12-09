@@ -93,6 +93,7 @@ static int azfg_known_candidate(const AztPso *p) {
 }
 static void fg_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int role,int indexed) {
     if (!azfg_trace || !s || role!=ROLE_NONE || s->num_rtv!=1 || !s->pso) return;
+    if (dlss_sr_debug_mode() && !InterlockedCompareExchange(&azdbg_active_flag,0,0)) return;
     AcquireSRWLockExclusive(&azt_lock);
     /* This is a bounded observation window after known scene resolves. Recording
        order across threads/lists is not execution order. Confirm in PIX. */

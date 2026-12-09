@@ -210,7 +210,8 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
     const LONG64 vp=InterlockedCompareExchange64(&mt_viewport,0,0);
     int samevp=s&&s->num_rtv==1&&!s->has_dsv&&s->num_vp==1&&vp&&s->vp[0].Width==(float)(unsigned)(vp>>32)&&s->vp[0].Height==(float)(unsigned)vp;
     const LONG64 shape=InterlockedCompareExchange64(&mt_rtshape,0,0);
-    const ViewEntry *rv=s&&s->num_rtv==1&&shape?view_find(s->rtv[0].ptr):NULL;
+    ViewEntry rvb;
+    const ViewEntry *rv=(s&&s->num_rtv==1&&shape&&view_find(s->rtv[0].ptr,&rvb))?&rvb:NULL;
     int samert=rv&&rv->width==(unsigned)(shape>>32)&&rv->height==(unsigned)shape;
     AzmtRes motion_rt={0};uintptr_t motion_handle=0;unsigned motion_slot=0;
     unsigned motion_count=0;int deep=0;
@@ -257,7 +258,7 @@ static void mt_draw_ex(unsigned kind,ID3D12GraphicsCommandList *cl,ListState *s,
         if(motion_count){e.motion_candidates=motion_count;e.rt_slot=motion_slot;e.rt=motion_rt;e.rt_handle=motion_handle;}
         if(s->has_dsv){
             e.ds=mt_res(azt_slot(azt_heap_for_cpu(s->dsv.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_DSV),s->dsv.ptr,0));
-            if(!e.ds.id){const ViewEntry *v=view_find(s->dsv.ptr);if(v)e.ds=(AzmtRes){0,(uintptr_t)v->resource,v->width,v->height,(unsigned)v->format};}
+            if(!e.ds.id){ViewEntry vb;const ViewEntry *v=view_find(s->dsv.ptr,&vb)?&vb:NULL;if(v)e.ds=(AzmtRes){0,(uintptr_t)v->resource,v->width,v->height,(unsigned)v->format};}
         }
         AztRoot *root=azt_bound_root(s,0);
         unsigned hits[2]={0};

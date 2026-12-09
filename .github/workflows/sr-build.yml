@@ -5,6 +5,10 @@ name: Experimental SR FG debug and Windows build
     branches:
       - main
       - 'experiment/**'
+  pull_request:
+    branches:
+      - main
+      - 'experiment/**'
 permissions:
   contents: read
 concurrency:
@@ -120,6 +124,8 @@ jobs:
           python tests/test_native_sr.py
           python tests/test_e_integration.py
           python tests/test_release_package.py
+          python tests/test_azimuth_pacing_analyzer.py
+          python tests/test_resolution_ui_analyzer.py
       - name: Test automatic capture packaging
         shell: pwsh
         run: |

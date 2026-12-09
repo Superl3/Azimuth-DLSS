@@ -13,6 +13,8 @@ int main(void){
     assert(!azp_fg_start(AZP_NATIVE_SR,1)&&azp_fg_start(AZP_MANAGED_FG,1)&&!azp_fg_start(AZP_MANAGED_FG,0));
     assert(aznp_candidate(2592,1080,3,24,4,1)&&aznp_candidate(3840,1600,3,24,4,1));
     assert(!aznp_candidate(3840,1600,2,24,4,1)&&!aznp_candidate(3840,1600,3,24,4,0));
+    assert(aznp_candidate_for(1280,720,3,24,4,1,1280,720,1920,1080)&&aznp_candidate_for(1920,1080,3,24,4,1,1280,720,1920,1080));
+    assert(!aznp_candidate_for(2560,1440,3,24,4,1,1280,720,1920,1080));
     AzNativeOutput s={0};AzNativeBuffer b[]={{10,100},{20,200},{30,300}};
     assert(aznp_register(&s,1,2,AZNP_HDR,1));
     assert(!aznp_target(&s,10,100)&&aznp_probe_needed(&s));

@@ -56,7 +56,8 @@ static void azc_writer_origin(ID3D12GraphicsCommandList *cl,const ListState *s,c
     unsigned long long prev=(unsigned long long)InterlockedExchange64(&azc_writer_origin_last_resolve,(LONG64)resolve);
     /* A run is consecutive resolves with at least one writer draw. */
     int run_start=prev!=resolve&&prev+1!=resolve;
-    const ViewEntry *view=view_find(s->rtv[0].ptr);
+    ViewEntry viewb;
+    const ViewEntry *view=view_find(s->rtv[0].ptr,&viewb)?&viewb:NULL;
     ID3D12Resource *rt=view?view->resource:NULL;
     AztState *rs=rt?azt_state(rt,0):NULL;
     unsigned long long rt_id=rs&&rs->life?rs->life->identity:0;
@@ -91,7 +92,8 @@ static void azc_postfx_watch_work(ID3D12GraphicsCommandList *cl,const ListState 
     /* ExecuteIndirect draws (e.g. bokeh sprites) also write bound RTVs. */
     if((!strncmp(method,"Draw",4)||!strcmp(method,"ExecuteIndirect"))&&!(s->num_rtv>1&&s->rtv_single)){
         for(UINT i=0;i<s->num_rtv&&i<8;++i){
-            const ViewEntry *view=view_find(s->rtv[i].ptr);
+            ViewEntry viewb;
+            const ViewEntry *view=view_find(s->rtv[i].ptr,&viewb)?&viewb:NULL;
             if(view&&view->resource==watch){bound_rtv=1;break;}
         }
     }
@@ -143,25 +145,14 @@ static int visible_work_detail_enabled(void){return !azsl_owned_play_compact&&!d
 static const DWORD azbk_extract_ps[4]={0x8be9a6a4,0xd54e8504,0xaff9cd2a,0x08351917};
 static const DWORD azbk_sprite_ps[4]={0x6aae0131,0x41ca9d0d,0xc7fb4145,0x912fb206};
 static volatile LONG azbk_begin_rows,azbk_reject_rows;
-/* Owned native-resolution copies of the extraction source. A ring keeps a
-   copy alive across frames in flight; created outside azt_lock (device
-   hooks may take it). Kept in PIXEL_SHADER_RESOURCE between uses. */
+/* Owned native-resolution copies of the extraction source. Slots are retired
+   through preview_capture GPU fences before reuse; allocated/committed outside
+   azt_lock (device hooks may take azt_lock). Kept in PIXEL_SHADER_RESOURCE. */
 #define AZBK_COPIES 8
 static int azbk_dispatch_uav(const ListState *s,uintptr_t target,const char **why);
+static ID3D12Resource *azbk_copy_acquire(unsigned *slot_out);
+static void azbk_copy_commit(unsigned slot,ID3D12GraphicsCommandList *cl,uint64_t recording,int recorded);
 static volatile LONG azbk_dispatch_rows;
-static ID3D12Resource *azbk_copies[AZBK_COPIES];
-static unsigned azbk_copy_next;
-static ID3D12Resource *azbk_copy_slot(void){
-    unsigned i=azbk_copy_next%AZBK_COPIES;
-    if(!azbk_copies[i]&&g_device&&azrp_ready()){
-        D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
-        D3D12_RESOURCE_DESC rd={0};rd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;rd.Width=azrp_profile.rw;rd.Height=azrp_profile.rh;
-        rd.DepthOrArraySize=1;rd.MipLevels=1;rd.Format=DXGI_FORMAT_R11G11B10_FLOAT;rd.SampleDesc.Count=1;
-        ID3D12Resource *r=NULL;
-        if(SUCCEEDED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void **)&r))&&r)azbk_copies[i]=r;
-    }
-    return azbk_copies[i];
-}
 static void azbk_note_work(ID3D12GraphicsCommandList *cl,const ListState *s,const char *method,ID3D12Resource *dst,UINT a,UINT b,UINT c,UINT d){
     if(!azvis_owned_cutscene_sr||!s)return;
     int draw=!strncmp(method,"Draw",4)||!strcmp(method,"ExecuteIndirect");
@@ -171,18 +162,20 @@ static void azbk_note_work(ID3D12GraphicsCommandList *cl,const ListState *s,cons
     if(!extract_shape&&!(azbk.valid&&azbk.list==(uintptr_t)cl))return;
     ID3D12Resource *rts[8]={0};UINT nrt=0;
     if(draw)for(UINT i=0;i<s->num_rtv&&i<8;++i){
-        const ViewEntry *view=view_find(s->rtv[i].ptr);
+        ViewEntry viewb;
+        const ViewEntry *view=view_find(s->rtv[i].ptr,&viewb)?&viewb:NULL;
         rts[nrt++]=view?view->resource:NULL;
     }
-    ID3D12Resource *copy=NULL;
+    ID3D12Resource *copy=NULL;unsigned copy_slot=AZBK_COPIES;
     if(extract_shape){
         AcquireSRWLockShared(&azt_lock);
         AztPso info;AztPso *p=azt_pso_get(s->pso,&info);
         int is_extract=p&&!memcmp(p->hash,azbk_extract_ps,16);
         ReleaseSRWLockShared(&azt_lock);
-        if(is_extract)copy=azbk_copy_slot();
+        if(is_extract)copy=azbk_copy_acquire(&copy_slot);
     }
     AcquireSRWLockExclusive(&azt_lock);
+    int copy_recorded=0;uint64_t copy_rec=0;
     AztPso info;AztPso *p=draw&&s->pso?azt_pso_get(s->pso,&info):NULL;
     if(extract_shape&&p&&!memcmp(p->hash,azbk_extract_ps,16)){
         ID3D12Resource *rt=rts[0],*src=NULL;uint64_t rt_id=0,src_id=0;unsigned uav=0;const char *why="ok";
@@ -216,32 +209,30 @@ static void azbk_note_work(ID3D12GraphicsCommandList *cl,const ListState *s,cons
             real_CopyResource(cl,copy,src);
             hooks_transition(cl,copy,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             if(src_state!=D3D12_RESOURCE_STATE_COPY_SOURCE)hooks_transition(cl,src,D3D12_RESOURCE_STATE_COPY_SOURCE,src_state);
-            ++azbk_copy_next;
+            copy_recorded=1;copy_rec=s->trace_recording_id;
             azbk_begin(&azbk,(uintptr_t)cl,s->trace_recording_id,azt_frame,(uintptr_t)rt,rt_id,(uintptr_t)src,src_id,(uintptr_t)copy,uav);
         }else azbk_begin(&azbk,0,0,0,0,0,0,0,0,0);
         LONG row=InterlockedIncrement(&azbk_begin_rows);
         if(row<=8||row%600==0||!azbk.valid)log_msg("SR BOKEH_LINEAGE_BEGIN row=%ld resolve=%llu recording=%llu target=%p targetId=%llu source=%p sourceId=%llu sourceState=0x%x copy=%p uavRisk=%u valid=%u reason=%s",
             (long)row,azt_frame,s->trace_recording_id,(void *)rt,(unsigned long long)rt_id,(void *)src,(unsigned long long)src_id,(unsigned)src_state,(void *)copy,uav,azbk.valid,why);
-        ReleaseSRWLockExclusive(&azt_lock);return;
-    }
-    if(azbk.valid&&azbk.list==(uintptr_t)cl){
+    }else if(azbk.valid&&azbk.list==(uintptr_t)cl){
         int rt_target=0;
         for(UINT i=0;i<nrt;++i)if((uintptr_t)rts[i]==azbk.target)rt_target=1;
         int kind=p&&!memcmp(p->hash,azbk_sprite_ps,16)&&!strcmp(method,"ExecuteIndirect")?AZBK_SPRITE:AZBK_OTHER;
         /* ExecuteIndirect's dst argument is its count buffer (read only). */
         uintptr_t write=draw?0:(uintptr_t)dst;
         int compute=!strcmp(method,"Dispatch");
-        const char *dwhy="none";int dres=-1;
+        const char *dwhy="none";int dres=AZBK_UAV_ABSENT;
         if(compute&&azbk.uav_risk){
             /* The target can be a UAV: inspect the dispatch's bound UAV
-               table slots. Only a proven-absent target keeps lineage. */
+               table slots. Only proven-absent or known target keeps lineage. */
             dres=azbk_dispatch_uav(s,azbk.target,&dwhy);
             LONG row=InterlockedIncrement(&azbk_dispatch_rows);
             if(row<=8||row%600==0)log_msg("SR BOKEH_DISPATCH_UAV row=%ld resolve=%llu recording=%llu result=%d reason=%s target=%p",
                 (long)row,azt_frame,s->trace_recording_id,dres,dwhy,(void *)azbk.target);
         }
         if(!strcmp(method,"ExecuteBundle"))azbk_fail(&azbk,"bundle");
-        else azbk_work(&azbk,(uintptr_t)cl,s->trace_recording_id,kind,rt_target,write,compute);
+        else azbk_work(&azbk,(uintptr_t)cl,s->trace_recording_id,kind,rt_target,write,compute,dres);
         if(!azbk.valid){
             LONG row=InterlockedIncrement(&azbk_reject_rows);
             if(row<=16||row%600==0)log_msg("SR BOKEH_LINEAGE_INVALID row=%ld resolve=%llu recording=%llu method=%s reason=%s rtTarget=%d write=%p kind=%d",
@@ -249,6 +240,7 @@ static void azbk_note_work(ID3D12GraphicsCommandList *cl,const ListState *s,cons
         }
     }
     ReleaseSRWLockExclusive(&azt_lock);
+    if(copy_slot<AZBK_COPIES)azbk_copy_commit(copy_slot,cl,copy_rec,copy_recorded);
 }
 static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const char *method,ID3D12Resource *dst,ID3D12Resource *src,UINT a,UINT b,UINT c,UINT d){
     aznur_note_work_named(s,method,dst,src);
@@ -261,7 +253,8 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
         unsigned kind=AZTAIL_OTHER;uintptr_t target=0;
         if(!strcmp(method,"ClearRenderTargetView")&&d==1){kind=AZTAIL_CLEAR;target=(uintptr_t)dst;}
         else if(!strcmp(method,"DrawInstanced")&&a==3&&b==1&&!c&&!d&&s->num_rtv==1){
-            const ViewEntry *r=view_find(s->rtv[0].ptr);
+            ViewEntry rb;
+            const ViewEntry *r=view_find(s->rtv[0].ptr,&rb)?&rb:NULL;
             if(r){kind=AZTAIL_FINAL;target=(uintptr_t)r->resource;}
         }
         azvis_tail_work(&s->trace_tail,s->trace_work_seq,kind,target);
@@ -277,14 +270,17 @@ static void visible_count_work(ID3D12GraphicsCommandList *cl,ListState *s,const 
     if(!visible_work_detail_enabled()||!s->trace_watch_active||s->trace_watch_count>=64)return;
     ++s->trace_watch_count;
     AcquireSRWLockShared(&azt_lock);
-    const ViewEntry *rt=s->num_rtv?view_find(s->rtv[0].ptr):NULL,*ds=s->has_dsv?view_find(s->dsv.ptr):NULL;
+    ViewEntry rtb,dsb;
+    const ViewEntry *rt=(s->num_rtv&&view_find(s->rtv[0].ptr,&rtb))?&rtb:NULL;
+    const ViewEntry *ds=(s->has_dsv&&view_find(s->dsv.ptr,&dsb))?&dsb:NULL;
     AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     log_msg("VISIBLE WORK resolve=%llu list=%p recording=%llu work=%llu method=%s dst=%p src=%p pso=%p ps=%08lx-%08lx-%08lx-%08lx root=%p rtv=%p dsv=%p argc=%u,%u,%u,%u qpc=%lld",
         s->trace_watch_resolve,(void *)cl,s->trace_recording_id,s->trace_work_seq,method,(void *)dst,(void *)src,(void *)s->pso,
         (unsigned long)(p?p->hash[0]:0),(unsigned long)(p?p->hash[1]:0),(unsigned long)(p?p->hash[2]:0),(unsigned long)(p?p->hash[3]:0),
         (void *)s->trace_graphics_rs,rt?(void *)rt->resource:NULL,ds?(void *)ds->resource:NULL,a,b,c,d,azvis_qpc());
     if(s->num_rtv>1)for(UINT i=1;i<s->num_rtv&&i<8;++i){
-        const ViewEntry *r=view_find(s->rtv[i].ptr);
+        ViewEntry rb;
+        const ViewEntry *r=view_find(s->rtv[i].ptr,&rb)?&rb:NULL;
         log_msg("VISIBLE WORK_RTV resolve=%llu recording=%llu work=%llu slot=%u resource=%p",s->trace_watch_resolve,s->trace_recording_id,s->trace_work_seq,i,r?(void *)r->resource:NULL);
     }
     if(!strcmp(method,"DrawInstanced")||!strcmp(method,"DrawIndexedInstanced")||!strcmp(method,"Dispatch")){
@@ -490,6 +486,10 @@ static void visible_trace_submit(ID3D12CommandQueue *q,UINT n,ID3D12CommandList 
 static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int indexed,UINT first,INT base,UINT first_instance){
     azno_draw(cl,s,count,instances,indexed);
     if(dlss_sr_play_mode()||!azvis_observing()||!s||s->num_rtv!=1)return;
+    if(!InterlockedCompareExchange(&azdbg_active_flag,0,0)){
+        LONGLONG deadline=InterlockedCompareExchange64(&azdbg_lineage_deadline_ms,0,0);
+        if(!deadline||(LONGLONG)GetTickCount64()>=deadline)return;
+    }
     uintptr_t hud=0;unsigned long long hud_resolve=0;
     uintptr_t sources[AZVIS_EVENTS];unsigned long long resolves[AZVIS_EVENTS];unsigned source_count=0;
     AzvisChainIdentity chains[AZVIS_CHAINS];
@@ -510,7 +510,8 @@ static void visible_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT c
     AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
     if(!t||!t->res||!p)goto done;
     if(hud_window&&hud==(uintptr_t)t->res&&hud_resolve==azt_frame&&p->blend_enabled){
-        const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;
+        ViewEntry dsvb;
+        const ViewEntry *dsv=(s->has_dsv&&view_find(s->dsv.ptr,&dsvb))?&dsvb:NULL;
         log_msg("VISIBLE HUD_DRAW resolve=%llu list=%p recording=%llu target=%p root=%p pso=%p ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx count=%u instances=%u indexed=%d first=%u base=%d firstInstance=%u depth=%d dsv=%p dsvFmt=%d dsvSize=%ux%u viewport=%.2f,%.2f,%.2f,%.2f scissor=%ld,%ld,%ld,%ld cbvMask=0x%016llx",
             azt_frame,(void *)cl,s->trace_recording_id,(void *)t->res,(void *)s->trace_graphics_rs,(void *)s->pso,
             (unsigned long)p->hash[0],(unsigned long)p->hash[1],(unsigned long)p->hash[2],(unsigned long)p->hash[3],

@@ -15,23 +15,47 @@ static void *real_exports[EXPORT_COUNT];
 static HMODULE system_dxgi;
 
 HMODULE proxy_system_dxgi(void) {
-    if (!system_dxgi) {
+    HMODULE cur = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)&system_dxgi, NULL, NULL);
+    if (!cur) {
         wchar_t path[MAX_PATH];
         UINT n = GetSystemDirectoryW(path, MAX_PATH - 16);
+        if (!n || n >= MAX_PATH - 16) {
+            return NULL;
+        }
         lstrcpyW(path + n, L"\\dxgi.dll");
-        system_dxgi = LoadLibraryExW(path, NULL, 0);
+        HMODULE loaded = LoadLibraryExW(path, NULL, 0);
+        if (!loaded) {
+            return NULL;
+        }
+        HMODULE prev = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)&system_dxgi, loaded, NULL);
+        if (prev) {
+            FreeLibrary(loaded);
+            cur = prev;
+        } else {
+            cur = loaded;
+        }
     }
-    return system_dxgi;
+    return cur;
 }
 
 void *proxy_resolve(unsigned index) {
     if (index >= EXPORT_COUNT) {
         return NULL;
     }
-    if (!real_exports[index] && proxy_system_dxgi()) {
-        real_exports[index] = (void *)GetProcAddress(system_dxgi, export_names[index]);
+    void *fn = InterlockedCompareExchangePointer((PVOID volatile *)&real_exports[index], NULL, NULL);
+    if (!fn) {
+        HMODULE m = proxy_system_dxgi();
+        if (!m) {
+            return NULL;
+        }
+        void *proc = (void *)GetProcAddress(m, export_names[index]);
+        if (!proc) {
+            return NULL;
+        }
+        void *prev = InterlockedCompareExchangePointer((PVOID volatile *)&real_exports[index], proc, NULL);
+        fn = prev ? prev : proc;
     }
-    return real_exports[index];
+    return fn;
 }
 
 /* Saves the argument registers, resolves export eax, restores them and tail-jumps. */

@@ -9,6 +9,7 @@
 #include "fh2_lifecycle_policy.h"
 #include "visible_sr.inl"
 #include "native_output_trace.inl"
+static volatile LONG64 azdbg_lineage_deadline_ms;
 #include "visible_trace.inl"
 #include "hdr_contract.inl"
 #include "native_ui_replay.inl"
@@ -225,6 +226,8 @@ static void debug_motion_gap_capture(uint64_t now,uint64_t resolve){
 }
 static int debug_trace_begin_locked(uint64_t now) {
     if(!azdebug_begin(&azdbg,azdbg_limit,now,azdbg_ms))return 0;
+    InterlockedExchange(&azdbg_active_flag,1);
+    if(azdbg.id==1)InterlockedExchange64(&azdbg_lineage_deadline_ms,(LONGLONG)(now+azvis_ms+1000u));
     if(azvis_enabled&&azdbg.id==1){InterlockedExchange(&azvis_trace_active,1);log_msg("VISIBLE TRIAL_BEGIN firstResolveAfter=%llu qpc=%lld retainedSwapchainRefs=0",azt_frame,azvis_qpc());}
     azt_budget=4000;azt_resolve_logs=64;azt_copy_logs=0;
     azdbg_geometry=64;azdbg_velocity=64;azdbg_aux=2048;azdbg_aux_warned=0;
@@ -266,6 +269,8 @@ static void debug_trace_poll(void) {
         /* Require native chain readiness, never the diagnostics-only fallback. */
         if(azvis_enabled&&dlss_sr_play_available()&&azdebug_auto_scene_due(&azdbg,&azpv_auto_scene,&azpv_ready,azt_frame,now,0,azdbg_auto_warmup,1)){
             azdbg.id=1;azdbg.started_ms=now;azdbg.active=0;
+            InterlockedExchange(&azdbg_active_flag,0);
+            InterlockedExchange64(&azdbg_lineage_deadline_ms,(LONGLONG)(now+azvis_ms+1000u));
             InterlockedExchange(&azvis_trace_active,1);
             log_msg("SR PLAY_BEGIN resolve=%llu nativeChain=1 duration=unbounded capture=0",azt_frame);
         }
@@ -273,6 +278,7 @@ static void debug_trace_poll(void) {
         int trigger=azdebug_auto_trigger(&azdbg,&azpv_auto_scene,&azpv_auto_sr,&azpv_ready,azt_frame,now,azdbg_auto_resolve,azdbg_auto_warmup,azdbg_gate_required,azdbg_gate_open);
         if(trigger&&azvis_owned_session){
             azdbg.id=1;azdbg.started_ms=now;
+            InterlockedExchange64(&azdbg_lineage_deadline_ms,(LONGLONG)(now+azvis_ms+1000u));
             notify_gameplay=azdbg_native_gate;
             InterlockedExchange(&azvis_trace_active,1);
             log_msg("VISIBLE OWNED_SESSION_BEGIN firstResolveAfter=%llu trigger=%s qpc=%lld",
@@ -325,13 +331,14 @@ static void debug_trace_toggle(void) {
     if(started)debug_rdc_trigger(now);
 }
 static void debug_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,int role) {
-    if(!dlss_sr_debug_mode() || !s || !count)return;
+    if(!dlss_sr_debug_mode() || !s || !count || !InterlockedCompareExchange(&azdbg_active_flag,0,0))return;
     AcquireSRWLockExclusive(&azt_lock);
     if(!azdbg.active)goto done;
     /* A small, deduplicated set of actual depth-using draw dimensions.
        This is deliberately distinct from the HDR resolve viewport. */
-    const ViewEntry *c=s->num_rtv?view_find(s->rtv[0].ptr):NULL;
-    const ViewEntry *d=s->has_dsv?view_find(s->dsv.ptr):NULL;
+    ViewEntry cb,db;
+    const ViewEntry *c=(s->num_rtv&&view_find(s->rtv[0].ptr,&cb))?&cb:NULL;
+    const ViewEntry *d=(s->has_dsv&&view_find(s->dsv.ptr,&db))?&db:NULL;
     if(role!=ROLE_NONE){
         AztPso pso_meta;AztPso *p=azt_pso_get(s->pso,&pso_meta);
         if(azdbg_aux_locked()){
@@ -377,7 +384,7 @@ done:
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static void debug_trace_copy(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,ID3D12Resource *src,const char *kind) {
-    if(!dlss_sr_debug_mode()||!dst||!src)return;
+    if(!dlss_sr_debug_mode()||!dst||!src||!InterlockedCompareExchange(&azdbg_active_flag,0,0))return;
     AcquireSRWLockExclusive(&azt_lock);
     if(azdbg.active){
         D3D12_RESOURCE_DESC a,b;
@@ -389,7 +396,7 @@ static void debug_trace_copy(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,I
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static void debug_trace_dispatch(ID3D12GraphicsCommandList *cl,UINT x,UINT y,UINT z) {
-    if(!dlss_sr_debug_mode())return;
+    if(!dlss_sr_debug_mode()||!InterlockedCompareExchange(&azdbg_active_flag,0,0))return;
     ListState *s=state_for(cl);
     AcquireSRWLockExclusive(&azt_lock);
     if(azdbg_aux_locked()){
@@ -413,13 +420,15 @@ static void STDMETHODCALLTYPE dbg_execute(ID3D12CommandQueue *q,UINT n,ID3D12Com
         AzftEntry *sdk=azft_begin(AZFT_SDK_REGISTER_QUEUE,q,NULL,NULL,0,0,0,0);
         azsl_register_queue(q);azft_end(sdk,S_OK);
     }
-    AcquireSRWLockExclusive(&azt_lock);
-    if(azdbg_aux_locked()){
-        log_msg("DEBUG SUBMIT id=%u resolve=%llu queue=%p count=%u",azdbg.id,azt_frame,(void *)q,n);
-        for(UINT i=0;lists&&i<n&&i<32;++i)log_msg("DEBUG SUBMIT_LIST id=%u queue=%p index=%u list=%p",azdbg.id,(void *)q,i,(void *)lists[i]);
-        if(n>32)log_msg("DEBUG TRUNCATED id=%u section=submit_list",azdbg.id);
+    if(InterlockedCompareExchange(&azdbg_active_flag,0,0)){
+        AcquireSRWLockExclusive(&azt_lock);
+        if(azdbg_aux_locked()){
+            log_msg("DEBUG SUBMIT id=%u resolve=%llu queue=%p count=%u",azdbg.id,azt_frame,(void *)q,n);
+            for(UINT i=0;lists&&i<n&&i<32;++i)log_msg("DEBUG SUBMIT_LIST id=%u queue=%p index=%u list=%p",azdbg.id,(void *)q,i,(void *)lists[i]);
+            if(n>32)log_msg("DEBUG TRUNCATED id=%u section=submit_list",azdbg.id);
+        }
+        ReleaseSRWLockExclusive(&azt_lock);
     }
-    ReleaseSRWLockExclusive(&azt_lock);
     visible_work_submit(q,n,lists);
     preview_execute(q,n,lists,dbg_real_execute);
     visible_trace_submit(q,n,lists);
@@ -428,17 +437,21 @@ static void STDMETHODCALLTYPE dbg_execute(ID3D12CommandQueue *q,UINT n,ID3D12Com
 static HRESULT STDMETHODCALLTYPE dbg_signal(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value) {
     AzftEntry *call=azft_begin(AZFT_QUEUE_SIGNAL,q,NULL,f,value,0,0,0);
     HRESULT hr=dbg_real_signal(q,f,value);azft_end(call,hr);
-    AcquireSRWLockExclusive(&azt_lock);
-    if(azdbg_aux_locked())log_msg("DEBUG SIGNAL id=%u queue=%p fence=%p value=%llu hr=%08lx",azdbg.id,(void *)q,(void *)f,(unsigned long long)value,(unsigned long)hr);
-    ReleaseSRWLockExclusive(&azt_lock);
+    if(InterlockedCompareExchange(&azdbg_active_flag,0,0)){
+        AcquireSRWLockExclusive(&azt_lock);
+        if(azdbg_aux_locked())log_msg("DEBUG SIGNAL id=%u queue=%p fence=%p value=%llu hr=%08lx",azdbg.id,(void *)q,(void *)f,(unsigned long long)value,(unsigned long)hr);
+        ReleaseSRWLockExclusive(&azt_lock);
+    }
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE dbg_wait(ID3D12CommandQueue *q,ID3D12Fence *f,UINT64 value) {
     AzftEntry *call=azft_begin(AZFT_QUEUE_WAIT,q,NULL,f,value,0,0,0);
     HRESULT hr=dbg_real_wait(q,f,value);azft_end(call,hr);
-    AcquireSRWLockExclusive(&azt_lock);
-    if(azdbg_aux_locked())log_msg("DEBUG WAIT id=%u queue=%p fence=%p value=%llu hr=%08lx",azdbg.id,(void *)q,(void *)f,(unsigned long long)value,(unsigned long)hr);
-    ReleaseSRWLockExclusive(&azt_lock);
+    if(InterlockedCompareExchange(&azdbg_active_flag,0,0)){
+        AcquireSRWLockExclusive(&azt_lock);
+        if(azdbg_aux_locked())log_msg("DEBUG WAIT id=%u queue=%p fence=%p value=%llu hr=%08lx",azdbg.id,(void *)q,(void *)f,(unsigned long long)value,(unsigned long)hr);
+        ReleaseSRWLockExclusive(&azt_lock);
+    }
     return hr;
 }
 static void debug_trace_queue_hook(ID3D12CommandQueue *q,const D3D12_COMMAND_QUEUE_DESC *desc) {

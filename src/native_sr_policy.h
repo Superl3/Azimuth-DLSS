@@ -16,8 +16,12 @@ static inline int azp_fg_start(AzPresentationMode m,unsigned requested){return a
 /* Only the known FH2 game chain request is eligible. The request is not
    proof of its actual buffers. The native DXGI path never rewrites it. */
 enum { AZNP_BUFFERS=3, AZNP_RGB10=24, AZNP_FLIP_DISCARD=4, AZNP_SDR=0, AZNP_HDR=12 };
+static inline int aznp_candidate_for(unsigned w,unsigned h,unsigned count,unsigned fmt,unsigned effect,int windowed,unsigned rw,unsigned rh,unsigned ow,unsigned oh){
+    int size_ok=(rw&&rh&&w==rw&&h==rh)||(ow&&oh&&w==ow&&h==oh);
+    return size_ok&&count==AZNP_BUFFERS&&fmt==AZNP_RGB10&&effect==AZNP_FLIP_DISCARD&&windowed;
+}
 static inline int aznp_candidate(unsigned w,unsigned h,unsigned count,unsigned fmt,unsigned effect,int windowed){
-    return ((w==2592&&h==1080)||(w==3840&&h==1600))&&count==AZNP_BUFFERS&&fmt==AZNP_RGB10&&effect==AZNP_FLIP_DISCARD&&windowed;
+    return aznp_candidate_for(w,h,count,fmt,effect,windowed,2592u,1080u,3840u,1600u);
 }
 typedef struct {uintptr_t address;uint64_t lifetime;} AzNativeBuffer;
 typedef struct {

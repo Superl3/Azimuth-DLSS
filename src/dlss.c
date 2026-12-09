@@ -40,11 +40,13 @@ static int ngx_use_native_interfaces;
 static ID3D12Device *device;
 static UINT ctx_w, ctx_h;
 static ID3D12Resource *out_tex;
+static ID3D12Resource *retired_out[8];
+static unsigned retired_out_age[8];
 static int out_failed;
 
 static volatile LONG enabled = 1;
-static int need_reset = 1;
-static int jitter_live;              /* DLSS ran last frame, so jitter the scene */
+static volatile LONG need_reset = 1;
+static volatile LONG jitter_live;              /* DLSS ran last frame, so jitter the scene */
 static int phase_count = 16;
 static int jitter_index;
 static float jx, jy;                 /* jitter for the frame being recorded */
@@ -371,27 +373,31 @@ int dlss_owned_apply_sr(void){
     /* Render-thread boundary. Do not clear sr_blocked, metadata, or
        other permanent safety failures. A skipped transition frame
        cannot donate motion/history to the new epoch. */
-    need_reset=1;jitter_live=0;jitter_used=0;
+    InterlockedExchange(&need_reset,1);InterlockedExchange(&jitter_live,0);jitter_used=0;
     InterlockedExchange(&sr_route_visible,0);
     InterlockedExchange(&sr_owned_applied,requested);
     log_msg("SR USER_APPLIED enabled=%d epoch=%lu reset=1 skipTransitionResolve=1",!(requested&1),(unsigned long)requested);
     return 1;
 }
 int dlss_enabled(void) {
-    return enabled&&(!sr_play||dlss_sr_play_available())&&dlss_owned_sr_active();
+    return InterlockedCompareExchange(&enabled, 0, 0) && (!sr_play || dlss_sr_play_available()) && dlss_owned_sr_active();
 }
 
 void dlss_toggle(void) {
-    enabled = !enabled;
-    need_reset = 1;
-    jitter_live = 0;
+    LONG old, next;
+    do {
+        old = InterlockedCompareExchange(&enabled, 0, 0);
+        next = !old;
+    } while (InterlockedCompareExchange(&enabled, next, old) != old);
+    InterlockedExchange(&need_reset, 1);
+    InterlockedExchange(&jitter_live, 0);
     InterlockedExchange(&sr_route_visible,0);
-    log_msg("DLAA %s", enabled ? "ON" : "OFF");
+    log_msg("DLAA %s", next ? "ON" : "OFF");
 }
 
 
 int dlss_jitter(float *x, float *y) {
-    if (!dlss_enabled() || !jitter_live || !ngx_ready || sr_trace_only || (sr_mode == AZSR_PROBE && !(sr_preview_mode&&sr_preview_jitter)) || sr_blocked) {
+    if (!dlss_enabled() || !InterlockedCompareExchange(&jitter_live, 0, 0) || !ngx_ready || sr_trace_only || (sr_mode == AZSR_PROBE && !(sr_preview_mode&&sr_preview_jitter)) || sr_blocked) {
         return 0;
     }
     *x = jx;
@@ -446,9 +452,16 @@ static int ensure_ready(UINT w, UINT h) {
         ngx_ready = 1;
     }
     if (out_tex) {
-        /* Size change: in-flight work may still use the old texture, so it is leaked rather
-           than released mid-frame. Rare (only when the render size changes). */
         log_msg("DLSS: render size changed to %ux%u", w, h);
+        if (!sr_owned_runtime) {
+            for (int i = 0; i < 8; ++i) {
+                if (!retired_out[i]) {
+                    retired_out[i] = out_tex;
+                    retired_out_age[i] = 0;
+                    break;
+                }
+            }
+        }
         out_tex = NULL;
     }
     D3D12_HEAP_PROPERTIES hp;
@@ -475,7 +488,7 @@ static int ensure_ready(UINT w, UINT h) {
     ID3D12Resource_SetName(out_tex, sr_mode >= AZSR_PROBE ? L"AzimuthSR Experimental Output" : L"AzimuthDLAA Output");
     ctx_w = w;
     ctx_h = h;
-    need_reset = 1;
+    InterlockedExchange(&need_reset, 1);
     return 1;
 }
 
@@ -711,7 +724,7 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
                 log_msg("SR PADDED COPIED %ux%u -> %ux%u (verify downstream sampling)", w,h,ow,oh);
             else log_msg("DLAA active at %ux%u", w, h);
         }
-        need_reset = 0;
+        InterlockedExchange(&need_reset, 0);
         /* Next frame's jitter. Advancing here ties the sequence to rendered scenes. */
         next_jitter();
         jitter_used = 0;
@@ -720,10 +733,18 @@ int dlss_run(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, D3D12_RESOURC
 }
 
 void dlss_end_frame(int ran) {
-    jitter_live = ran && enabled;
+    InterlockedExchange(&jitter_live, (ran && InterlockedCompareExchange(&enabled, 0, 0)) ? 1 : 0);
+    if (!sr_owned_runtime) {
+        for (int i = 0; i < 8; ++i) {
+            if (retired_out[i] && ++retired_out_age[i] > 8) {
+                ID3D12Resource_Release(retired_out[i]);
+                retired_out[i] = NULL;
+            }
+        }
+    }
     if (!ran) {
         if (sr_mode == AZSR_ROUTE) InterlockedExchange(&sr_route_visible,0);
-        need_reset = 1;
+        InterlockedExchange(&need_reset, 1);
         jitter_used = 0;
     }
 }

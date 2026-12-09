@@ -43,7 +43,9 @@ int main(void) {
     assert(!azfh2_small_final(3840,1600,2592,1080,3840,1600));
     assert(!azfh2_small_final(0,256,2592,1080,3840,1600));
     assert(!azfh2_small_final(UINT64_MAX,256,2592,1080,3840,1600));
-    assert(!azfh2_small_final(512,256,1280,720,1920,1080));
+    assert(azfh2_small_final(512,256,1280,720,1920,1080));
+    assert(!azfh2_small_final(512,256,1920,1080,1920,1080));
+    assert(!azfh2_small_final(512,256,1280,720,8192,4320));
     assert(azsr_preset("default")==0&&azsr_preset("J")==10&&azsr_preset("k")==11&&azsr_preset("L")==12&&azsr_preset("M")==13);
     assert(azsr_preset("B")==-1&&azsr_preset("Kjunk")==-1);
     AzSRSize r = {2560, 1067}, o = {3840, 1600};

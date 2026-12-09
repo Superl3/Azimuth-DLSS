@@ -10,6 +10,8 @@
 #include <d3d12.h>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <mutex>
 
 #include "nvsdk_ngx.h"
 #include "nvsdk_ngx_helpers.h"
@@ -17,6 +19,7 @@
 
 #define EXPORT extern "C" __declspec(dllexport)
 
+static std::mutex g_ngx_mutex;
 static ID3D12Device *g_device;
 static NVSDK_NGX_Parameter *g_params;     // owned by NGX, not released by us
 static NVSDK_NGX_Handle *g_feature;
@@ -25,12 +28,15 @@ static int g_quality;
 static bool g_ready;
 static unsigned long long g_calls;
 static int g_preset;
+static wchar_t g_dir[MAX_PATH];
 static AzSRGuideOptions g_guides={0,0,1,1,1,1};
 EXPORT int azngx_set_sr_guides(const AzSRGuideOptions *g){
+    std::lock_guard<std::mutex> guard(g_ngx_mutex);
     if(g_feature||!g||!azsr_guides_valid(*g))return 0;
     g_guides=*g;return 1;
 }
 EXPORT int azngx_set_sr_preset(int preset){
+    std::lock_guard<std::mutex> guard(g_ngx_mutex);
     if(g_feature||(preset!=0&&(preset<10||preset>13)))return 0;
     g_preset=preset;return 1;
 }
@@ -40,7 +46,7 @@ struct Retired {
     NVSDK_NGX_Handle *h;
     unsigned long long at;
 };
-static Retired g_retired[4];
+static Retired g_retired[16];
 
 static void release_retired(bool force) {
     for (auto &r : g_retired) {
@@ -52,7 +58,7 @@ static void release_retired(bool force) {
 }
 
 EXPORT const char *azngx_result_string(int result) {
-    static char buf[160];
+    thread_local char buf[160];
     const wchar_t *w = GetNGXResultAsString((NVSDK_NGX_Result)result);
     if (!w || !WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr)) {
         return "unknown";
@@ -63,23 +69,35 @@ EXPORT const char *azngx_result_string(int result) {
 // Returns 1 when DLSS Super Resolution is usable. `dir` is the folder holding nvngx_dlss.dll
 // (the Azimuth folder); NGX also uses it as its data/log path.
 EXPORT int azngx_init(ID3D12Device *device, const wchar_t *dir, int *ngx_result) {
+    std::lock_guard<std::mutex> guard(g_ngx_mutex);
     if (g_ready) {
+        if (ngx_result) *ngx_result = (int)NVSDK_NGX_Result_Success;
         return 1;
     }
+    if (!device || !dir) {
+        if (ngx_result) *ngx_result = (int)NVSDK_NGX_Result_FAIL_InvalidParameter;
+        return 0;
+    }
+    size_t dir_len = wcslen(dir);
+    if (dir_len == 0 || dir_len >= MAX_PATH) {
+        if (ngx_result) *ngx_result = (int)NVSDK_NGX_Result_FAIL_InvalidParameter;
+        return 0;
+    }
+    memcpy(g_dir, dir, (dir_len + 1) * sizeof(wchar_t));
     static const wchar_t *paths[1];
-    paths[0] = dir;
+    paths[0] = g_dir;
     NVSDK_NGX_FeatureCommonInfo info = {};
     info.PathListInfo.Path = paths;
     info.PathListInfo.Length = 1;
 
     NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID("b4c6e1f2-3a7d-4e59-8c21-6f0a9d2e7b13",
-                                                             NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", dir, device, &info);
-    *ngx_result = (int)r;
+                                                             NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", g_dir, device, &info);
+    if (ngx_result) *ngx_result = (int)r;
     if (NVSDK_NGX_FAILED(r)) {
         return 0;
     }
     r = NVSDK_NGX_D3D12_GetCapabilityParameters(&g_params);
-    *ngx_result = (int)r;
+    if (ngx_result) *ngx_result = (int)r;
     if (NVSDK_NGX_FAILED(r) || !g_params) {
         NVSDK_NGX_D3D12_Shutdown1(device);
         return 0;
@@ -88,7 +106,7 @@ EXPORT int azngx_init(ID3D12Device *device, const wchar_t *dir, int *ngx_result)
     g_params->Get(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
     g_params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
     if (needs_driver || !available) {
-        *ngx_result = (int)NVSDK_NGX_Result_FAIL_OutOfDate;
+        if (ngx_result) *ngx_result = (int)NVSDK_NGX_Result_FAIL_OutOfDate;
         NVSDK_NGX_D3D12_Shutdown1(device);
         return 0;
     }
@@ -123,13 +141,14 @@ EXPORT int azngx_evaluate_sr(ID3D12GraphicsCommandList *cl, ID3D12Resource *colo
                               ID3D12Resource *mv, ID3D12Resource *out, unsigned w, unsigned h,
                               unsigned ow, unsigned oh, int quality, float jx, float jy,
                               float mv_scale_x, float mv_scale_y, int reset, int *ngx_result) {
+    std::lock_guard<std::mutex> guard(g_ngx_mutex);
     if (!g_ready) {
-        *ngx_result = (int)NVSDK_NGX_Result_FAIL_NotInitialized;
+        if (ngx_result) *ngx_result = (int)NVSDK_NGX_Result_FAIL_NotInitialized;
         return 0;
     }
     if (!w || !h || !ow || !oh || quality < AZSR_NATIVE || quality > AZSR_ULTRA_PERFORMANCE ||
         (quality == AZSR_NATIVE ? (w != ow || h != oh) : (w >= ow || h >= oh))) {
-        *ngx_result = (int)NVSDK_NGX_Result_FAIL_InvalidParameter;
+        if (ngx_result) *ngx_result = (int)NVSDK_NGX_Result_FAIL_InvalidParameter;
         return 0;
     }
     ++g_calls;
@@ -208,7 +227,7 @@ EXPORT int azngx_evaluate_sr(ID3D12GraphicsCommandList *cl, ID3D12Resource *colo
     ep.InPreExposure = quality==AZSR_NATIVE?1.0f:g_guides.pre_exposure;
     ep.InExposureScale = quality==AZSR_NATIVE?1.0f:g_guides.exposure_scale;
     NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSS_EXT(cl, g_feature, g_params, &ep);
-    *ngx_result = (int)r;
+    if (ngx_result) *ngx_result = (int)r;
     return NVSDK_NGX_SUCCEED(r) ? 1 : 0;
 }
 
@@ -221,6 +240,7 @@ EXPORT int azngx_evaluate(ID3D12GraphicsCommandList *cl, ID3D12Resource *color, 
 }
 
 EXPORT void azngx_shutdown(void) {
+    std::lock_guard<std::mutex> guard(g_ngx_mutex);
     if (!g_ready) {
         return;
     }

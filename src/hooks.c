@@ -34,17 +34,19 @@ static int azperf_compact_owned(void){
     return InterlockedCompareExchange(&azperf_compact_log,0,0)!=0&&dlss_owned_runtime_supported();
 }
 static int azperf_log_detail(const char *fmt){
-    static const char *const prefixes[]={
-        "POSTFX HDR_REQ ","POSTFX HDR_CONTRACT ","PREVIEW POSTFX_GATE ",
-        "PREVIEW BATCH ","PREVIEW SUBMITTED ","VISIBLE FINAL_CANDIDATE ",
-        "VISIBLE TARGET_SUBMITTED ","POSTFX REPLAY RECORDED ",
-        "POSTFX SR_PRODUCER ","POSTFX SR_DEPENDENCY ","POSTFX SR_DEPENDENCY_SUBMIT ",
-        "VISIBLE HDR_BINDINGS ","PREVIEW GROUP "
+    #define AZPFX(s) {s,sizeof(s)-1}
+    static const struct {const char *s;size_t len;} prefixes[]={
+        AZPFX("POSTFX HDR_REQ "),AZPFX("POSTFX HDR_CONTRACT "),AZPFX("PREVIEW POSTFX_GATE "),
+        AZPFX("PREVIEW BATCH "),AZPFX("PREVIEW SUBMITTED "),AZPFX("VISIBLE FINAL_CANDIDATE "),
+        AZPFX("VISIBLE TARGET_SUBMITTED "),AZPFX("POSTFX REPLAY RECORDED "),
+        AZPFX("POSTFX SR_PRODUCER "),AZPFX("POSTFX SR_DEPENDENCY "),AZPFX("POSTFX SR_DEPENDENCY_SUBMIT "),
+        AZPFX("VISIBLE HDR_BINDINGS "),AZPFX("PREVIEW GROUP ")
     };
+    #undef AZPFX
     static volatile LONG64 rows[ARRAYSIZE(prefixes)];
     if(!InterlockedCompareExchange(&azperf_compact_log,0,0))return 1;
     for(unsigned i=0;i<ARRAYSIZE(prefixes);++i){
-        if(!strncmp(fmt,prefixes[i],strlen(prefixes[i]))){
+        if(!strncmp(fmt,prefixes[i].s,prefixes[i].len)){
             LONG64 n=InterlockedIncrement64(&rows[i]);
             return n<=32||(n%512)==0;
         }
@@ -91,17 +93,28 @@ void log_msg(const char *fmt, ...) {
 
 /* ---------------------------------------------------------------- patching */
 
+static SRWLOCK patch_lock = SRWLOCK_INIT;
+
 static void patch_slot(void **slot, void *hook, void **original) {
-    if (*slot == hook) {
+    if (!slot || !hook) {
         return;
     }
-    DWORD old;
-    VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old);
-    if (original && !*original) {
-        *original = *slot;
+    if (InterlockedCompareExchangePointer(slot, NULL, NULL) == hook) {
+        return;
     }
-    *slot = hook;
-    VirtualProtect(slot, sizeof(void *), old, &old);
+    AcquireSRWLockExclusive(&patch_lock);
+    void *cur = *slot;
+    if (cur != hook) {
+        DWORD old = 0;
+        if (VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old)) {
+            if (original) {
+                InterlockedCompareExchangePointer(original, cur, NULL);
+            }
+            InterlockedExchangePointer(slot, hook);
+            VirtualProtect(slot, sizeof(void *), old, &old);
+        }
+    }
+    ReleaseSRWLockExclusive(&patch_lock);
 }
 
 #define VT_SLOT(obj, Vtbl, Method) ((void **)&((Vtbl *)(*(void **)(obj)))->Method)
@@ -114,6 +127,7 @@ typedef HRESULT(WINAPI *PFN_Compile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_M
 
 static SRWLOCK pso_lock = SRWLOCK_INIT;
 static ID3D12Device *g_device;
+static volatile LONG g_device_hooked;
 
 /* Opt-in sampler creation only. A dynamic anisotropic wrap sampler is
    a candidate for tiled world textures, not proof of its shader/material.
@@ -540,8 +554,8 @@ typedef struct {
     BOOL dsv_scene;      /* the scene depth buffer is bound: viewports get the DLSS jitter */
     BOOL vp_jittered;
     UINT num_vp, num_sc;
-    D3D12_VIEWPORT vp[4]; /* as the game set them (unjittered) */
-    D3D12_RECT sc[4];
+    D3D12_VIEWPORT vp[16]; /* as the game set them (unjittered) */
+    D3D12_RECT sc[16];
     UINT num_heaps;
     ID3D12DescriptorHeap *heaps[2];
     uint64_t trace_heap_generation[2],trace_graphics_root_id,trace_compute_root_id;
@@ -594,11 +608,25 @@ static uint64_t mt_take_gap_capture(void);
 
 /* ---------------------------------------------------------------- view map */
 
+static SRWLOCK view_lock = SRWLOCK_INIT;
+
 static UINT view_hash(SIZE_T handle) {
     return (UINT)(((UINT64)handle * 0x9E3779B97F4A7C15ull) >> 50) & (MAX_VIEWS - 1);
 }
 
 static void view_record(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource *res, DXGI_FORMAT view_format) {
+    UINT w = 0, ht = 0;
+    DXGI_FORMAT f = view_format;
+    if (res) {
+        D3D12_RESOURCE_DESC d;
+        res->lpVtbl->GetDesc(res, &d);
+        w = (UINT)d.Width;
+        ht = d.Height;
+        if (f == DXGI_FORMAT_UNKNOWN) {
+            f = d.Format;
+        }
+    }
+    AcquireSRWLockExclusive(&view_lock);
     UINT i = view_hash(h.ptr);
     ViewEntry *e = NULL;
     for (UINT k = 0; k < 32; ++k) {
@@ -611,36 +639,144 @@ static void view_record(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource *res, DXGI
     if (!e) {
         e = &views[i]; /* evict */
     }
-    UINT w = 0, ht = 0;
-    DXGI_FORMAT f = view_format;
-    if (res) {
-        D3D12_RESOURCE_DESC d;
-        res->lpVtbl->GetDesc(res, &d);
-        w = (UINT)d.Width;
-        ht = d.Height;
-        if (f == DXGI_FORMAT_UNKNOWN) {
-            f = d.Format;
-        }
-    }
     e->format = f;
     e->width = w;
     e->height = ht;
     e->resource = res;
     e->handle = h.ptr;
+    ReleaseSRWLockExclusive(&view_lock);
 }
 
-static const ViewEntry *view_find(SIZE_T handle) {
+static int view_find(SIZE_T handle, ViewEntry *out) {
+    if (!handle || !out) {
+        return 0;
+    }
+    AcquireSRWLockShared(&view_lock);
     UINT i = view_hash(handle);
     for (UINT k = 0; k < 32; ++k) {
         const ViewEntry *c = &views[(i + k) & (MAX_VIEWS - 1)];
         if (c->handle == handle) {
-            return c;
+            if (!c->resource) {
+                ReleaseSRWLockShared(&view_lock);
+                return 0;
+            }
+            *out = *c;
+            ReleaseSRWLockShared(&view_lock);
+            return 1;
         }
         if (!c->handle) {
             break;
         }
     }
-    return NULL;
+    ReleaseSRWLockShared(&view_lock);
+    return 0;
+}
+
+static void view_put_locked(SIZE_T handle, const ViewEntry *src) {
+    UINT i = view_hash(handle);
+    ViewEntry *e = NULL;
+    for (UINT k = 0; k < 32; ++k) {
+        ViewEntry *c = &views[(i + k) & (MAX_VIEWS - 1)];
+        if (c->handle == handle || !c->handle) {
+            e = c;
+            break;
+        }
+    }
+    if (!e) {
+        if (!src) {
+            return;
+        }
+        e = &views[i]; /* evict */
+    }
+    if (src) {
+        e->format = src->format;
+        e->width = src->width;
+        e->height = src->height;
+        e->resource = src->resource;
+        e->handle = handle;
+    } else if (e->handle == handle) {
+        /* Keep handle non-zero to preserve linear-probe chains for colliding keys. */
+        e->resource = NULL;
+        e->width = 0;
+        e->height = 0;
+        e->format = DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+static void view_copy(ID3D12Device *dev, UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *ds,
+                      UINT ns, const D3D12_CPU_DESCRIPTOR_HANDLE *src, const UINT *ss,
+                      D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    if (!dev || !dst || !src || (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) {
+        return;
+    }
+    UINT inc = ID3D12Device_GetDescriptorHandleIncrementSize(dev, type);
+    if (!inc) {
+        return;
+    }
+    UINT total = 0;
+    for (UINT r = 0; r < nd; ++r) {
+        UINT cnt = ds ? ds[r] : 1;
+        if (cnt > MAX_VIEWS - total) {
+            total = MAX_VIEWS;
+            break;
+        }
+        total += cnt;
+    }
+    if (!total) {
+        return;
+    }
+    ViewEntry stack_vals[64];
+    unsigned char stack_present[64];
+    ViewEntry *vals = stack_vals;
+    unsigned char *present = stack_present;
+    if (total > 64) {
+        vals = (ViewEntry *)malloc(total * sizeof(*vals));
+        present = (unsigned char *)malloc(total * sizeof(*present));
+        if (!vals || !present) {
+            free(vals);
+            free(present);
+            return;
+        }
+    }
+    AcquireSRWLockExclusive(&view_lock);
+    UINT idx = 0;
+    for (UINT r = 0; r < ns && idx < total; ++r) {
+        UINT cnt = ss ? ss[r] : 1;
+        for (UINT j = 0; j < cnt && idx < total; ++j, ++idx) {
+            SIZE_T sh = src[r].ptr + (SIZE_T)j * inc;
+            present[idx] = 0;
+            UINT h = view_hash(sh);
+            for (UINT k = 0; k < 32; ++k) {
+                const ViewEntry *c = &views[(h + k) & (MAX_VIEWS - 1)];
+                if (c->handle == sh) {
+                    if (c->resource) {
+                        vals[idx] = *c;
+                        present[idx] = 1;
+                    }
+                    break;
+                }
+                if (!c->handle) {
+                    break;
+                }
+            }
+        }
+    }
+    while (idx < total) {
+        present[idx++] = 0;
+    }
+    idx = 0;
+    for (UINT r = 0; r < nd && idx < total; ++r) {
+        UINT cnt = ds ? ds[r] : 1;
+        for (UINT j = 0; j < cnt && idx < total; ++j, ++idx) {
+            SIZE_T dh = dst[r].ptr + (SIZE_T)j * inc;
+            view_put_locked(dh, present[idx] ? &vals[idx] : NULL);
+        }
+    }
+    ReleaseSRWLockExclusive(&view_lock);
+    if (vals != stack_vals) {
+        free(vals);
+        free(present);
+    }
 }
 
 #include "sr_route.inl"
@@ -672,7 +808,8 @@ static void STDMETHODCALLTYPE hook_CreateDepthStencilView(ID3D12Device *dev, ID3
 /* The scene depth buffer: depth+stencil at the scene colour's size (found at the resolve). */
 static BOOL is_scene_dsv(D3D12_CPU_DESCRIPTOR_HANDLE h) {
     const GameProfile *profile = game_profile_active();
-    const ViewEntry *e = view_find(h.ptr);
+    ViewEntry eb;
+    const ViewEntry *e = view_find(h.ptr, &eb) ? &eb : NULL;
     if (!profile || !e || !scene_color) {
         return FALSE;
     }
@@ -690,7 +827,7 @@ static void apply_viewports(ID3D12GraphicsCommandList *cl, ListState *s) {
     float jx, jy;
     if (s->dsv_scene && s->num_vp &&
         dlss_sr_jitter_size((UINT)s->vp[0].Width, (UINT)s->vp[0].Height) && dlss_jitter(&jx, &jy)) {
-        D3D12_VIEWPORT vp[4];
+        D3D12_VIEWPORT vp[16];
         memcpy(vp, s->vp, s->num_vp * sizeof(*vp));
         for (UINT i = 0; i < s->num_vp; ++i) {
             vp[i].TopLeftX += jx;
@@ -814,7 +951,7 @@ static void STDMETHODCALLTYPE hook_RSSetViewports(ID3D12GraphicsCommandList *cl,
         real_RSSetViewports(cl, n, vp);
         return;
     }
-    s->num_vp = n > 4 ? 4 : n;
+    s->num_vp = n > 16 ? 16 : n;
     memcpy(s->vp, vp, s->num_vp * sizeof(*vp));
     if (s->dsv_scene) {
         apply_viewports(cl, s);
@@ -827,8 +964,10 @@ static void STDMETHODCALLTYPE hook_RSSetViewports(ID3D12GraphicsCommandList *cl,
 static void STDMETHODCALLTYPE hook_RSSetScissorRects(ID3D12GraphicsCommandList *cl, UINT n, const D3D12_RECT *r) {
     ListState *s = state_for(cl);
     if (s) {
-        s->num_sc = n > 4 ? 4 : n;
-        memcpy(s->sc, r, s->num_sc * sizeof(*r));
+        s->num_sc = n > 16 ? 16 : n;
+        if (r && s->num_sc) {
+            memcpy(s->sc, r, s->num_sc * sizeof(*r));
+        }
     }
     real_RSSetScissorRects(cl, n, r);
 }
@@ -1070,12 +1209,22 @@ static int ensure_mv(UINT w, UINT h) {
         return 0;
     }
     if (mv_tex) {
-        for (int i = 0; i < 16; ++i) {
-            if (!retired[i]) {
-                retired[i] = mv_tex;
-                retired_at[i] = present_count;
+        if (dlss_owned_runtime_supported()) {
+            AcquireSRWLockShared(&azt_lock);
+            uint64_t retire_before = azt_frame;
+            ReleaseSRWLockShared(&azt_lock);
+            if (azpv_mv_retire_owned(mv_tex, retire_before)) {
                 mv_tex = NULL;
-                break;
+            }
+        }
+        if (mv_tex) {
+            for (int i = 0; i < 16; ++i) {
+                if (!retired[i]) {
+                    retired[i] = mv_tex;
+                    retired_at[i] = present_count;
+                    mv_tex = NULL;
+                    break;
+                }
             }
         }
         if (mv_tex) {
@@ -1273,6 +1422,7 @@ static void record_mv_pass(ID3D12GraphicsCommandList *cl, ListState *s, ID3D12Pi
     AcquireSRWLockExclusive(&mv_lock);
     mv_latest_recorded=0;
     if (ensure_mv(w, h)) {
+        azpv_mv_note_list(cl);
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_handle(rtv_heap, 0, rtv_inc);
         D3D12_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
         D3D12_RECT sc = {0, 0, (LONG)w, (LONG)h};
@@ -1328,6 +1478,7 @@ static void record_mv_pass_indexed(ID3D12GraphicsCommandList *cl, ListState *s, 
     AcquireSRWLockExclusive(&mv_lock);
     mv_latest_recorded=0;
     if (ensure_mv(w, h)) {
+        azpv_mv_note_list(cl);
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_handle(rtv_heap, 0, rtv_inc);
         D3D12_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
         D3D12_RECT sc = {0, 0, (LONG)w, (LONG)h};
@@ -1401,7 +1552,9 @@ static BOOL note_scene_resources(ListState *s,ID3D12GraphicsCommandList *cl) {
         azprod_edge(s,cl,AZPROD_SCENE_BINDINGS,mv_seq,dlss_mv_seq);
         return FALSE;
     }
-    const ViewEntry *c = view_find(s->rtv[0].ptr), *d = view_find(s->dsv.ptr);
+    ViewEntry cb, db;
+    const ViewEntry *c = view_find(s->rtv[0].ptr, &cb) ? &cb : NULL;
+    const ViewEntry *d = view_find(s->dsv.ptr, &db) ? &db : NULL;
     if (!c || !d || !c->resource || !d->resource) {
         azprod_edge(s,cl,AZPROD_SCENE_VIEW_MAP,mv_seq,dlss_mv_seq);
         static int warned;
@@ -1488,7 +1641,8 @@ static void sr_trace_native_velocity(ListState *s) {
     static volatile LONG budget;
     if (!sr_trace_enabled() || !s || !s->num_vp ||
         (dlss_sr_debug_mode() ? !azdbg_sample(1) : InterlockedIncrement(&budget) > 64)) return;
-    const ViewEntry *rt = s->num_rtv ? view_find(s->rtv[0].ptr) : NULL;
+    ViewEntry rtb;
+    const ViewEntry *rt = (s->num_rtv && view_find(s->rtv[0].ptr, &rtb)) ? &rtb : NULL;
     log_msg("SR NATIVE VELOCITY target=%ux%u format=%d viewport=%.2f,%.2f,%.2f,%.2f",
         rt ? rt->width : 0, rt ? rt->height : 0, rt ? (int)rt->format : 0,
         s->vp[0].TopLeftX, s->vp[0].TopLeftY, s->vp[0].Width, s->vp[0].Height);
@@ -1583,7 +1737,8 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
     ListState saved = *s;
     int root_attempt=azra_enabled()&&azvis_owned_session&&!azsl_fg_work_requested();
     int root_restore=root_attempt&&azra_validate(&saved);
-    LONG color_state = scene_color_state, depth_state = scene_depth_state;
+    LONG color_state = InterlockedCompareExchange(&scene_color_state, 0, 0);
+    LONG depth_state = InterlockedCompareExchange(&scene_depth_state, 0, 0);
     AcquireSRWLockShared(&mv_lock);
     /* The previously sampled sequence and actual shared texture must
        describe the same producer. Do not race a different recording. */
@@ -1595,6 +1750,7 @@ static void run_dlss(ID3D12GraphicsCommandList *cl, ListState *s) {
         azprod_edge(s,cl,AZPROD_MV_RECORDING,locked_seq,seq);
         dlss_end_frame(0);sr_trace_resolved(cl,scene_color,NULL);return;
     }
+    azpv_mv_note_list(cl);
 
     if (fallback) {
         /* R16G16_FLOAT zero motion is valid for a disconnected/static frame.  Clear the
@@ -1688,7 +1844,8 @@ static void azb_draw(const ListState *s,UINT count,UINT instances){
         if(!azb_seen[k]&&InterlockedCompareExchange(&azb_seen[k],(LONG)e.ps_hash,0)==0){slot=-2;break;}
     }
     if(slot==-2&&InterlockedIncrement(&azb_logged)<=64){
-        const ViewEntry *v=view_find(s->rtv[0].ptr);
+        ViewEntry vb;
+        const ViewEntry *v=view_find(s->rtv[0].ptr,&vb)?&vb:NULL;
         log_msg("REACTIVE PSO ps=%08x blend src=%u dst=%u srcA=%u dstA=%u op=%u opA=%u mask=0x%x depthTest=%u depthWrite=%u rt0=%u view=%ux%u/%u vp=%.0fx%.0f verts=%u inst=%u",
             e.ps_hash,e.src,e.dst,e.srca,e.dsta,e.op,e.opa,(unsigned)e.mask,(unsigned)e.depth_enable,(unsigned)e.depth_write,(unsigned)e.rt0,
             v?(unsigned)v->width:0,v?(unsigned)v->height:0,v?(unsigned)v->format:0,
@@ -1858,7 +2015,7 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
     InitOnceExecuteOnce(&owned_bootstrap_once,owned_bootstrap,NULL,NULL);
     InitOnceExecuteOnce(&azft_once,azft_init_once,NULL,NULL);
     HRESULT hr = real_D3D12CreateDevice(adapter, fl, riid, out);
-    if (SUCCEEDED(hr) && out && *out && !g_device) {
+    if (SUCCEEDED(hr) && out && *out && InterlockedCompareExchange(&g_device_hooked, 1, 0) == 0) {
         ID3D12Device *dev = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out, &IID_ID3D12Device, (void **)&dev))) {
             g_device = dev; /* keep the reference for the process lifetime */
@@ -1866,7 +2023,11 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
             patch_slot(VT_SLOT(dev, ID3D12DeviceVtbl, CreateCommandList), (void *)hook_CreateCommandList, (void **)&real_CreateCommandList);
             patch_slot(VT_SLOT(dev, ID3D12DeviceVtbl, CreateRenderTargetView), (void *)hook_CreateRenderTargetView, (void **)&real_CreateRenderTargetView);
             patch_slot(VT_SLOT(dev, ID3D12DeviceVtbl, CreateDepthStencilView), (void *)hook_CreateDepthStencilView, (void **)&real_CreateDepthStencilView);
-            patch_slot(VT_SLOT(dev, ID3D12Device1Vtbl, CreatePipelineLibrary), (void *)hook_CreatePipelineLibrary, (void **)&real_CreatePipelineLibrary);
+            ID3D12Device1 *dev1 = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)dev, &IID_ID3D12Device1, (void **)&dev1))) {
+                patch_slot(VT_SLOT(dev1, ID3D12Device1Vtbl, CreatePipelineLibrary), (void *)hook_CreatePipelineLibrary, (void **)&real_CreatePipelineLibrary);
+                ID3D12Device1_Release(dev1);
+            }
             dlss_init(dev);
             azlod_hook(dev);
             fg_trace_init();
@@ -1879,6 +2040,8 @@ static HRESULT WINAPI hook_D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVE
             sr_trace_hook_device(dev);
             debug_trace_device_hook(dev);
             log_msg("D3D12 device hooked");
+        } else {
+            InterlockedExchange(&g_device_hooked, 0);
         }
     }
     return hr;
@@ -1916,7 +2079,9 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(IDXGIFactory2 *f, I
         AzfgChain snapshot;
         fg_trace_swapchain(*sc,device,&snapshot);
         if(attempt)visible_note_chain(attempt,(uintptr_t)hwnd,(uintptr_t)*sc,&snapshot);
-        int native_candidate=azp_native_sr()&&desc&&aznp_candidate(desc->Width,desc->Height,desc->BufferCount,(unsigned)desc->Format,(unsigned)desc->SwapEffect,!fs||fs->Windowed);
+        int native_candidate=azp_native_sr()&&desc&&aznp_candidate_for(desc->Width,desc->Height,desc->BufferCount,(unsigned)desc->Format,(unsigned)desc->SwapEffect,!fs||fs->Windowed,
+            azrp_profile.rw?azrp_profile.rw:2592u,azrp_profile.rh?azrp_profile.rh:1080u,
+            azrp_profile.ow?azrp_profile.ow:3840u,azrp_profile.oh?azrp_profile.oh:1600u);
         azdx_install(*sc,native_candidate);
         if(*sc==azsl_managed_chain&&azsl_native_chain){IDXGISwapChain1 *physical=NULL;
             if(azsl_native_chain(*sc,&physical)&&physical){
@@ -2006,12 +2171,17 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&log_lock);
         wchar_t path[MAX_PATH];
+        static const wchar_t log_name[] = L"azimuth_dlaa.log";
         DWORD n = GetModuleFileNameW(inst, path, MAX_PATH);
-        while (n && path[n - 1] != L'\\') {
-            --n;
+        if (n && n < MAX_PATH) {
+            while (n && path[n - 1] != L'\\') {
+                --n;
+            }
+            if (n + (DWORD)(sizeof(log_name) / sizeof(log_name[0])) <= MAX_PATH) {
+                memcpy(path + n, log_name, sizeof(log_name));
+                log_file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            }
         }
-        lstrcpyW(path + n, L"azimuth_dlaa.log");
-        log_file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         log_msg("Azimuth-DLAA unified build. Supported profiles: FH2, FH3. F11: DLAA on/off");
         log_msg(patch_exe_import() ? "D3D12CreateDevice import patched" : "D3D12CreateDevice import NOT found");
     }

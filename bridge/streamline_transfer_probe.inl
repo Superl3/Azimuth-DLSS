@@ -159,6 +159,21 @@ template<class Desc> void probe_parse_root(ProbeRoot &r,const Desc &d){
         }
     }
 }
+constexpr GUID kProbeRootLifeGuid={0x8a3d5c11,0x42e7,0x4b9f,{0x91,0x24,0x6e,0x0c,0x55,0x7a,0xd3,0x22}};
+std::atomic<uint64_t> dead_probe_roots_count{0};
+uint64_t last_swept_probe_roots=0;
+std::unordered_map<uintptr_t,std::shared_ptr<std::atomic<bool>>> probe_root_alive;
+void sweep_dead_probe_roots(){
+    uint64_t cur=dead_probe_roots_count.load(std::memory_order_relaxed);
+    if(cur==last_swept_probe_roots)return;
+    last_swept_probe_roots=cur;
+    for(auto it=probe_root_alive.begin();it!=probe_root_alive.end();){
+        if(it->second&&!it->second->load(std::memory_order_acquire)){
+            probe_roots.erase(it->first);
+            it=probe_root_alive.erase(it);
+        }else ++it;
+    }
+}
 HRESULT STDMETHODCALLTYPE probe_root(ID3D12Device *d,UINT node,const void *blob,SIZE_T size,REFIID iid,void **out){
     auto fn=original<decltype(&probe_root)>(d,16);auto hr=fn(d,node,blob,size,iid,out);
     if(SUCCEEDED(hr)&&out&&*out&&blob&&size){
@@ -170,9 +185,14 @@ HRESULT STDMETHODCALLTYPE probe_root(ID3D12Device *d,UINT node,const void *blob,
                 if(v&&v->Version==D3D_ROOT_SIGNATURE_VERSION_1_0)probe_parse_root(info,v->Desc_1_0);
                 else if(v&&v->Version==D3D_ROOT_SIGNATURE_VERSION_1_1)probe_parse_root(info,v->Desc_1_1);
             }
+            auto alive=attach_life_sentinel(root.Get(),kProbeRootLifeGuid,&dead_probe_roots_count);
             std::lock_guard<MetadataMutex> g(lock);
-            if(probe_roots.size()<4096||probe_roots.count(reinterpret_cast<uintptr_t>(root.Get())))
-                probe_roots[reinterpret_cast<uintptr_t>(root.Get())]=std::move(info);
+            sweep_dead_probe_roots();
+            uintptr_t key=reinterpret_cast<uintptr_t>(root.Get());
+            if(probe_roots.size()<4096||probe_roots.count(key)){
+                probe_roots[key]=std::move(info);
+                if(alive)probe_root_alive[key]=std::move(alive);
+            }
         }
     }return hr;
 }

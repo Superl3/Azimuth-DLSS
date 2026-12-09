@@ -78,7 +78,8 @@ static void azui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT
     AztState *st=azt_state_for_desc(t);
     AztRoot *root=azt_bound_root(s,0);
     int layout=root&&root->complete&&!azt_incomplete&&azt_pso_root_matches(p,s);
-    const ViewEntry *ds=s->has_dsv?view_find(s->dsv.ptr):NULL;
+    ViewEntry dsb;
+    const ViewEntry *ds=(s->has_dsv&&view_find(s->dsv.ptr,&dsb))?&dsb:NULL;
     log_msg("UI DRAW window=%u row=%u resolve=%llu list=%p recording=%llu work=%llu target=%p id=%llu size=%llux%u format=%u state=%d sameRecording=%d blend=%d depth=%d dsv=%p dsvSize=%ux%u mask=%u layout=%d candidate=%d pso=%llu ps=%08lx-%08lx-%08lx-%08lx vs=%08lx-%08lx-%08lx-%08lx",
         azui_window,row,azt_frame,(void *)cl,s->trace_recording_id,s->trace_work_seq,(void *)t->res,t->life->identity,
         (unsigned long long)t->desc.Width,t->desc.Height,(unsigned)t->format,st&&st->known?(int)st->state:-1,

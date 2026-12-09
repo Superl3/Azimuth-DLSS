@@ -1,4 +1,4 @@
-# Integration status — v0.3.0-alpha.2 development milestone
+# Integration status — v0.3.0-alpha.3 (main) & historical alpha.2 record
 
 2026-12-05. Not a stable release or hardware certification.
 
@@ -49,6 +49,6 @@ successful CI and actual race validation. No stale/zero motion, forced FG
 or cross-frame blur mismatch. See FH2_RACE_MOTION_TRACE.md.
 
 
-## Alpha.3 consolidated checkpoint (2026-12-07)
+## Alpha.3 consolidated checkpoint (2026-12-07; merged to `main`)
 
-The active candidate is `experiment/fh2-v0.3.0-alpha.3`. It incorporates the alpha.3 metadata-lifetime and Native UI tail work plus recovered local cutscene/NR/SR/FG changes, with the locally exercised Bokeh delta available through CutsceneSR=1. The maintainer reports successful use; all 12 sampled BOKEH_DELTA_RECORDED rows match SR Final GPU completion at the same Resolve. GPU copy retirement, all-cutscene MV continuity and exact-candidate hardware regression remain open. See [the recovery and wrap-up report](../reports/parallel/ALPHA3-WRAPUP.md) for provenance, observed local log evidence, and release blockers. Historical alpha.2 numbers above remain historical; no candidate-specific hardware pass is implied.
+`experiment/fh2-v0.3.0-alpha.3` has been merged into `main`. It incorporates the alpha.3 metadata-lifetime and Native UI tail work plus recovered local cutscene/NR/SR/FG changes, with the locally exercised Bokeh delta available through `CutsceneSR=1`. The maintainer reports successful use; all 12 sampled `BOKEH_DELTA_RECORDED` rows match SR Final GPU completion at the same Resolve. Cutscene Bokeh UAV gating and GPU-fence copy retirement (plus owned-mode `mv_tex` GPU-fence retirement) are now implemented and host-verified; real-GPU hardware regression, all-cutscene MV continuity, and exact-candidate runtime validation remain open. See [the recovery and wrap-up report](../reports/parallel/ALPHA3-WRAPUP.md) for provenance, observed local log evidence, and release blockers. Historical alpha.2 numbers above remain historical; no candidate-specific hardware pass is implied.

@@ -149,7 +149,8 @@ static const AznurPso *aznur_variant(ID3D12PipelineState *original){
    Original native draw already uses these resources in this recording. */
 static int aznur_bindings(ListState *s,const AznurPso *p,const AztDesc *target,unsigned *bad){
     *bad=UINT_MAX;
-    const ViewEntry *dsv=s->has_dsv?view_find(s->dsv.ptr):NULL;
+    ViewEntry dsvb;
+    const ViewEntry *dsv=(s->has_dsv&&view_find(s->dsv.ptr,&dsvb))?&dsvb:NULL;
     if(s->has_dsv&&(!dsv||!dsv->resource))return 0;
     AztRoot *root=azt_bound_root(s,0);
     if(!root||p->root!=s->trace_graphics_rs||azt_incomplete)return 0;

@@ -64,12 +64,233 @@ static SRWLOCK azpv_lock=SRWLOCK_INIT;
 static AzpvGroup azpv_groups[AZPV_TOTAL];
 static AzbkSurface azbk_cache[AZPV_TOTAL];
 static volatile LONG azbk_accept_rows,azbk_state_reject_rows,azbk_fail_rows;
+typedef struct {
+    ID3D12Resource *tex;
+    ID3D12Fence *fence;
+    ID3D12GraphicsCommandList *list_ref;
+    UINT w,h;
+    UINT64 last_fence;
+    AzbkCopyLife life;
+} AzbkCopySlot;
+static AzbkCopySlot azbk_copy_slots[AZBK_COPIES];
 static AzpvBatch azpv_batches[AZPV_BATCHES];
 static unsigned azpv_count,azpv_batch_count;
 static UINT64 azpv_bytes;
 static volatile LONG azpv_queue_ready;
 static int azpv_enabled,azpv_postfx,azpv_done;
 static int azpv_gap_trace;
+/* azpv_lock held. */
+static void azbk_copy_reap_locked(void){
+    for(unsigned i=0;i<AZBK_COPIES;++i){
+        AzbkCopySlot *s=&azbk_copy_slots[i];
+        if(s->life.state!=AZBK_COPY_SUBMITTED||!s->fence)continue;
+        UINT64 done=s->fence->lpVtbl->GetCompletedValue(s->fence);
+        azbk_copy_reap(&s->life,done);
+    }
+}
+static ID3D12Resource *azbk_copy_acquire(unsigned *slot_out){
+    if(!azpv_enabled||!slot_out||!g_device||!azrp_ready()||
+       !InterlockedCompareExchange(&azpv_queue_ready,0,0))return NULL;
+    UINT rw=azrp_profile.rw,rh=azrp_profile.rh;
+    if(!rw||!rh)return NULL;
+    AcquireSRWLockExclusive(&azpv_lock);
+    azbk_copy_reap_locked();
+    unsigned idx=AZBK_COPIES;
+    for(unsigned pass=0;pass<2&&idx==AZBK_COPIES;++pass)for(unsigned i=0;i<AZBK_COPIES;++i){
+        AzbkCopySlot *s=&azbk_copy_slots[i];
+        if(s->life.state!=AZBK_COPY_FREE||s->life.current)continue;
+        if(pass==0&&(!s->tex||s->w!=rw||s->h!=rh))continue;
+        if(azbk_copy_try_reserve(&s->life)){idx=i;break;}
+    }
+    if(idx==AZBK_COPIES){ReleaseSRWLockExclusive(&azpv_lock);return NULL;}
+    AzbkCopySlot *s=&azbk_copy_slots[idx];
+    int need_tex=!s->tex||s->w!=rw||s->h!=rh;
+    int need_fence=!s->fence||!azpv_next_fence_value(s->last_fence);
+    ID3D12Resource *retire_tex=NULL;ID3D12Fence *retire_fence=NULL;
+    if(need_tex&&s->tex){retire_tex=s->tex;s->tex=NULL;s->w=s->h=0;}
+    if(need_fence&&s->fence){retire_fence=s->fence;s->fence=NULL;s->last_fence=0;}
+    ReleaseSRWLockExclusive(&azpv_lock);
+    if(retire_tex)ID3D12Resource_Release(retire_tex);
+    if(retire_fence)ID3D12Fence_Release(retire_fence);
+    ID3D12Resource *new_tex=NULL;ID3D12Fence *new_fence=NULL;
+    int tex_ok=!need_tex,fence_ok=!need_fence;
+    if(need_tex){
+        D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+        D3D12_RESOURCE_DESC rd={0};rd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;rd.Width=rw;rd.Height=rh;
+        rd.DepthOrArraySize=1;rd.MipLevels=1;rd.Format=DXGI_FORMAT_R11G11B10_FLOAT;rd.SampleDesc.Count=1;
+        tex_ok=SUCCEEDED(ID3D12Device_CreateCommittedResource(g_device,&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void **)&new_tex))&&new_tex;
+    }
+    if(tex_ok&&need_fence)
+        fence_ok=SUCCEEDED(ID3D12Device_CreateFence(g_device,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void **)&new_fence))&&new_fence;
+    if(!tex_ok||!fence_ok){
+        if(new_tex)ID3D12Resource_Release(new_tex);
+        if(new_fence)ID3D12Fence_Release(new_fence);
+        AcquireSRWLockExclusive(&azpv_lock);
+        azbk_copy_commit_record(&s->life,0,0,0,0);
+        ReleaseSRWLockExclusive(&azpv_lock);
+        return NULL;
+    }
+    AcquireSRWLockExclusive(&azpv_lock);
+    if(new_tex){s->tex=new_tex;s->w=rw;s->h=rh;}
+    if(new_fence){s->fence=new_fence;s->last_fence=0;}
+    *slot_out=idx;
+    ID3D12Resource *out=s->tex;
+    ReleaseSRWLockExclusive(&azpv_lock);
+    return out;
+}
+static void azbk_copy_commit(unsigned slot,ID3D12GraphicsCommandList *cl,uint64_t recording,int recorded){
+    if(slot>=AZBK_COPIES)return;
+    ID3D12GraphicsCommandList *drop=NULL;
+    if(recorded&&cl&&recording){ID3D12GraphicsCommandList_AddRef(cl);drop=cl;}
+    AcquireSRWLockExclusive(&azpv_lock);
+    AzbkCopySlot *s=&azbk_copy_slots[slot];
+    if(recorded&&cl&&recording&&s->fence){
+        UINT64 fv=azpv_next_fence_value(s->last_fence);
+        if(fv&&azbk_copy_commit_record(&s->life,(uintptr_t)cl,recording,fv,1)){
+            s->last_fence=fv;s->list_ref=cl;drop=NULL;
+        }else azbk_copy_commit_record(&s->life,0,0,0,0);
+    }else azbk_copy_commit_record(&s->life,0,0,0,0);
+    ReleaseSRWLockExclusive(&azpv_lock);
+    if(drop)ID3D12GraphicsCommandList_Release(drop);
+}
+#define AZPV_MV_LISTS 8u
+#define AZPV_RETIRED_MVS 16u
+typedef struct {
+    ID3D12Fence *fence;
+    UINT64 last_fence;
+    AzbkCopyLife life;
+} AzpvMvList;
+typedef struct {
+    ID3D12Resource *tex;
+    AzpvMvList lists[AZPV_MV_LISTS];
+    unsigned count;
+    uint64_t min_resolve;
+    int quarantined;
+} AzpvRetiredMv;
+static AzpvMvList azpv_mv_active_lists[AZPV_MV_LISTS];
+static AzpvRetiredMv azpv_retired_mvs[AZPV_RETIRED_MVS];
+static int azpv_mv_overflow;
+static void azpv_mv_reap_locked(uint64_t retire_before){
+    for(unsigned i=0;i<AZPV_MV_LISTS;++i){
+        AzpvMvList *m=&azpv_mv_active_lists[i];
+        if(m->life.state!=AZBK_COPY_FREE&&m->life.state!=AZBK_COPY_QUARANTINED){
+            UINT64 done=m->fence?m->fence->lpVtbl->GetCompletedValue(m->fence):0;
+            azbk_copy_reap(&m->life,done);
+        }
+    }
+    for(unsigned k=0;k<AZPV_RETIRED_MVS;++k){
+        AzpvRetiredMv *r=&azpv_retired_mvs[k];
+        if(!r->tex||r->quarantined)continue;
+        int group_busy=0;
+        for(unsigned g=0;g<AZPV_TOTAL;++g){
+            if(azpv_groups[g].resolve&&azpv_groups[g].resolve<=r->min_resolve){group_busy=1;break;}
+        }
+        if(group_busy)continue;
+        int ready=1;
+        for(unsigned j=0;j<r->count;++j){
+            AzpvMvList *m=&r->lists[j];
+            if(m->life.state==AZBK_COPY_QUARANTINED){r->quarantined=1;ready=0;break;}
+            if(m->life.state!=AZBK_COPY_FREE){
+                UINT64 done=m->fence?m->fence->lpVtbl->GetCompletedValue(m->fence):0;
+                if(!azbk_copy_reap(&m->life,done)){ready=0;break;}
+            }
+        }
+        if(ready&&retire_before>=r->min_resolve){
+            for(unsigned j=0;j<r->count;++j){
+                if(r->lists[j].fence)ID3D12Fence_Release(r->lists[j].fence);
+            }
+            ID3D12Resource_Release(r->tex);
+            memset(r,0,sizeof(*r));
+        }
+    }
+}
+static void azpv_mv_note_list(ID3D12GraphicsCommandList *cl){
+    if(!dlss_owned_runtime_supported()||!cl)return;
+    AcquireSRWLockExclusive(&azpv_lock);
+    if(!azpv_enabled||!azpv_queue_ready||!g_device){
+        azpv_mv_overflow=1;
+        ReleaseSRWLockExclusive(&azpv_lock);
+        return;
+    }
+    for(unsigned i=0;i<AZPV_MV_LISTS;++i){
+        AzpvMvList *m=&azpv_mv_active_lists[i];
+        if(m->life.current&&m->life.list==(uintptr_t)cl&&m->life.state==AZBK_COPY_RECORDED){
+            ReleaseSRWLockExclusive(&azpv_lock);
+            return;
+        }
+    }
+    azpv_mv_reap_locked(0);
+    unsigned idx=AZPV_MV_LISTS;
+    for(unsigned i=0;i<AZPV_MV_LISTS;++i){
+        if(azbk_copy_try_reserve(&azpv_mv_active_lists[i].life)){idx=i;break;}
+    }
+    if(idx==AZPV_MV_LISTS){
+        azpv_mv_overflow=1;
+        ReleaseSRWLockExclusive(&azpv_lock);
+        return;
+    }
+    AzpvMvList *m=&azpv_mv_active_lists[idx];
+    int need_fence=!m->fence||!azpv_next_fence_value(m->last_fence);
+    ID3D12Fence *drop_fence=NULL;
+    if(need_fence&&m->fence){drop_fence=m->fence;m->fence=NULL;m->last_fence=0;}
+    ReleaseSRWLockExclusive(&azpv_lock);
+    if(drop_fence)ID3D12Fence_Release(drop_fence);
+    ID3D12Fence *new_fence=NULL;
+    int fence_ok=!need_fence;
+    if(need_fence){
+        fence_ok=SUCCEEDED(ID3D12Device_CreateFence(g_device,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void **)&new_fence))&&new_fence;
+    }
+    AcquireSRWLockExclusive(&azpv_lock);
+    if(!fence_ok){
+        azbk_copy_commit_record(&m->life,0,0,0,0);
+        azpv_mv_overflow=1;
+        ReleaseSRWLockExclusive(&azpv_lock);
+        return;
+    }
+    if(new_fence){m->fence=new_fence;m->last_fence=0;}
+    UINT64 fv=azpv_next_fence_value(m->last_fence);
+    if(fv&&azbk_copy_commit_record(&m->life,(uintptr_t)cl,1,fv,1)){
+        m->last_fence=fv;
+    }else{
+        azbk_copy_commit_record(&m->life,0,0,0,0);
+        azpv_mv_overflow=1;
+    }
+    ReleaseSRWLockExclusive(&azpv_lock);
+}
+static int azpv_mv_retire_owned(ID3D12Resource *old_tex,uint64_t retire_before){
+    if(!old_tex)return 0;
+    AcquireSRWLockExclusive(&azpv_lock);
+    azpv_mv_reap_locked(retire_before);
+    unsigned slot=AZPV_RETIRED_MVS;
+    for(unsigned k=0;k<AZPV_RETIRED_MVS;++k){
+        if(!azpv_retired_mvs[k].tex){slot=k;break;}
+    }
+    if(slot==AZPV_RETIRED_MVS){
+        ReleaseSRWLockExclusive(&azpv_lock);
+        return 0;
+    }
+    AzpvRetiredMv *r=&azpv_retired_mvs[slot];
+    memset(r,0,sizeof(*r));
+    r->tex=old_tex;
+    r->min_resolve=retire_before;
+    r->quarantined=azpv_mv_overflow?1:0;
+    azpv_mv_overflow=0;
+    for(unsigned i=0;i<AZPV_MV_LISTS;++i){
+        AzpvMvList *m=&azpv_mv_active_lists[i];
+        if(m->life.state!=AZBK_COPY_FREE){
+            if(m->life.state==AZBK_COPY_QUARANTINED||m->life.state==AZBK_COPY_RESERVED){
+                r->quarantined=1;
+            }else if(r->count<AZPV_MV_LISTS){
+                r->lists[r->count++]=*m;
+                memset(m,0,sizeof(*m));
+            }else{
+                r->quarantined=1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&azpv_lock);
+    return 1;
+}
 /* Small CPU-only history for a Final without a matching SR group. Separate
    from the replay state so diagnostic samples cannot authorize a draw. */
 typedef struct {
@@ -372,6 +593,7 @@ static int preview_sr_ready(const AzpvGroup *g,ID3D12GraphicsCommandList *cl,uns
    Failed/repeated/ambiguous submissions remain quarantined. */
 static void preview_reap_live(unsigned long long retire_before){
     AzftEntry *reap=azft_begin(AZFT_REAP,NULL,NULL,NULL,0,0,retire_before,0);
+    azbk_copy_reap_locked();
     for(unsigned g=AZPV_GROUPS;g<AZPV_TOTAL;++g){
         AzpvGroup *p=&azpv_groups[g];if(p->direct_pending||!azpv_group_retirable(p->resolve,retire_before,p->closed))continue;
         int ready=1,cache_ok=1;
@@ -448,6 +670,7 @@ static void preview_reap_live(unsigned long long retire_before){
         memset(p,0,sizeof(*p));
         azft_end(group_call,S_OK);
     }
+    azpv_mv_reap_locked(retire_before);
     azft_end(reap,S_OK);
 }
 ID3D12Resource *hooks_preview_acquire_output(ID3D12GraphicsCommandList *cl,UINT w,UINT h){
@@ -670,7 +893,8 @@ static void preview_auto_observe_locked(ID3D12GraphicsCommandList *cl,ListState 
        p->blend_enabled||p->depth_enabled)return;
     AztRoot *r=azt_bound_root(s,0);
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    const ViewEntry *live=view_find(s->rtv[0].ptr);
+    ViewEntry liveb;
+    const ViewEntry *live=view_find(s->rtv[0].ptr,&liveb)?&liveb:NULL;
     if(!r||!t||!t->res||!live||live->resource!=t->res||
        t->format!=DXGI_FORMAT_R10G10B10A2_UNORM||
        s->vp[0].TopLeftX!=0||s->vp[0].TopLeftY!=0||
@@ -755,7 +979,8 @@ static void preview_native_ui_draw(ID3D12GraphicsCommandList *cl,ListState *s,UI
     int meta_valid=meta==AZT_PSO_LIVE&&!pso_meta.compute&&
         aznur_pair((const uint32_t *)pso_meta.hash,(const uint32_t *)pso_meta.vs_hash)==(int)pso->pair;
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    const ViewEntry *view=view_find(s->rtv[0].ptr);
+    ViewEntry viewb;
+    const ViewEntry *view=view_find(s->rtv[0].ptr,&viewb)?&viewb:NULL;
     AztState *st=azt_state_for_desc(t);
     evidence.root_missing=aznur_root_missing(azvis_window_locked(),azt_incomplete,meta!=AZT_PSO_ABSENT,meta_valid,
         (uintptr_t)s->trace_graphics_rs,(uintptr_t)pso_meta.rs,(uintptr_t)pso->root);
@@ -830,7 +1055,8 @@ static void preview_after_draw(ID3D12GraphicsCommandList *cl,ListState *s,int st
                 azsl_d61_final_write&&azsl_observe_final&&azsl_live_available()&&azsl_fg_work_requested();
             AztRoot *r=azt_bound_root(s,0);
             AztDesc *t=nr==1?azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0):NULL;
-            const ViewEntry *live=nr==1?view_find(s->rtv[0].ptr):NULL;
+            ViewEntry liveb;
+            const ViewEntry *live=(nr==1&&view_find(s->rtv[0].ptr,&liveb))?&liveb:NULL;
             AztState *st=azt_state_for_desc(t);
             if(azt_incomplete)missing|=1u;
             if(!start_zero||nr!=1||s->has_dsv||nv!=1||ns!=1||s->trace_predicated||s->trace_queries||s->trace_query_unknown||
@@ -1202,6 +1428,7 @@ static void preview_close(ID3D12GraphicsCommandList *cl,uint64_t recording,HRESU
 }
 static void preview_reset(ID3D12GraphicsCommandList *cl) {
     if(!azpv_enabled)return;
+    ID3D12GraphicsCommandList *bk_drop[AZBK_COPIES]={0};unsigned bk_ndrop=0;
     AcquireSRWLockExclusive(&azpv_lock);
     for(unsigned i=0;i<azpv_batch_count;++i){
         AzpvBatch *b=&azpv_batches[i];
@@ -1209,7 +1436,27 @@ static void preview_reset(ID3D12GraphicsCommandList *cl) {
         if(b->life.state==PV_RECORDED)log_msg("PREVIEW DISCARDED resolve=%llu batch=%u reason=reset_before_submit",b->resolve,i+1);
         azpv_on_reset(&b->life);
     }
+    for(unsigned i=0;i<AZBK_COPIES;++i){
+        AzbkCopySlot *s=&azbk_copy_slots[i];
+        if(s->life.current&&s->life.list==(uintptr_t)cl){
+            azbk_copy_on_reset(&s->life,(uintptr_t)cl);
+            if(s->list_ref){bk_drop[bk_ndrop++]=s->list_ref;s->list_ref=NULL;}
+        }
+    }
+    for(unsigned i=0;i<AZPV_MV_LISTS;++i){
+        AzpvMvList *m=&azpv_mv_active_lists[i];
+        if(m->life.current&&m->life.list==(uintptr_t)cl)azbk_copy_on_reset(&m->life,(uintptr_t)cl);
+    }
+    for(unsigned k=0;k<AZPV_RETIRED_MVS;++k){
+        AzpvRetiredMv *r=&azpv_retired_mvs[k];
+        if(!r->tex)continue;
+        for(unsigned j=0;j<r->count;++j){
+            AzpvMvList *m=&r->lists[j];
+            if(m->life.current&&m->life.list==(uintptr_t)cl)azbk_copy_on_reset(&m->life,(uintptr_t)cl);
+        }
+    }
     ReleaseSRWLockExclusive(&azpv_lock);
+    for(unsigned i=0;i<bk_ndrop;++i)ID3D12GraphicsCommandList_Release(bk_drop[i]);
 }
 /* A recorded deferred read cannot be undone after Close. Never forward an
    unsynchronized read on a live device. Queue Wait failure is exceptional:
@@ -1312,6 +1559,15 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
     HRESULT signals[AZPV_BATCHES]={0};
     UINT64 frequencies[AZPV_BATCHES]={0};
     ID3D12CommandQueue *queue_refs[AZPV_BATCHES]={0};
+    unsigned bk_matches[AZBK_COPIES]={0},bk_reserved[AZBK_COPIES]={0};
+    ID3D12Fence *bk_fences[AZBK_COPIES]={0};
+    UINT64 bk_vals[AZBK_COPIES]={0};
+    HRESULT bk_signals[AZBK_COPIES]={0};
+    AzbkCopyLife *mv_lives[32]={0};
+    ID3D12Fence *mv_fences[32]={0};
+    UINT64 mv_vals[32]={0};
+    HRESULT mv_signals[32]={0};
+    unsigned mv_n=0;
     const unsigned limit=azpv_batch_count;
     for(unsigned i=0;i<limit;++i){
         AzpvBatch *b=&azpv_batches[i];if(!b->life.current)continue;
@@ -1325,6 +1581,35 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
         closed[i]=b->close_state==1;
         proven[i]=preview_dependency_proven(b);
         if(!reserved[i]&&!was_failed)log_msg("PREVIEW FAILED resolve=%llu batch=%u reason=repeated_submission",b->resolve,i+1);
+    }
+    for(unsigned i=0;i<AZBK_COPIES;++i){
+        AzbkCopySlot *s=&azbk_copy_slots[i];if(!s->life.current)continue;
+        for(UINT j=0;lists&&j<n;++j)if((void *)lists[j]==(void *)s->life.list)++bk_matches[i];
+        if(!bk_matches[i])continue;
+        any=1;
+        bk_reserved[i]=azbk_copy_begin_submit(&s->life,s->life.list,bk_matches[i]);
+        if(bk_reserved[i]){bk_fences[i]=s->fence;bk_vals[i]=s->life.fence_value;}
+    }
+    for(unsigned i=0;i<AZPV_MV_LISTS;++i){
+        AzpvMvList *m=&azpv_mv_active_lists[i];if(!m->life.current)continue;
+        unsigned cnt=0;for(UINT j=0;lists&&j<n;++j)if((void *)lists[j]==(void *)m->life.list)++cnt;
+        if(!cnt)continue;
+        any=1;
+        if(mv_n<32&&azbk_copy_begin_submit(&m->life,m->life.list,cnt)){
+            mv_lives[mv_n]=&m->life;mv_fences[mv_n]=m->fence;mv_vals[mv_n]=m->life.fence_value;++mv_n;
+        }else if(mv_n>=32){m->life.state=AZBK_COPY_QUARANTINED;}
+    }
+    for(unsigned k=0;k<AZPV_RETIRED_MVS;++k){
+        AzpvRetiredMv *r=&azpv_retired_mvs[k];if(!r->tex)continue;
+        for(unsigned j=0;j<r->count;++j){
+            AzpvMvList *m=&r->lists[j];if(!m->life.current)continue;
+            unsigned cnt=0;for(UINT l=0;lists&&l<n;++l)if((void *)lists[l]==(void *)m->life.list)++cnt;
+            if(!cnt)continue;
+            any=1;
+            if(mv_n<32&&azbk_copy_begin_submit(&m->life,m->life.list,cnt)){
+                mv_lives[mv_n]=&m->life;mv_fences[mv_n]=m->fence;mv_vals[mv_n]=m->life.fence_value;++mv_n;
+            }else if(mv_n>=32){m->life.state=AZBK_COPY_QUARANTINED;}
+        }
     }
     /* A reserved (SUBMITTING) or failed batch cannot be reaped, even if
        Reset returns on another thread. Driver/SDK calls never own azpv_lock.
@@ -1351,6 +1636,10 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
             }
         }
     }
+    for(unsigned i=0;i<AZBK_COPIES;++i)if(bk_reserved[i]&&bk_fences[i])
+        bk_signals[i]=q->lpVtbl->Signal(q,bk_fences[i],bk_vals[i]);
+    for(unsigned i=0;i<mv_n;++i)if(mv_fences[i])
+        mv_signals[i]=q->lpVtbl->Signal(q,mv_fences[i],mv_vals[i]);
     lock=azft_begin(AZFT_PREVIEW_LOCK,q,NULL,NULL,0,0,0,2);
     AcquireSRWLockExclusive(&azpv_lock);
     azft_end(lock,S_OK);
@@ -1376,6 +1665,10 @@ static void preview_execute(ID3D12CommandQueue *q,UINT n,ID3D12CommandList *cons
             }
         }
     }
+    for(unsigned i=0;i<AZBK_COPIES;++i)if(bk_reserved[i])
+        azbk_copy_finish_submit(&azbk_copy_slots[i].life,bk_fences[i]&&SUCCEEDED(bk_signals[i]));
+    for(unsigned i=0;i<mv_n;++i)
+        azbk_copy_finish_submit(mv_lives[i],mv_fences[i]&&SUCCEEDED(mv_signals[i]));
     ReleaseSRWLockExclusive(&azpv_lock);
     for(unsigned i=0;i<limit;++i){
         if(queue_refs[i])ID3D12CommandQueue_Release(queue_refs[i]);

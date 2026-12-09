@@ -124,8 +124,8 @@ static void sr_trace_motion_uav(ID3D12Resource *res,const D3D12_UNORDERED_ACCESS
 }
 static void STDMETHODCALLTYPE trace_CreateUnorderedAccessView(ID3D12Device *dev,ID3D12Resource *res,ID3D12Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateUnorderedAccessView(dev,res,counter,d,h);azt_write_desc(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);azrp_shadow_uav(dev,res,counter,d,h);if(mt_enabled()||azvis_owned_cutscene_sr)sr_trace_motion_uav(res,d,h.ptr);}
 static void STDMETHODCALLTYPE trace_CreateConstantBufferView(ID3D12Device *dev,const D3D12_CONSTANT_BUFFER_VIEW_DESC *d,D3D12_CPU_DESCRIPTOR_HANDLE h){real_CreateConstantBufferView(dev,d,h);azt_write_desc(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NULL,DXGI_FORMAT_UNKNOWN,0);azrp_shadow_cbv(dev,d,h);}
-static void STDMETHODCALLTYPE trace_CopyDescriptors(ID3D12Device *dev,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *dst,const UINT *ds,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *src,const UINT *ss,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptors(dev,nd,dst,ds,ns,src,ss,type);sr_trace_copy_descriptors(dev,nd,dst,ds,ns,src,ss,type);}
-static void STDMETHODCALLTYPE trace_CopyDescriptorsSimple(ID3D12Device *dev,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptorsSimple(dev,n,dst,src,type);sr_trace_copy_descriptors(dev,1,&dst,&n,1,&src,&n,type);}
+static void STDMETHODCALLTYPE trace_CopyDescriptors(ID3D12Device *dev,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *dst,const UINT *ds,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *src,const UINT *ss,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptors(dev,nd,dst,ds,ns,src,ss,type);view_copy(dev,nd,dst,ds,ns,src,ss,type);sr_trace_copy_descriptors(dev,nd,dst,ds,ns,src,ss,type);}
+static void STDMETHODCALLTYPE trace_CopyDescriptorsSimple(ID3D12Device *dev,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){real_CopyDescriptorsSimple(dev,n,dst,src,type);view_copy(dev,1,&dst,&n,1,&src,&n,type);sr_trace_copy_descriptors(dev,1,&dst,&n,1,&src,&n,type);}
 static void STDMETHODCALLTYPE trace_CopyResource(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst,ID3D12Resource *src){visible_count_work(cl,state_for(cl),"CopyResource",dst,src,0,0,0,0);debug_trace_copy(cl,dst,src,"resource");sr_trace_write(cl,dst);real_CopyResource(cl,dst,src);aznr_trace_command(cl,"CopyResource",dst,src,0,0,0,NULL,NULL,NULL);if(azc_scene_enabled&&cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT)azc_scene_copy(cl,state_for(cl),dst,src,1,0,0,0);azno_copy(cl,dst,src,AZNO_COPY,1,0,0,0,0,0,NULL);visible_trace_copy(cl,dst,src,1);}
 static void STDMETHODCALLTYPE trace_CopyTextureRegion(ID3D12GraphicsCommandList *cl,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *box){visible_count_work(cl,state_for(cl),"CopyTextureRegion",dst?dst->pResource:NULL,src?src->pResource:NULL,x,y,z,box!=NULL);if(dst&&src)debug_trace_copy(cl,dst->pResource,src->pResource,"region");if(dst)sr_trace_write(cl,dst->pResource);real_CopyTextureRegion(cl,dst,x,y,z,src,box);aznr_trace_command(cl,"CopyTextureRegion",dst?dst->pResource:NULL,src?src->pResource:NULL,x,y,z,dst,src,box);if(azc_scene_enabled&&dst&&src&&cl->lpVtbl->GetType(cl)==D3D12_COMMAND_LIST_TYPE_DIRECT){
     int full=!x&&!y&&!z&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
@@ -141,7 +141,7 @@ static void STDMETHODCALLTYPE trace_ClearRenderTargetView(ID3D12GraphicsCommandL
     ListState *s=state_for(cl);
     AcquireSRWLockExclusive(&azt_lock);
     AztDesc *d=azt_slot(azt_heap_for_cpu(h.ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),h.ptr,0);
-    ID3D12Resource *res=d?d->res:NULL;const ViewEntry *live=view_find(h.ptr);
+    ID3D12Resource *res=d?d->res:NULL;ViewEntry liveb;const ViewEntry *live=view_find(h.ptr,&liveb)?&liveb:NULL;
     AztState *st=azt_state_for_desc(d);
     int ui_verified=azvis_observing()&&s&&s->trace_ui_hdr_tail.active&&s->direct_recording&&
         s->ui_pass_known&&!s->ui_pass_active&&!s->trace_predicated&&!s->trace_queries&&!s->trace_query_unknown&&
@@ -170,7 +170,8 @@ static void STDMETHODCALLTYPE trace_ClearDepthStencilView(ID3D12GraphicsCommandL
         AcquireSRWLockShared(&azt_lock);
         int active=azdbg.active&&azdbg.id==1;
         ReleaseSRWLockShared(&azt_lock);
-        const ViewEntry *e=view_find(h.ptr);
+        ViewEntry eb;
+        const ViewEntry *e=view_find(h.ptr,&eb)?&eb:NULL;
         if(active&&e&&InterlockedIncrement(&budget)<=64)log_msg("NR DEPTH_CLEAR resource=%p size=%ux%u format=%u depth=%.7f full=%d stencil=%u candidateOnly=1",
             (void *)e->resource,e->width,e->height,(unsigned)e->format,(double)depth,n==0,(unsigned)stencil);
     }

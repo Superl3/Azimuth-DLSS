@@ -112,7 +112,8 @@ static void azno_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT
     AcquireSRWLockExclusive(&azt_lock);
     uint64_t resolve=azt_frame;
     AztDesc *t=azt_slot(azt_heap_for_cpu(s->rtv[0].ptr,D3D12_DESCRIPTOR_HEAP_TYPE_RTV),s->rtv[0].ptr,0);
-    const ViewEntry *view=view_find(s->rtv[0].ptr);
+    ViewEntry viewb;
+    const ViewEntry *view=view_find(s->rtv[0].ptr,&viewb)?&viewb:NULL;
     if(!t||!t->res||!view||view->resource!=t->res||!azt_life_live(t->life))goto done;
     AzNativeBuffer dst={(uintptr_t)t->res,t->life->identity};
     unsigned bb=azno_buffer(&out,dst);

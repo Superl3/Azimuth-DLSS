@@ -118,15 +118,23 @@ bool runtime_capture_enabled(){
     return runtime;
 }
 bool compact_detail(const char *fmt){
-    static const char *const prefixes[]={"FG D5_EXECUTE ","FG D5_PRESENT ","FG D5_FENCE ","FG D5_FENCE_DONE ","FG D6_LIST ","FG D6_FINAL_EXECUTE ","FG D6_FINAL_RECORD ","FG TRANSFER_","FG PROBE_COPY ","FG INVALIDATE ","FG STAGE_SUBMIT ","FG CAMERA_RECORD ","FG CORE_RECORD ","FG FINAL_RECORD ","FG DEFERRED_READY ","FG DEFERRED_REUSE ","FG DEFERRED_PENDING ","FG MENU_GATE_FINAL ","FG MENU_GATE_READY ","FG PRESENT_SKIP ","FG D9_PRESENT "};
-    for(auto p:prefixes)if(!std::strncmp(fmt,p,std::strlen(p)))return true;
+    struct Prefix {const char *s;size_t len;};
+    #define AZPFX(x) {x,sizeof(x)-1}
+    static constexpr Prefix prefixes[]={AZPFX("FG D5_EXECUTE "),AZPFX("FG D5_PRESENT "),AZPFX("FG D5_FENCE "),AZPFX("FG D5_FENCE_DONE "),AZPFX("FG D6_LIST "),AZPFX("FG D6_FINAL_EXECUTE "),AZPFX("FG D6_FINAL_RECORD "),AZPFX("FG TRANSFER_"),AZPFX("FG PROBE_COPY "),AZPFX("FG INVALIDATE "),AZPFX("FG STAGE_SUBMIT "),AZPFX("FG CAMERA_RECORD "),AZPFX("FG CORE_RECORD "),AZPFX("FG FINAL_RECORD "),AZPFX("FG DEFERRED_READY "),AZPFX("FG DEFERRED_REUSE "),AZPFX("FG DEFERRED_PENDING "),AZPFX("FG MENU_GATE_FINAL "),AZPFX("FG MENU_GATE_READY "),AZPFX("FG PRESENT_SKIP "),AZPFX("FG D9_PRESENT ")};
+    #undef AZPFX
+    for(const auto &p:prefixes)if(!std::strncmp(fmt,p.s,p.len))return true;
     return false;
 }
 long long qpc(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 void log(const char *fmt,...){
     if(!logfile||(owned_play_compact&&compact_detail(fmt)))return;
     va_list a;va_start(a,fmt);std::vfprintf(logfile,fmt,a);va_end(a);
-    std::fputc('\n',logfile);std::fflush(logfile);
+    std::fputc('\n',logfile);
+    static std::atomic<uint64_t> log_seq{0};
+    if(!owned_play_compact||(log_seq.fetch_add(1,std::memory_order_relaxed)&63u)==0||
+       std::strstr(fmt,"OFF")||std::strstr(fmt,"ERROR")||std::strstr(fmt,"FATAL")||
+       std::strstr(fmt,"FAIL")||std::strstr(fmt,"BLOCK"))
+        std::fflush(logfile);
 }
 // Separate diagnostic stream: never hold its FILE lock while acquiring metadata.
 void lock_event(const char *site,const char *phase,uint64_t call=0,HRESULT hr=E_PENDING){
@@ -446,15 +454,62 @@ struct Record {uint64_t id=0;bool known=false,submitted=false,has_private_stage=
     unsigned physical_count=0;
     uint64_t physical_generation=0;
     bool physical_overflow=false;
+    std::shared_ptr<std::atomic<bool>> alive;
 };
+struct LifeSentinel final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::atomic<uint64_t> *dead_counter;
+    LifeSentinel(std::shared_ptr<std::atomic<bool>> a,std::atomic<uint64_t> *c):alive(std::move(a)),dead_counter(c){}
+    ~LifeSentinel(){
+        if(alive)alive->store(false,std::memory_order_release);
+        if(dead_counter)dead_counter->fetch_add(1,std::memory_order_relaxed);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,void **ppv) override {
+        if(!ppv)return E_POINTER;
+        if(riid==__uuidof(IUnknown)){*ppv=static_cast<IUnknown*>(this);AddRef();return S_OK;}
+        *ppv=nullptr;return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {return refs.fetch_add(1,std::memory_order_relaxed)+1;}
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n=refs.fetch_sub(1,std::memory_order_acq_rel)-1;
+        if(n==0)delete this;
+        return n;
+    }
+};
+static std::shared_ptr<std::atomic<bool>> attach_life_sentinel(ID3D12Object *obj,const GUID &guid,std::atomic<uint64_t> *counter){
+    if(!obj)return nullptr;
+    auto flag=std::make_shared<std::atomic<bool>>(true);
+    auto *s=new (std::nothrow) LifeSentinel(flag,counter);
+    if(!s)return nullptr;
+    HRESULT hr=obj->SetPrivateDataInterface(guid,s);
+    s->Release();
+    return SUCCEEDED(hr)?flag:nullptr;
+}
+constexpr GUID kRecordLifeGuid={0x7f1a4b20,0x91c3,0x4d8e,{0xa2,0x51,0x3c,0x8b,0x19,0x64,0xe0,0x11}};
+std::atomic<uint64_t> dead_records_count{0};
+uint64_t last_swept_records=0;
 struct Provenance {uint64_t packet=0,record=0,submit=0,gen=0;ID3D12CommandQueue *queue=nullptr;Fence fence;};
 std::unordered_map<ID3D12GraphicsCommandList*,Record> records;
 std::unordered_map<uint64_t,Provenance> lineage;
 std::unordered_map<SIZE_T,uint64_t> rtv_map;
 std::array<uint64_t,3> bb{};
 bool is_bb(uint64_t c){return c&&(std::find(bb.begin(),bb.end(),c)!=bb.end()||(uav_probe&&std::find(probe_bb.begin(),probe_bb.end(),c)!=probe_bb.end()));}
+void sweep_dead_records(){
+    uint64_t cur=dead_records_count.load(std::memory_order_relaxed);
+    if(cur==last_swept_records)return;
+    last_swept_records=cur;
+    for(auto it=records.begin();it!=records.end();){
+        if(it->second.alive&&!it->second.alive->load(std::memory_order_acquire))it=records.erase(it);
+        else ++it;
+    }
+}
 Record &record(ID3D12GraphicsCommandList *cl){
-    auto &r=records[cl];if(!r.id)r.id=++recording_serial;return r;
+    auto &r=records[cl];
+    if(r.alive&&!r.alive->load(std::memory_order_acquire)){r={};}
+    if(!r.alive&&cl)r.alive=attach_life_sentinel(cl,kRecordLifeGuid,&dead_records_count);
+    if(!r.id)r.id=++recording_serial;
+    return r;
 }
 void add(ID3D12GraphicsCommandList *cl,Op op){
     if(!cl||cl->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
@@ -469,7 +524,9 @@ void add(ID3D12GraphicsCommandList *cl,Op op){
 }
 void invalidate(ID3D12GraphicsCommandList *cl,uint64_t dst,const char *reason=nullptr,unsigned a=0,unsigned b=0,unsigned c=0,unsigned flags=0){if(dst)add(cl,{invalid,dst,0,0,reason,a,b,c,flags});}
 void retire(ID3D12GraphicsCommandList *cl){
+    sweep_dead_records();
     auto &r=record(cl);d13_retire(r.id);
+    auto keep_alive=r.alive;
     for(auto &p:ring)for(auto *s:{&p.camera,&p.core,&p.final}){
         if(s->record!=r.id)continue;
         s->retired=true;
@@ -486,24 +543,43 @@ void retire(ID3D12GraphicsCommandList *cl){
             }
         }
     }
-    r={};r.id=++recording_serial;r.known=true;
+    r={};r.alive=std::move(keep_alive);r.id=++recording_serial;r.known=true;
 }
-struct Patch{void **slot;void *original;};
-std::vector<Patch> patches;
+struct Patch{std::atomic<void **> slot{nullptr};std::atomic<void *> original{nullptr};};
+std::array<Patch,128> patches{};
+std::atomic<size_t> patch_count{0};
+struct PatchCache{void **slot=nullptr;void *orig=nullptr;};
+thread_local std::array<PatchCache,32> patch_tls_cache{};
 void **vslot(void *o,unsigned n){return &(*reinterpret_cast<void***>(o))[n];}
-template<class F> F original(void *o,unsigned n){
-    std::lock_guard<std::mutex> g(patch_lock);
-    auto *s=vslot(o,n);for(auto &p:patches)if(p.slot==s)return reinterpret_cast<F>(p.original);
+void *find_original(void **s){
+    const size_t key=(reinterpret_cast<uintptr_t>(s)>>3)&(patch_tls_cache.size()-1);
+    auto &entry=patch_tls_cache[key];
+    if(entry.slot==s&&entry.orig)return entry.orig;
+    const size_t n=patch_count.load(std::memory_order_acquire);
+    for(size_t i=0;i<n;++i){
+        if(patches[i].slot.load(std::memory_order_acquire)==s){
+            void *orig=patches[i].original.load(std::memory_order_relaxed);
+            entry={s,orig};
+            return orig;
+        }
+    }
     // An installed hook must always have its original.
     std::abort();
+}
+template<class F> F original(void *o,unsigned n){
+    return reinterpret_cast<F>(find_original(vslot(o,n)));
 }
 bool patch(void *o,unsigned n,void *fn){
     std::lock_guard<std::mutex> g(patch_lock);
     auto *s=vslot(o,n);
-    for(auto &p:patches)if(p.slot==s)return *s==fn;
-    if(!*s||*s==fn||patches.size()>=128)return false;
+    const size_t count=patch_count.load(std::memory_order_relaxed);
+    for(size_t i=0;i<count;++i)if(patches[i].slot.load(std::memory_order_relaxed)==s)return *s==fn;
+    if(!*s||*s==fn||count>=patches.size())return false;
     DWORD old=0,tmp=0;if(!VirtualProtect(s,sizeof(void*),PAGE_EXECUTE_READWRITE,&old))return false;
-    patches.push_back({s,*s});InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(s),fn);
+    patches[count].original.store(*s,std::memory_order_relaxed);
+    patches[count].slot.store(s,std::memory_order_release);
+    patch_count.store(count+1,std::memory_order_release);
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(s),fn);
     VirtualProtect(s,sizeof(void*),old,&tmp);return true;
 }
 template<class T> bool hook(void *o,unsigned n,T fn){return patch(o,n,reinterpret_cast<void*>(fn));}
@@ -572,23 +648,37 @@ void STDMETHODCALLTYPE barriers(ID3D12GraphicsCommandList *cl,UINT n,const D3D12
 }
 void STDMETHODCALLTYPE create_rtv(ID3D12Device *d,ID3D12Resource *r,const D3D12_RENDER_TARGET_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE h){
     auto fn=original<decltype(&create_rtv)>(d,20);fn(d,r,desc,h);
-    std::lock_guard<MetadataMutex> g(lock);rtv_map[h.ptr]=write_cookie(r);
+    std::lock_guard<MetadataMutex> g(lock);
+    uint64_t c=write_cookie(r);
+    if(c)rtv_map[h.ptr]=c;else rtv_map.erase(h.ptr);
 }
 void STDMETHODCALLTYPE copy_desc_simple(ID3D12Device *d,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){
     auto fn=original<decltype(&copy_desc_simple)>(d,24);fn(d,n,dst,src,type);
     if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<MetadataMutex> g(lock);probe_copy_views(d,1,&dst,&n,1,&src,&n);}return;}
     if(type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV)return;
     std::lock_guard<MetadataMutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type);
-    for(UINT i=0;i<n;++i)rtv_map[dst.ptr+SIZE_T(i)*inc]=rtv_map[src.ptr+SIZE_T(i)*inc];
+    for(UINT i=0;i<n;++i){
+        auto it=rtv_map.find(src.ptr+SIZE_T(i)*inc);
+        SIZE_T dh=dst.ptr+SIZE_T(i)*inc;
+        if(it!=rtv_map.end()&&it->second)rtv_map[dh]=it->second;
+        else rtv_map.erase(dh);
+    }
 }
 void STDMETHODCALLTYPE copy_desc(ID3D12Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE *ds,const UINT *dn,UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE *ss,const UINT *sn,D3D12_DESCRIPTOR_HEAP_TYPE type){
     auto fn=original<decltype(&copy_desc)>(d,23);fn(d,nd,ds,dn,ns,ss,sn,type);
     if(type==D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV){if(!probe_light_observe){std::lock_guard<MetadataMutex> g(lock);probe_copy_views(d,nd,ds,dn,ns,ss,sn);}return;}
     if(type!=D3D12_DESCRIPTOR_HEAP_TYPE_RTV)return;
-    std::lock_guard<MetadataMutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type),a=0,b=0;
+    std::lock_guard<MetadataMutex> g(lock);UINT inc=d->GetDescriptorHandleIncrementSize(type),a=0;
     std::vector<uint64_t> values;
-    for(UINT i=0;i<ns;++i)for(UINT j=0;j<(sn?sn[i]:1);++j)values.push_back(rtv_map[ss[i].ptr+SIZE_T(j)*inc]);
-    for(UINT i=0;i<nd;++i)for(UINT j=0;j<(dn?dn[i]:1);++j){rtv_map[ds[i].ptr+SIZE_T(j)*inc]=a<values.size()?values[a]:0;++a;}
+    for(UINT i=0;i<ns;++i)for(UINT j=0;j<(sn?sn[i]:1);++j){
+        auto it=rtv_map.find(ss[i].ptr+SIZE_T(j)*inc);
+        values.push_back(it!=rtv_map.end()?it->second:0);
+    }
+    for(UINT i=0;i<nd;++i)for(UINT j=0;j<(dn?dn[i]:1);++j){
+        SIZE_T dh=ds[i].ptr+SIZE_T(j)*inc;
+        uint64_t v=a<values.size()?values[a]:0;++a;
+        if(v)rtv_map[dh]=v;else rtv_map.erase(dh);
+    }
 }
 void STDMETHODCALLTYPE set_rt(ID3D12GraphicsCommandList *cl,UINT n,const D3D12_CPU_DESCRIPTOR_HANDLE *rt,BOOL contiguous,const D3D12_CPU_DESCRIPTOR_HANDLE *ds){
     auto fn=original<decltype(&set_rt)>(cl,46);

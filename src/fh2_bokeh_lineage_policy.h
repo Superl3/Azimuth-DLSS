@@ -22,6 +22,7 @@ typedef struct {
 } AzbkLineage;
 
 enum { AZBK_OTHER = 0, AZBK_EXTRACT = 1, AZBK_SPRITE = 2 };
+enum { AZBK_UAV_ABSENT = 0, AZBK_UAV_TARGET = 1, AZBK_UAV_UNKNOWN = 2 };
 
 /* uav_risk: the target may be written by a dispatch (UAV/simultaneous). */
 static inline void azbk_begin(AzbkLineage *p, uintptr_t list, uint64_t recording, uint64_t resolve,
@@ -41,17 +42,21 @@ static inline void azbk_fail(AzbkLineage *p, const char *reason) { p->valid = 0;
 /* One observed command in the same recording after the extraction.
    rt_target: the command writes through an RTV of the target.
    dst: explicit write destination (copy, clear, discard, ...), 0 if none.
-   compute: a dispatch (unknown UAV writes). */
+   compute: a dispatch. uav_state: AZBK_UAV_* classification from bound UAV inspection. */
 static inline void azbk_work(AzbkLineage *p, uintptr_t list, uint64_t recording, int kind,
-                             int rt_target, uintptr_t dst, int compute) {
+                             int rt_target, uintptr_t dst, int compute, int uav_state) {
     if(!p->valid || p->list != list) return;
     if(p->recording != recording) { azbk_fail(p, "recording"); return; }
     if(dst && dst == p->target) { azbk_fail(p, "target_write"); return; }
     if(dst && dst == p->copy) { azbk_fail(p, "copy_write"); return; }
-    /* Dispatches in the same recording are same-frame shader transforms of
-       the target (the cutscene DOF composites in compute). They keep the
-       lineage: the delta transfer reproduces whatever they change. */
-    if(compute) ++p->shader_writes;
+    /* Dispatches in the same recording keep lineage only if UAV risk is absent
+       or bound UAV inspection proved either absence or known target transform. */
+    if(compute) {
+        if(p->uav_risk) {
+            if(uav_state == AZBK_UAV_UNKNOWN) { azbk_fail(p, "compute_uav_unknown"); return; }
+            if(uav_state == AZBK_UAV_TARGET) ++p->shader_writes;
+        }
+    }
     if(rt_target) {
         if(kind == AZBK_SPRITE) ++p->sprites;
         else azbk_fail(p, "target_rtv_other");
@@ -77,5 +82,71 @@ static inline int azbk_accept(const AzbkLineage *p, uintptr_t list, uint64_t rec
     return azbk_same(p, list, recording) && p->resolve == resolve &&
            input == p->target && input_id == p->target_id &&
            scene == p->source && scene_id == p->source_id && p->copy;
+}
+
+/* GPU-fence ownership state machine for extraction source copy textures.
+   A copy slot cannot be reused while still recorded on an open list,
+   while submitting/submitted before Reset + fence completion, or if quarantined. */
+enum {
+    AZBK_COPY_FREE = 0,
+    AZBK_COPY_RESERVED = 1,
+    AZBK_COPY_RECORDED = 2,
+    AZBK_COPY_SUBMITTING = 3,
+    AZBK_COPY_SUBMITTED = 4,
+    AZBK_COPY_QUARANTINED = 5
+};
+typedef struct {
+    int state, current;
+    uintptr_t list;
+    uint64_t recording, fence_value;
+} AzbkCopyLife;
+static inline int azbk_copy_try_reserve(AzbkCopyLife *c) {
+    if(c->state != AZBK_COPY_FREE || c->current) return 0;
+    c->state = AZBK_COPY_RESERVED;
+    return 1;
+}
+static inline int azbk_copy_commit_record(AzbkCopyLife *c, uintptr_t list, uint64_t recording,
+                                          uint64_t fence_value, int recorded) {
+    if(c->state != AZBK_COPY_RESERVED) return 0;
+    if(!recorded || !list || !recording || !fence_value) {
+        memset(c, 0, sizeof(*c));
+        return 0;
+    }
+    c->state = AZBK_COPY_RECORDED;
+    c->current = 1;
+    c->list = list;
+    c->recording = recording;
+    c->fence_value = fence_value;
+    return 1;
+}
+static inline void azbk_copy_on_reset(AzbkCopyLife *c, uintptr_t list) {
+    if(!c->current || c->list != list) return;
+    c->current = 0;
+    if(c->state == AZBK_COPY_RECORDED) memset(c, 0, sizeof(*c));
+}
+static inline int azbk_copy_begin_submit(AzbkCopyLife *c, uintptr_t list, unsigned matches) {
+    if(!matches || !c->current || c->list != list) return 0;
+    if(matches != 1 || c->state != AZBK_COPY_RECORDED) {
+        c->state = AZBK_COPY_QUARANTINED;
+        return 0;
+    }
+    c->state = AZBK_COPY_SUBMITTING;
+    return 1;
+}
+static inline void azbk_copy_finish_submit(AzbkCopyLife *c, int signaled) {
+    if(c->state == AZBK_COPY_SUBMITTING)
+        c->state = signaled ? AZBK_COPY_SUBMITTED : AZBK_COPY_QUARANTINED;
+}
+static inline int azbk_copy_reap(AzbkCopyLife *c, uint64_t completed) {
+    if(c->state != AZBK_COPY_SUBMITTED) return 0;
+    if(completed == UINT64_MAX) {
+        c->state = AZBK_COPY_QUARANTINED;
+        return 0;
+    }
+    if(!c->current && c->fence_value && completed >= c->fence_value) {
+        memset(c, 0, sizeof(*c));
+        return 1;
+    }
+    return 0;
 }
 #endif

@@ -111,6 +111,8 @@ typedef struct AztState {
     struct AztState *next;
 } AztState;
 static AztHeap azt_heaps[AZT_HEAPS];
+static unsigned azt_heap_live_slots[AZT_HEAPS],azt_heap_live_count;
+static unsigned azt_heap_type_slots[4][AZT_HEAPS],azt_heap_type_count[4];
 static AztDesc azt_descs[AZT_DESCS];
 static unsigned azt_desc_buckets[AZT_DESCS],azt_desc_allocated,azt_desc_free,azt_desc_reclaimed;
 static LONG64 azt_heap_sweep_serial=-1;
@@ -136,6 +138,13 @@ static struct {
     unsigned long long frame;
     int unmodified, copied;
 } azt_pending;
+static volatile LONG azdbg_active_flag, azt_pending_scene_flag, azt_hazard_live_flag;
+static void azt_update_draw_watch_locked(void) {
+    int has_scene = azt_pending.scene != NULL;
+    int hazard_live = has_scene && (azt_pending.unmodified || (azc_scene.active && !azc_scene.poisoned));
+    InterlockedExchange(&azt_pending_scene_flag, has_scene ? 1 : 0);
+    InterlockedExchange(&azt_hazard_live_flag, hazard_live ? 1 : 0);
+}
 
 static int sr_trace_enabled(void) { return dlss_sr_mode() != AZSR_DLAA; }
 static unsigned azt_hashptr(UINT64 p, unsigned mask) {
@@ -164,9 +173,11 @@ static void azdbg_finish_locked(const char *reason) {
     if(!azdbg.active)return;
     log_msg("DEBUG END id=%u reason=%s resolves=%u lastResolve=%llu",azdbg.id,reason,azdbg.observed,azt_frame);
     azdebug_end(&azdbg);
+    InterlockedExchange(&azdbg_active_flag,0);
     azt_budget=azt_resolve_logs=azt_copy_logs=0;
 }
 static int azdbg_sample(int velocity) {
+    if(!InterlockedCompareExchange(&azdbg_active_flag,0,0))return 0;
     int ok=0;
     AcquireSRWLockExclusive(&azt_lock);
     unsigned *left=velocity?&azdbg_velocity:&azdbg_geometry;
@@ -249,20 +260,36 @@ static void azt_desc_release_heap(AztHeap *h){
         --azt_desc_used;++azt_desc_reclaimed;
     }
 }
+static void azt_rebuild_heap_index_locked(void){
+    azt_heap_live_count=0;
+    memset(azt_heap_type_count,0,sizeof(azt_heap_type_count));
+    for(unsigned i=0;i<AZT_HEAPS;++i){
+        const AztHeap *h=&azt_heaps[i];
+        if(!h->heap)continue;
+        azt_heap_live_slots[azt_heap_live_count++]=i;
+        if(h->type<4u)azt_heap_type_slots[h->type][azt_heap_type_count[h->type]++]=i;
+    }
+}
 static void azt_reap_heaps(void){
     LONG64 serial=InterlockedCompareExchange64(&azmeta_retired,0,0);
     if(serial==azt_heap_sweep_serial)return;
     azt_heap_sweep_serial=serial;
+    int reclaimed=0;
     for(unsigned i=0;i<AZT_HEAPS;++i){
         AztHeap *h=&azt_heaps[i];
         if(h->heap&&!azmeta_live(h->life)){
             azt_desc_release_heap(h);azmeta_drop(h->life);memset(h,0,sizeof(*h));++azt_heap_reclaimed;
+            reclaimed=1;
         }
     }
+    if(reclaimed)azt_rebuild_heap_index_locked();
 }
 static AztHeap *azt_heap_live_row(ID3D12DescriptorHeap *p) {
     if(!p)return NULL;
-    for(unsigned i=0;i<AZT_HEAPS;++i)if(azt_heaps[i].heap==p&&azmeta_live(azt_heaps[i].life))return &azt_heaps[i];
+    for(unsigned idx=0;idx<azt_heap_live_count;++idx){
+        AztHeap *h=&azt_heaps[azt_heap_live_slots[idx]];
+        if(h->heap==p&&azmeta_live(h->life))return h;
+    }
     return NULL;
 }
 static AztHeap *azt_heap_for_ptr(ID3D12DescriptorHeap *p){
@@ -274,9 +301,11 @@ static AztHeap *azt_bound_heap(const ListState *s,unsigned i){
     return h&&h->generation==s->trace_heap_generation[i]?h:NULL;
 }
 static AztHeap *azt_heap_for_cpu(SIZE_T h, UINT type) {
+    if(type>=4u)return NULL;
     AztHeap *best=NULL;
-    for(unsigned i=0;i<AZT_HEAPS;++i){
-        AztHeap *x=&azt_heaps[i];
+    unsigned count=azt_heap_type_count[type];
+    for(unsigned idx=0;idx<count;++idx){
+        AztHeap *x=&azt_heaps[azt_heap_type_slots[type][idx]];
         if(!x->heap||x->type!=type||!x->inc||h<x->cpu)continue;
         SIZE_T delta=h-x->cpu;
         if(delta%x->inc||delta/x->inc>=x->count||!azmeta_live(x->life))continue;
@@ -342,8 +371,9 @@ static void sr_trace_heap(ID3D12Device *dev, ID3D12DescriptorHeap *heap, const D
     if(h){
         *h=(AztHeap){.heap=heap,.type=(UINT)desc->Type,.count=desc->NumDescriptors,.inc=inc,.cpu=cpu.ptr,.gpu=gpu.ptr,.generation=++azt_generation,.life=life};
         UINT64 last=(UINT64)(h->count-1)*h->inc;
-        for(unsigned i=0;i<AZT_HEAPS;++i){
-            AztHeap *x=&azt_heaps[i];
+        unsigned count=h->type<4u?azt_heap_type_count[h->type]:0u;
+        for(unsigned idx=0;idx<count;++idx){
+            AztHeap *x=&azt_heaps[azt_heap_type_slots[h->type][idx]];
             if(x==h||!x->heap||x->type!=h->type||!azmeta_live(x->life))continue;
             UINT64 xl=(UINT64)(x->count-1)*x->inc;
             int cpu_overlap=h->cpu<=x->cpu+xl&&x->cpu<=h->cpu+last;
@@ -354,6 +384,7 @@ static void sr_trace_heap(ID3D12Device *dev, ID3D12DescriptorHeap *heap, const D
                 if(reports++<8)log_msg("SR TRACE HEAP_AMBIGUOUS generation=%llu other=%llu cpu=%d gpu=%d nativeOnly=1",h->generation,x->generation,cpu_overlap,gpu_overlap);
             }
         }
+        azt_rebuild_heap_index_locked();
     }else{azmeta_drop(life);azt_overflow();}
 done:
     ReleaseSRWLockExclusive(&azt_lock);
@@ -698,6 +729,7 @@ static void azc_scene_begin(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Res
         AztLifetime *life=azt_life_get(scene);
         azc_begin(&azc_scene,azt_frame,(uintptr_t)cl,s->trace_recording_id,(uintptr_t)scene,life?life->identity:0);
         azt_life_drop(life);
+        azt_update_draw_watch_locked();
     }
     ReleaseSRWLockExclusive(&azt_lock);
 }
@@ -728,6 +760,7 @@ static void azc_scene_copy(ID3D12GraphicsCommandList *cl,ListState *s,ID3D12Reso
         if(rows<32u){++rows;log_msg("SR SCENE_COPY_PROOF resolve=%llu recording=%llu src=%p srcId=%llu dst=%p dstId=%llu complete=1 sameRecording=1 recordedOnly=1",
             azt_frame,s->trace_recording_id,(void *)src,a->life->identity,(void *)dst,b->life->identity);}
     }
+    azt_update_draw_watch_locked();
 done:
     ReleaseSRWLockExclusive(&azt_lock);
 }
@@ -775,13 +808,15 @@ static void sr_trace_barriers(ID3D12GraphicsCommandList *cl,ListState *s,UINT n,
             if(azc_scene.active)azc_write(&azc_scene,(uintptr_t)res);
         }
     }
+    azt_update_draw_watch_locked();
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static void sr_trace_write(ID3D12GraphicsCommandList *cl,ID3D12Resource *dst) {
-    if(!sr_trace_enabled())return;
+    if(!sr_trace_enabled() || !InterlockedCompareExchange(&azt_hazard_live_flag,0,0))return;
     AcquireSRWLockExclusive(&azt_lock);
     if(azt_pending.scene && ((dst && dst==azt_pending.scene) || (!dst && cl==azt_pending.list)))azt_pending.unmodified=0;
     if(azc_scene.active)azc_write(&azc_scene,(uintptr_t)dst);
+    azt_update_draw_watch_locked();
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static void sr_trace_reset(ID3D12GraphicsCommandList *cl) {
@@ -791,6 +826,7 @@ static void sr_trace_reset(ID3D12GraphicsCommandList *cl) {
     if(missed)azt_note_miss();
     if(azt_pending.list==cl){memset(&azt_pending,0,sizeof(azt_pending));}
     if(azc_scene.list==(uintptr_t)cl)memset(&azc_scene,0,sizeof(azc_scene));
+    azt_update_draw_watch_locked();
     ReleaseSRWLockExclusive(&azt_lock);
     if(missed)dlss_sr_route_result(0);
 }
@@ -803,6 +839,7 @@ static void sr_trace_begin_resolve(void) {
     if(missed && azt_budget){--azt_budget;log_msg("SR ROUTE MISS frame=%llu: no verified consumer; original draw retained",azt_pending.frame);}
     memset(&azt_pending,0,sizeof(azt_pending));
     if(azc_scene.active)memset(&azc_scene,0,sizeof(azc_scene));
+    azt_update_draw_watch_locked();
     ReleaseSRWLockExclusive(&azt_lock);
     if(missed)dlss_sr_route_result(0);
 }
@@ -818,6 +855,7 @@ static void sr_trace_resolved(ID3D12GraphicsCommandList *cl,ID3D12Resource *scen
     }
     if(azt_resolve_logs){--azt_resolve_logs;D3D12_RESOURCE_DESC sd;scene->lpVtbl->GetDesc(scene,&sd);
         log_msg("SR TRACE RESOLVE frame=%llu list=%p scene=%ux%u format=%d evaluated=%d",azt_pending.frame,(void *)cl,(UINT)sd.Width,sd.Height,(int)sd.Format,output!=NULL);}
+    azt_update_draw_watch_locked();
     ReleaseSRWLockExclusive(&azt_lock);
 }
 static int azt_full_texture(const D3D12_RESOURCE_DESC *d) {
@@ -837,6 +875,10 @@ static AztDesc *azt_bound_srv(ListState *s,const AztRange *r,UINT k) {
    A recorded bound SRV is evidence of binding, not evidence the shader samples it. */
 static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,UINT instances,int role,int start_zero,int compact_owned) {
     if(!sr_trace_enabled() || !s)return 0;
+    if(!InterlockedCompareExchange(&azt_pending_scene_flag,0,0))return 0;
+    if(!InterlockedCompareExchange(&azt_hazard_live_flag,0,0) &&
+       ((dlss_sr_debug_mode() && !InterlockedCompareExchange(&azdbg_active_flag,0,0)) ||
+        (dlss_sr_mode()!=AZSR_ROUTE && compact_owned)))return 0;
     AcquireSRWLockExclusive(&azt_lock);
     if(!azt_pending.scene){ReleaseSRWLockExclusive(&azt_lock);return 0;}
     const AzSRMode mode=dlss_sr_mode();
@@ -862,6 +904,7 @@ static int sr_trace_draw(ID3D12GraphicsCommandList *cl,ListState *s,UINT count,U
             azc_write(&azc_scene,t?(uintptr_t)t->res:0);
         }
     }
+    azt_update_draw_watch_locked();
     /* Compact owned preview skips only the expensive generic SRV scan.
        Confirmed AZSR_ROUTE retains its original functional gate even with
        compact telemetry or zero remaining log records. */
