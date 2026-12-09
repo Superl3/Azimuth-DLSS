@@ -15,12 +15,12 @@ FH2 is the main development target. The engine-aware SR path uses scene color, d
 | FH2/FH3 DLAA | Inherited upstream support |
 | FH2 DLSS SR / HDR / 800p Performance | Observed in prior local runs on the exact supported Azimuth 1.0.4 build |
 | FG 2x/4x | Historical automatic request / SDK and physical-chain observations; 4x used an external unlocker |
-| Resource and descriptor lifetime | Object/generation-aware tracking, recycling and regression work integrated |
+| Resource and descriptor lifetime | Object/generation-aware tracking, lock-protected view map with `CopyDescriptors` sync, lock-free COM sentinels, and owned `mv_tex` GPU-fence retirement integrated |
 | Native UI | Output-size replay and strict HDR tail proof implemented; actual displayed HUD not yet verified |
-| **Cutscene SR / Bokeh DOF** | Maintainer reports successful local use; output-resolution DOF delta replay observed with matching SR Final GPU completions. Opt-in via `CutsceneSR=1`; unresolved fresh-MV gaps and lifetime regression remain |
+| **Cutscene SR / Bokeh DOF** | Maintainer reports successful local use; output-resolution DOF delta replay observed with matching SR Final GPU completions. Compute UAV gate and GPU-fence copy retirement are now implemented and host-verified; opt-in via `CutsceneSR=1`, with real-GPU regression and unresolved fresh-MV gaps still open |
 | SR Jitter and FG | Opt-in scene jitter, jitter-aware ABI and toggle policy; real regression pending |
 | RenoDX / NR | Existing chain retained; exact NR-to-SR lineage unverified |
-| NativeSR / performance | Experimental; independent native output and controlled performance verification pending |
+| NativeSR / performance | Experimental; hot-path CPU lock/I/O overhead reduced and resolution/aspect policies generalized; independent native output and controlled GPU performance verification pending |
 
 ### Hardware evidence (historical, not candidate certification)
 
@@ -30,7 +30,7 @@ Earlier 800p runs: RTX 4080, 1920x800 -> 3840x1600 HDR Performance. AutoFG 2x re
 
 The recovered implementation extends the SR window beyond qualified gameplay and reconstructs the native Bokeh depth-of-field contribution at output resolution. It snapshots the native extraction source, compares the native DOF result against that source, and transfers the difference onto the SR image, attenuating SR detail where the native blur changes the image. FG still requires qualified gameplay. This is a post-processing continuity solution, not a new motion-vector producer.
 
-The maintainer reports that the previously failing cutscene SR now works in local use. The retained log contains 12 sampled `BOKEH_DELTA_RECORDED` rows, **all 12 matching a `VISIBLE FINAL_GPU_COMPLETE` Resolve**; the last sample is row 1200, Resolve 19461 at 3840x1600. This supports real SR final GPU work on those resolves, not proof of every frame being displayed or every cutscene being supported. The latest installed binary is not byte-identical to the remaining local build. The exact CI package still needs hardware regression; copy-ring retirement and broader write coverage remain open. Native UI displayed pixels and missing fresh-MV cases remain separate work.
+The maintainer reports that the previously failing cutscene SR now works in local use. The retained log contains 12 sampled `BOKEH_DELTA_RECORDED` rows, **all 12 matching a `VISIBLE FINAL_GPU_COMPLETE` Resolve**; the last sample is row 1200, Resolve 19461 at 3840x1600. This supports real SR final GPU work on those resolves, not proof of every frame being displayed or every cutscene being supported. Compute UAV gating, GPU-fence copy-ring retirement, owned `mv_tex` GPU-fence retirement, hot-path lock/I/O reductions, and COM lifetime hardening are now merged on `main` and verified in Windows CI; real-GPU hardware regression, Native UI displayed pixels, and missing fresh-MV cases remain open.
 
 Read the [detailed evidence and limits](docs/FH2_INTEGRATION_STATUS.md) and [wrap-up report](reports/parallel/ALPHA3-WRAPUP.md).
 
@@ -42,7 +42,7 @@ Read the [detailed evidence and limits](docs/FH2_INTEGRATION_STATUS.md) and [wra
 | SR v0.2 experiments | Actual NGX SR, HDR, input tracing |
 | v0.3.0-alpha.1 | Owned-frame DLSS-G, controls, early packaging |
 | v0.3.0-alpha.2 | Exact-build 800p startup, auto FG, local 2x/4x evidence |
-| **v0.3.0-alpha.3** | Cutscene SR/Bokeh DOF delta, metadata lifetime, HDR UI tail, jitter-aware FG, NR evidence and consolidated packaging |
+| **v0.3.0-alpha.3** | Cutscene SR/Bokeh DOF delta with UAV gate & GPU-fence retirement, hot-path & COM lifetime hardening, generalized resolution/aspect policies, HDR UI tail, jitter-aware FG, and consolidated packaging |
 | Beta (planned) | Exact runtime stability, HDR/HUD quality, controlled performance and independent review |
 
 Original local changes are preserved in [the recovery commit](https://github.com/Superl3/Azimuth-DLSS/commit/c31a456e901a0869d1722126beaebc5ad8b238d0). These are development milestones, not retroactively published releases.
